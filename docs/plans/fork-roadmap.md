@@ -245,6 +245,13 @@ Reviews of earlier work found these. None blocks the server's use.
     the same choice for a shut-off VM. libvirt on this host offers no RDP display, so RDP comes from the guest: the
     guest setup guide shows how to enable it in Windows through `exec` and in GNOME, and a test-bed check reaches port
     3389 at the address `vm_addresses` reports. Built after unit 9 of outcome 5 and released as 0.5.1.
+41. **A config change needs the whole proxy restarted.** The server reads its config only at start, so a template
+    added to `[manage.templates]` stays hidden from `list_templates` until the process restarts. Behind an mcpproxy
+    started with `--disable-management`, `mcpproxy upstream restart` is refused, and the only way to restart the
+    server is to restart the proxy, which drops every other server's tools for every session. This happened on
+    2026-11-30 while the dotfiles repository added its Windows test-bed template. Let the server pick up a config
+    change without a restart, such as on `SIGHUP` or a changed modification time, at least for templates and limits,
+    and name in the log what it applied and what still needs a restart.
 
 ## Outcomes
 
