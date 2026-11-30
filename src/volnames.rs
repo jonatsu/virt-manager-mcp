@@ -215,9 +215,9 @@ mod tests {
         out
     }
 
-    /// The disk names `create`, `create_from_template` and `attach_disk` make for a VM.
+    /// The disk names `create`, `create_from_template`, `attach_disk` and a `create` with `disk_image` make for a VM.
     fn disk_names(vm: &str) -> Vec<String> {
-        let mut out = vec![format!("{vm}.qcow2")];
+        let mut out = vec![format!("{vm}.qcow2"), format!("{vm}.img")];
         for n in 1..=3 {
             out.push(format!("{vm}-g{n}.qcow2"));
             out.push(format!("{vm}-g{n}-seed.img"));
