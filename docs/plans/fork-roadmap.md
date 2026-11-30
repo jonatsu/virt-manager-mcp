@@ -260,6 +260,19 @@ Reviews of earlier work found these. None blocks the server's use.
     `<topology sockets='1' cores='N' threads='1'/>` inside `<cpu>`, at least for `os = "windows"`, so a VM made by
     `create_vm`, `create_vm_from_template`, or `reset_vm` gets every vCPU. Done when such a Windows guest reports
     `NumberOfLogicalProcessors` equal to its vCPU count.
+43. **Snapshots that protect any granted VM.** The goals prefer recovery, such as snapshots, over refusal, but the
+    snapshot tools fall short of that in four ways. A running UEFI VM cannot be snapshotted on this host, because its
+    OVMF has no qcow2 variables variant. Only internal qcow2 snapshots exist, so an existing VM with a raw disk has
+    none. An existing VM keeps its UEFI variables in libvirt's root-owned directory, so its snapshots leave them out
+    (see follow-up 39). And nothing snapshots a granted existing VM before an operation that cannot be undone. External
+    snapshots would cover the first two; an automatic snapshot before such an operation, when `manage.snapshots` is
+    on, covers the last. Needs a short design after outcome 5. Done when a running UEFI VM and a raw-disk VM can each
+    be snapshotted and reverted on the test bed.
+44. **Check the vocabulary of outcome 5, starting with "seal".** Making a template from a VM is called sealing in
+    the custom-templates design and in the `sealing` attribute unit 9 writes into the owner element, but the word is
+    unusual: Proxmox and VMware call it converting to a template. Settle the terms before units 10 to 26 put them
+    into tool names and documentation, while nothing writes the attribute yet. Done when the design, the plan and the
+    code use the settled terms.
 
 ## Outcomes
 
@@ -351,12 +364,20 @@ Parked ideas, which no outcome includes yet:
 - **The server builds templates from a cloud image URL and checksum.** It means trusting outside images, and the first
   boot needs network access.
 - **PCI device passthrough.** Follow-up 36 covers serial and USB devices only.
+- **Remote libvirt hosts, such as `qemu+ssh://`.** The goals leave them out until an outcome takes them up, because
+  host share and pull directories assume the server runs on the VM host, so file transfer needs a redesign first.
+  [DeskVNC](https://github.com/psmux/DeskVNC) already reaches displays over SSH tunnels.
+
+[DeskVNC](https://github.com/psmux/DeskVNC), an open-source Rust VNC client with MCP support, has served as the
+display client for these VMs. Read its implementation before designing display, input or remote-host work, rather than
+inventing those parts from scratch.
 
 ## Next
 
 Outcome 5 continues with its plan's release B, units 10 to 15. Units 1 to 9 are built: 0.5.0 shipped release A, and
 0.5.1 shipped unit 9 with follow-up 40. Follow-up 38 comes first, because the kept owned VMs `t-win11net` and
 `cachyos-gnome` now fill `max_vms` in the test configs and every capped case fails until it lands; 39 is small and
-fits beside it. Then comes outcome 6, which needs a design that settles the open question above. Of the other open
-follow-ups, 36 needs a short design, 16 waits on a newer `virtio-win`, 27 waits on `rmcp` and `schemars`, 32 lands with
-the next change to the event worker, and 37 waits until an agent without a shell needs it.
+fits beside it. Follow-up 44 settles outcome 5's vocabulary before unit 10 names anything. Then comes outcome 6,
+which needs a design that settles the open question above. Of the other open follow-ups, 36 needs a short design, 16
+waits on a newer `virtio-win`, 27 waits on `rmcp` and `schemars`, 32 lands with the next change to the event worker,
+and 37 waits until an agent without a shell needs it.
