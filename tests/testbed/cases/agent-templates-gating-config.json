@@ -13,7 +13,8 @@
     "tool": "list_templates",
     "args": {},
     "expect": {
-      "contains": "\"name\": \"debian13\""
+      "contains": "\"name\": \"debian13\"",
+      "absent": "t-broken"
     }
   }
 ]

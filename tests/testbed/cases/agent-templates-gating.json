@@ -13,8 +13,13 @@
     "tool": "list_templates",
     "args": {},
     "expect": {
-      "contains": "[]",
-      "absent": "\"name\""
+      "contains": [
+        "\"templates\": []",
+        "\"name\": \"t-broken\"",
+        "\"incomplete\": ["
+      ],
+      "matches": "\"incomplete\": \\[\\s+\\{\\s+\"name\": \"t-broken\",\\s+\"reason\": \"the record does not parse",
+      "absent": "\"name\": \"debian13\""
     }
   },
   {

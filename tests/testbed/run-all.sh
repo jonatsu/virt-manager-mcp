@@ -2,7 +2,7 @@
 # Runs the test-bed cases with mcp_call.py --check, in an order that keeps each case's preconditions, and prints a
 # summary. Usage: tests/testbed/run-all.sh [case ...]; a case name may carry .json. With no arguments it runs every
 # case except the manual root-only check. Exits 0 when every case passed or the test bed is absent, 1 when a case
-# failed, 2 on bad arguments. It touches only trial-deb13, t-owrt, and the t-* VMs and t-*/tpl-scratch volumes it
+# failed, 2 on bad arguments. It touches only trial-deb13, t-owrt, and the t-* VMs and t-*, tpl@t-* and tpl-scratch volumes it
 # creates in pool agent-vms on qemu:///system. The OCR cases run only when VIRTMANAGER_OCR_MODELS names the directory
 # scripts/fetch-ocr-models.sh fills, or, without it, when the directory a server with VIRTMANAGER_OCR_DOWNLOAD=1
 # fills holds both models; they define t-inst and t-win from the XML files here. The Windows cases run on
@@ -1329,10 +1329,24 @@ unit_diag_stats() {
 }
 
 # The template tools are advertised under config-agent-templates.toml, which has no template, and under
-# config-templates.toml, which has some. Only the first lists no template.
+# config-templates.toml, which has some. Only the first lists no template. Both run with tpl@t-broken.meta in the pool,
+# a 64 KiB volume of x bytes that no record parses from: the first case finds it under incomplete, and the second, with
+# agent_templates off, ignores it. The volume is made with virsh vol-create-as and vol-upload, and deleted afterwards.
 unit_agent_templates_gating() {
+  local junk=${WORK}/t-broken.meta
+  if has_vol tpl@t-broken.meta; then
+    record agent-templates-gating failed "tpl@t-broken.meta already exists; delete it first"
+    return
+  fi
+  head -c 65536 /dev/zero | tr '\0' x > "${junk}"
+  if ! vsh vol-create-as "${POOL}" tpl@t-broken.meta 65536 --format raw > /dev/null \
+    || ! vsh vol-upload --pool "${POOL}" tpl@t-broken.meta "${junk}" > /dev/null; then
+    record agent-templates-gating failed "could not make tpl@t-broken.meta"
+    return
+  fi
   run_case agent-templates-gating config-agent-templates.toml
   run_case agent-templates-gating-config config-templates.toml
+  vsh vol-delete --pool "${POOL}" tpl@t-broken.meta > /dev/null || record agent-templates-gating failed "could not delete tpl@t-broken.meta"
 }
 
 # trial-deb13 is outside config-templates.toml's allowed_vms. It starts from virsh while the case's server runs and
@@ -1429,8 +1443,8 @@ run_unit() {
   esac
 }
 
-# Shuts t-win11 and t-win11net off, and removes the t-* VMs and volumes this run created and tpl-scratch.qcow2; never t-owrt or
-# anything listed before.
+# Shuts t-win11 and t-win11net off, and removes the t-* VMs, the t-* and tpl@t-* volumes and tpl-scratch.qcow2 this run
+# created; never t-owrt or anything listed before.
 cleanup() {
   local vm vol
   [[ -n ${WORK} ]] || return 0
@@ -1460,7 +1474,7 @@ cleanup() {
     win_detach_volume > /dev/null 2>&1 || echo "cleanup: could not detach ${WIN_EXTRA_VOL} from t-win11"
   fi
   while read -r vol; do
-    [[ (${vol} == t-* && ${vol} != t-owrt.img) || ${vol} == tpl-scratch.qcow2 ]] || continue
+    [[ (${vol} == t-* && ${vol} != t-owrt.img) || ${vol} == tpl@t-* || ${vol} == tpl-scratch.qcow2 ]] || continue
     grep -qxF -- "${vol}" <<< "${PRE_VOLS}" && continue
     vsh vol-delete --pool "${POOL}" "${vol}" > /dev/null || echo "cleanup: could not delete volume ${vol}"
   done < <(vsh vol-list "${POOL}" | awk '{print $1}')

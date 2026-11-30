@@ -7,8 +7,9 @@ trial in
 used the same setup.
 
 The scripts change libvirt on the host. They start and stop VMs, and create and delete VMs and volumes, on
-`qemu:///system`. `run-all.sh` touches only `trial-deb13`, `t-owrt`, the `t-*` VMs, and the `t-*` volumes and
-`tpl-scratch.qcow2` in the pool `agent-vms`. At the end it removes only the `t-*` VMs and volumes it created. A case
+`qemu:///system`. `run-all.sh` touches only `trial-deb13`, `t-owrt`, the `t-*` VMs, and the `t-*` and `tpl@t-*` volumes
+and `tpl-scratch.qcow2` in the pool `agent-vms`. At the end it removes only the `t-*` VMs and the `t-*` and `tpl@t-*`
+volumes it created. A case
 that you run by hand reaches only the VMs its server config lists in `allowed_vms`, and the VMs the server creates.
 
 The cases need the pool `agent-vms` and the guest `trial-deb13`. [guests.md](guests.md) says how to create both and the
@@ -77,8 +78,8 @@ VMs the server created that exist before the run, such as the kept `t-win11net` 
 it skips `memory-cap.json` and names the VM, because that VM's memory counts toward the case's cap.
 
 Naming one case of a dependent pair, such as `jobs.json` and `jobs-reopen.json`, runs both. Logs go to a new
-directory under `/tmp`, which the script prints. At the end the script removes the `t-*` VMs and volumes it created
-and leaves `trial-deb13` running. It then prints a summary and exits 1 if a case failed.
+directory under `/tmp`, which the script prints. At the end the script removes the `t-*` VMs and the `t-*` and `tpl@t-*`
+volumes it created and leaves `trial-deb13` running. It then prints a summary and exits 1 if a case failed.
 
 The script prints `skipped: <reason>` and exits 0 when `virsh` cannot reach `qemu:///system`. It does the same when
 pool `agent-vms`, `trial-deb13` or `tpl-debian13.qcow2` is missing. Without `t-owrt`, it skips the OpenWrt cases and
