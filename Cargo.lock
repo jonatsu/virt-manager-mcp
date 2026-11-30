@@ -1908,6 +1908,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "virt",
+ "virt-sys",
 ]
 
 [[package]]

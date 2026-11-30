@@ -13,6 +13,7 @@ mod fsops;
 mod graphics;
 mod guestpath;
 mod hypervisor;
+#[expect(dead_code, reason = "first caller: create_vm disk_image")]
 mod image;
 mod jobs;
 mod manage;

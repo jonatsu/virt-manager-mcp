@@ -61,6 +61,17 @@ impl Hypervisor {
         }
     }
 
+    /// Opens a new connection to the configured URI, which the caller owns and closes. A long transfer uses one, so
+    /// that it holds neither the shared connection nor its lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails when libvirt refuses the connection.
+    #[expect(dead_code, reason = "first caller: create_vm disk_image")]
+    pub fn open_private(&self) -> Result<Connect> {
+        open(&self.config.uri)
+    }
+
     /// Runs `f` with a live connection, reconnecting once if libvirtd went away.
     pub fn with_conn<T>(&self, f: impl FnOnce(&Connect) -> Result<T>) -> Result<T> {
         {

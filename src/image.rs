@@ -12,24 +12,50 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Mode, OFlags};
+use virt::connect::Connect;
+use virt::storage_vol::StorageVol;
+use virt::stream::Stream;
 
 use crate::config::Config;
 use crate::hypervisor::resolve_existing;
+use crate::templates::DiskFormat;
 
 /// The bytes `read_head` returns at most; a qcow2 header and its extensions fit the first cluster, 64 KiB by default.
 pub const HEAD_LEN: usize = 64 * 1024;
 
 /// The format a checked image has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub enum Format {
     Qcow2,
     Raw,
 }
 
+impl Format {
+    /// The word libvirt's XML uses for the format.
+    pub fn as_str(self) -> &'static str {
+        DiskFormat::from(self).as_str()
+    }
+
+    /// The extension of the volume that holds an image of this format.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Qcow2 => "qcow2",
+            Self::Raw => "img",
+        }
+    }
+}
+
+impl From<Format> for DiskFormat {
+    fn from(format: Format) -> Self {
+        match format {
+            Format::Qcow2 => Self::Qcow2,
+            Format::Raw => Self::Raw,
+        }
+    }
+}
+
 /// What `check_head` found out about an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub struct Checked {
     pub format: Format,
     /// The disk size a guest sees, in bytes.
@@ -38,10 +64,9 @@ pub struct Checked {
 
 /// An open, checked image file.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub struct Source {
-    /// The open file; its read position is not defined, so read with offsets.
-    #[expect(dead_code, reason = "first caller: unit 15; no test reads it")]
+    /// The open file; its read position is not defined, so read with offsets. The upload reads the rest of the image
+    /// from it and never opens `path` again.
     pub file: File,
     /// The resolved path the file was opened from.
     pub path: PathBuf,
@@ -50,6 +75,9 @@ pub struct Source {
     pub checked: Checked,
     /// The file's size in bytes, from the open file.
     pub file_len: u64,
+    /// The bytes of the file that hold data: its length, or the space allocated to it when that is less, because a
+    /// sparse file costs no more to store than its data.
+    pub data_len: u64,
 }
 
 /// Name endings of compressed images, which the server does not unpack.
@@ -177,7 +205,6 @@ const INCOMPAT_KNOWN: u64 = 0b1_1111;
 ///
 /// Fails on a compressed file name, a path outside the share or inside a pool, a file that is not regular, moved or
 /// deleted after the open, and on every refusal of `check_head`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub fn open_source(
     config: &Config,
     pool_dirs: &[PathBuf],
@@ -191,10 +218,11 @@ pub fn open_source(
     refuse_pool(&resolved, &pool_dirs)?;
     let file = open_nofollow(&resolved)?;
     confirm_location(&file, config, &pool_dirs)?;
-    let file_len = file
+    let meta = file
         .metadata()
-        .with_context(|| format!("reading the size of {}", resolved.display()))?
-        .len();
+        .with_context(|| format!("reading the size of {}", resolved.display()))?;
+    let file_len = meta.len();
+    let data_len = file_len.min(meta.blocks().saturating_mul(512));
     let head = read_head(&file, file_len)?;
     let checked = check_head(&head, forced_raw, file_len)
         .with_context(|| format!("checking {}", resolved.display()))?;
@@ -204,6 +232,7 @@ pub fn open_source(
         head,
         checked,
         file_len,
+        data_len,
     })
 }
 
@@ -212,7 +241,6 @@ pub fn open_source(
 /// # Errors
 ///
 /// Fails when the file is shorter than `file_len` says, because it shrank after its size was read.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
     let len = usize::try_from(file_len).map_or(HEAD_LEN, |n| n.min(HEAD_LEN));
     let mut head = vec![0u8; len];
@@ -231,7 +259,6 @@ pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// Fails on each of those refusals, and on an empty file.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub fn check_head(head: &[u8], forced_raw: bool, file_len: u64) -> Result<Checked> {
     if let Some(found) = foreign_format(head) {
         if found.compressed {
@@ -264,6 +291,287 @@ pub fn check_head(head: &[u8], forced_raw: bool, file_len: u64) -> Result<Checke
     })
 }
 
+/// The format an agent may force for an image: raw, whatever the file's start looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ForcedFormat {
+    Raw,
+}
+
+/// The granularity of zero detection: a run of zeros shorter than this is sent as data.
+pub const BLOCK: usize = 4096;
+
+/// A stretch of a buffer that `chunks` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run {
+    /// Bytes to send.
+    Data(std::ops::Range<usize>),
+    /// Whole blocks of zeros, which travel as a hole.
+    Zero(std::ops::Range<usize>),
+}
+
+/// Splits `buf` into data runs and zero runs at `BLOCK` granularity.
+pub fn chunks(buf: &[u8]) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (index, block) in buf.chunks(BLOCK).enumerate() {
+        let range = index * BLOCK..index * BLOCK + block.len();
+        let zero = block.iter().all(|b| *b == 0);
+        match runs.last_mut() {
+            Some(Run::Zero(r)) if zero => r.end = range.end,
+            Some(Run::Data(r)) if !zero => r.end = range.end,
+            _ if zero => runs.push(Run::Zero(range)),
+            _ => runs.push(Run::Data(range)),
+        }
+    }
+    runs
+}
+
+/// Where `send_sparse` puts what it finds: bytes, and holes whose bytes are zeros.
+pub trait SparseSink {
+    /// Sends `bytes` to the volume at the current offset.
+    fn data(&mut self, bytes: &[u8]) -> Result<()>;
+    /// Skips `len` bytes of zeros.
+    fn hole(&mut self, len: u64) -> Result<()>;
+}
+
+/// Sends the `len` bytes of an image to `sink`: `head`, the checked start, first, then the rest read from `file` at
+/// offsets, and never a byte past `len`. Zero runs go as holes.
+///
+/// # Errors
+///
+/// Fails when `head` is longer than `len`, when the file is shorter than `len`, and when the sink fails.
+pub fn send_sparse(sink: &mut impl SparseSink, head: &[u8], file: &File, len: u64) -> Result<()> {
+    if head.len() as u64 > len {
+        bail!("the checked start of the image is longer than the image");
+    }
+    let mut out = Feeder {
+        sink,
+        offset: 0,
+        hole: 0,
+    };
+    out.feed(head)?;
+    let mut buf = vec![0u8; READ_LEN];
+    while out.offset < len {
+        let n = usize::try_from(len - out.offset).map_or(READ_LEN, |rest| rest.min(READ_LEN));
+        let at = out.offset;
+        file.read_exact_at(&mut buf[..n], at).with_context(|| {
+            format!("reading the image at byte {at}; the file changed while it was read")
+        })?;
+        out.feed(&buf[..n])?;
+    }
+    out.finish()
+}
+
+/// What `send_sparse` reads from the open file at a time after the checked start.
+const READ_LEN: usize = 1 << 20;
+
+/// Turns buffers into sink calls: data as it comes, and zero runs as holes joined across buffers.
+struct Feeder<'a, S: SparseSink> {
+    sink: &'a mut S,
+    /// How many bytes of the image the sink has been given or has a hole pending for.
+    offset: u64,
+    /// Zeros not yet sent, which the next data or the end sends as one hole.
+    hole: u64,
+}
+
+impl<S: SparseSink> Feeder<'_, S> {
+    fn feed(&mut self, buf: &[u8]) -> Result<()> {
+        for run in chunks(buf) {
+            match run {
+                Run::Data(r) => self.data(&buf[r])?,
+                Run::Zero(r) => self.hole += (r.end - r.start) as u64,
+            }
+        }
+        self.offset += buf.len() as u64;
+        Ok(())
+    }
+
+    fn data(&mut self, bytes: &[u8]) -> Result<()> {
+        self.flush_hole()?;
+        self.sink.data(bytes)
+    }
+
+    fn flush_hole(&mut self) -> Result<()> {
+        if self.hole > 0 {
+            let len = std::mem::take(&mut self.hole);
+            self.sink.hole(len)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.flush_hole()
+    }
+}
+
+/// Uploads the image `source` into `vol`, which must be a fresh volume of the image's format and virtual size, over
+/// `conn`. The stream is sparse: zero runs go as holes, which read back as zeros even where the fresh volume held
+/// something (checked with a qcow2 volume on libvirt 12.0.0). The upload is exactly `source.file_len` bytes, the
+/// checked start first.
+///
+/// Every error path aborts the stream, because `virt`'s `Stream` panics on drop when freeing an unfinished stream
+/// fails.
+///
+/// # Errors
+///
+/// Fails when libvirt refuses the upload, when the file changed while it was read or the stream breaks. The volume is
+/// then in an undefined state, and the caller deletes it.
+pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source) -> Result<()> {
+    let stream = Stream::new(conn, 0).map_err(|e| anyhow!("opening a stream: {}", e.message()))?;
+    if let Err(e) = vol.upload(
+        &stream,
+        0,
+        source.file_len,
+        virt_sys::VIR_STORAGE_VOL_UPLOAD_SPARSE_STREAM,
+    ) {
+        let _ = stream.abort();
+        bail!("starting the upload: {}", e.message());
+    }
+    let sent = send_sparse(
+        &mut StreamSink(&stream),
+        &source.head,
+        &source.file,
+        source.file_len,
+    );
+    match sent {
+        Ok(()) => stream
+            .finish()
+            .map_err(|e| anyhow!("finishing the upload: {}", e.message())),
+        Err(e) => {
+            let _ = stream.abort();
+            Err(e)
+        }
+    }
+}
+
+/// A libvirt stream as a sink.
+struct StreamSink<'a>(&'a Stream);
+
+impl SparseSink for StreamSink<'_> {
+    fn data(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            match self.0.send(bytes) {
+                Ok(0) => bail!("the upload stream accepted no data"),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) => bail!("sending data: {}", e.message()),
+            }
+        }
+        Ok(())
+    }
+
+    fn hole(&mut self, len: u64) -> Result<()> {
+        send_hole(self.0, len)
+    }
+}
+
+/// Skips `len` bytes of the upload with `virStreamSendHole`, which `virt` 0.4.3 does not wrap.
+fn send_hole(stream: &Stream, len: u64) -> Result<()> {
+    let len = i64::try_from(len).context("a hole is longer than libvirt takes")?;
+    // SAFETY: `stream.as_ptr()` is the pointer of a live stream, which is neither finished nor freed while the caller
+    // holds the borrow, and `virStreamSendHole` only reads its arguments. Flags is 0, the only value libvirt defines.
+    let rc = unsafe { virt_sys::virStreamSendHole(stream.as_ptr(), len, 0) };
+    if rc < 0 {
+        bail!(
+            "skipping a hole: {}",
+            virt::error::Error::last_error().message()
+        );
+    }
+    Ok(())
+}
+
+/// Reads the XML of the uploaded volume `vol` and deletes the volume when it shows a backing file or a format other
+/// than `expected`.
+///
+/// # Errors
+///
+/// Fails when the XML cannot be read or shows either, and then the volume is gone.
+pub fn verify_volume(vol: &StorageVol, expected: Format) -> Result<()> {
+    let checked = vol
+        .get_xml_desc(0)
+        .map_err(|e| anyhow!("reading the uploaded volume: {}", e.message()))
+        .and_then(|xml| check_volume_xml(&xml, expected));
+    if checked.is_err() {
+        let _ = vol.delete(0);
+    }
+    checked
+}
+
+/// Refuses an image whose virtual size is above `max_disk_gib`, whose data is above `max_image_gib` or does not fit
+/// into `free` bytes.
+///
+/// # Errors
+///
+/// Fails on each of those, naming the limit and the figures.
+pub fn check_size_limits(
+    max_disk_gib: u64,
+    max_image_gib: u64,
+    virtual_size: u64,
+    data_len: u64,
+    free: u64,
+) -> Result<()> {
+    const GIB: u64 = 1 << 30;
+    if virtual_size > max_disk_gib.saturating_mul(GIB) {
+        bail!(
+            "the image's virtual size is {} GiB, above manage.max_disk_gib = {max_disk_gib}",
+            gib_text(virtual_size)
+        );
+    }
+    if data_len > max_image_gib.saturating_mul(GIB) {
+        bail!(
+            "the image holds {} GiB of data, above limits.max_disk_image_gib = {max_image_gib}; import it with \
+             template_create and make the VM from that template instead",
+            gib_text(data_len)
+        );
+    }
+    if data_len > free {
+        bail!(
+            "the image holds {} GiB of data, and the disk pool's filesystem has {} GiB free for an ordinary user",
+            gib_text(data_len),
+            gib_text(free)
+        );
+    }
+    Ok(())
+}
+
+/// `bytes` in GiB, to two decimals.
+pub fn gib_text(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// The first child element of `node` named `tag`.
+fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
+    node.children().find(|n| n.has_tag_name(tag))
+}
+
+/// Refuses a volume whose libvirt XML names a backing file or a format other than `expected`.
+///
+/// # Errors
+///
+/// Fails on each of those, and on XML that does not parse.
+pub fn check_volume_xml(xml: &str, expected: Format) -> Result<()> {
+    let doc = roxmltree::Document::parse(xml).context("parsing the volume XML")?;
+    let root = doc.root_element();
+    let backing = child(root, "backingStore")
+        .and_then(|b| child(b, "path"))
+        .and_then(|p| p.text())
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    if let Some(path) = backing {
+        bail!("libvirt shows a backing file, {path}, for the uploaded volume");
+    }
+    let format = child(root, "target")
+        .and_then(|t| child(t, "format"))
+        .and_then(|f| f.attribute("type"))
+        .context("the volume XML names no format")?;
+    if format != expected.as_str() {
+        bail!(
+            "libvirt reads the uploaded volume as {format}, not {}",
+            expected.as_str()
+        );
+    }
+    Ok(())
+}
+
 /// Free bytes an unprivileged user can still write on the filesystem that holds `dir`.
 ///
 /// libvirt reports the root-reserved blocks as free as well, so a check against its figure could eat into the reserve.
@@ -271,7 +579,6 @@ pub fn check_head(head: &[u8], forced_raw: bool, file_len: u64) -> Result<Checke
 /// # Errors
 ///
 /// Fails when `statvfs` fails on `dir`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub fn unprivileged_free_bytes(dir: &Path) -> Result<u64> {
     let stat = rustix::fs::statvfs(dir)
         .with_context(|| format!("reading the free space of {}", dir.display()))?;
@@ -952,5 +1259,404 @@ mod tests {
         let file = open_nofollow(&image).unwrap();
         assert!(read_head(&file, 4096).is_err());
         assert_eq!(read_head(&file, 100).unwrap(), vec![1u8; 100]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Data(Vec<u8>),
+        Hole(u64),
+    }
+
+    /// A sink that records what `send_sparse` sends, and fails on request.
+    #[derive(Default)]
+    struct Recorder {
+        events: Vec<Event>,
+        /// Fails the call with this index, counting from zero.
+        fail_at: Option<usize>,
+        calls: usize,
+    }
+
+    impl Recorder {
+        fn step(&mut self) -> Result<()> {
+            let call = self.calls;
+            self.calls += 1;
+            if self.fail_at == Some(call) {
+                bail!("the stream broke at call {call}");
+            }
+            Ok(())
+        }
+
+        /// The bytes the volume would hold: data as sent, holes as zeros.
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for event in &self.events {
+                match event {
+                    Event::Data(d) => out.extend_from_slice(d),
+                    Event::Hole(n) => out.resize(out.len() + usize::try_from(*n).unwrap(), 0),
+                }
+            }
+            out
+        }
+    }
+
+    impl SparseSink for Recorder {
+        fn data(&mut self, bytes: &[u8]) -> Result<()> {
+            self.step()?;
+            self.events.push(Event::Data(bytes.to_vec()));
+            Ok(())
+        }
+
+        fn hole(&mut self, len: u64) -> Result<()> {
+            self.step()?;
+            self.events.push(Event::Hole(len));
+            Ok(())
+        }
+    }
+
+    /// `n` bytes that are never zero and differ from block to block.
+    fn data_of(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i / BLOCK) as u8 ^ seed ^ (i as u8 | 1))
+            .map(|b| if b == 0 { 1 } else { b })
+            .collect()
+    }
+
+    /// Writes `bytes` to a new file in `tree`'s share, opens it as `open_source` does and returns the source.
+    fn source_of(tree: &Tree, name: &str, bytes: &[u8]) -> Source {
+        let path = tree.share.join(name);
+        fs::write(&path, bytes).unwrap();
+        open_source(&tree.config, &tree.pools(), s(&path), false).unwrap()
+    }
+
+    fn send(source: &Source) -> Recorder {
+        let mut sink = Recorder::default();
+        send_sparse(&mut sink, &source.head, &source.file, source.file_len).unwrap();
+        sink
+    }
+
+    #[test]
+    fn chunks_of_a_buffer_without_zero_blocks_is_one_data_run() {
+        assert_eq!(
+            chunks(&data_of(3 * BLOCK + 17, 3)),
+            vec![Run::Data(0..3 * BLOCK + 17)]
+        );
+        assert_eq!(chunks(&[]), vec![]);
+        assert_eq!(chunks(&[9; 100]), vec![Run::Data(0..100)]);
+    }
+
+    #[test]
+    fn chunks_finds_leading_trailing_and_embedded_zero_runs() {
+        let mut buf = vec![0u8; 2 * BLOCK];
+        buf.extend(data_of(BLOCK, 1));
+        buf.extend(vec![0u8; 3 * BLOCK]);
+        buf.extend(data_of(2 * BLOCK, 2));
+        buf.extend(vec![0u8; BLOCK]);
+        assert_eq!(
+            chunks(&buf),
+            vec![
+                Run::Zero(0..2 * BLOCK),
+                Run::Data(2 * BLOCK..3 * BLOCK),
+                Run::Zero(3 * BLOCK..6 * BLOCK),
+                Run::Data(6 * BLOCK..8 * BLOCK),
+                Run::Zero(8 * BLOCK..9 * BLOCK),
+            ]
+        );
+    }
+
+    #[test]
+    fn chunks_sends_a_zero_run_that_does_not_fill_a_block_as_data() {
+        // Data, then zeros from byte 2048 to 10240, then data: only the block 4096..8192 is all zeros.
+        let mut buf = vec![5u8; 2048];
+        buf.extend(vec![0u8; 8192]);
+        buf.extend(vec![6u8; 2048]);
+        assert_eq!(
+            chunks(&buf),
+            vec![
+                Run::Data(0..BLOCK),
+                Run::Zero(BLOCK..2 * BLOCK),
+                Run::Data(2 * BLOCK..buf.len()),
+            ]
+        );
+        // A run of fewer than a block stays data.
+        let mut short = vec![5u8; BLOCK];
+        short.extend(vec![0u8; BLOCK - 1]);
+        short.extend(vec![5u8; BLOCK]);
+        assert_eq!(chunks(&short), vec![Run::Data(0..short.len())]);
+    }
+
+    #[test]
+    fn chunks_reads_a_short_last_block_as_a_block() {
+        assert_eq!(chunks(&[0; 5000]), vec![Run::Zero(0..5000)]);
+        let mut buf = vec![0u8; BLOCK];
+        buf.extend(vec![0u8; 10]);
+        buf[BLOCK + 3] = 1;
+        assert_eq!(
+            chunks(&buf),
+            vec![Run::Zero(0..BLOCK), Run::Data(BLOCK..BLOCK + 10)]
+        );
+    }
+
+    #[test]
+    fn chunks_covers_a_buffer_without_gaps_and_zero_runs_are_zero() {
+        let mut state = 12345u32;
+        let mut buf = Vec::new();
+        for _ in 0..200 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let len = (state >> 16) as usize % 9000;
+            let zero = state & 1 == 0;
+            buf.extend(vec![if zero { 0u8 } else { 7 }; len]);
+        }
+        let mut at = 0;
+        for run in chunks(&buf) {
+            let (range, zero) = match run {
+                Run::Data(r) => (r, false),
+                Run::Zero(r) => (r, true),
+            };
+            assert_eq!(range.start, at, "a run starts where the last ended");
+            assert!(range.end > range.start);
+            if zero {
+                assert!(buf[range.clone()].iter().all(|b| *b == 0));
+                assert_eq!(range.start % BLOCK, 0);
+            }
+            at = range.end;
+        }
+        assert_eq!(at, buf.len());
+    }
+
+    #[test]
+    fn send_sparse_reproduces_a_file_with_every_kind_of_zero_run() {
+        let tree = Tree::new("sparse-mix");
+        let mut bytes = data_of(10_000, 1);
+        bytes.extend(vec![0u8; 100 * 1024]);
+        bytes.extend(data_of(5000, 2));
+        bytes.extend(vec![0u8; 3 << 20]);
+        bytes.extend(data_of(HEAD_LEN, 3));
+        bytes.extend(vec![0u8; 2 << 20]);
+        let source = source_of(&tree, "mix.img", &bytes);
+        let sink = send(&source);
+        assert_eq!(sink.bytes(), bytes);
+        // The 3 MiB run starts and ends inside a block, so the hole covers it less up to two partial blocks, and it
+        // is one hole although the run spans several reads.
+        let big: Vec<u64> = sink
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Hole(n) if *n >= 1 << 20 => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            big.len() == 2 && big[0] >= (3 << 20) - 2 * BLOCK as u64,
+            "{big:?}"
+        );
+    }
+
+    #[test]
+    fn send_sparse_joins_zero_runs_across_reads_and_ends_with_a_trailing_hole() {
+        let tree = Tree::new("sparse-join");
+        let mut bytes = vec![0u8; 5 << 20];
+        bytes.extend(data_of(BLOCK, 4));
+        let source = source_of(&tree, "lead.img", &bytes);
+        assert_eq!(
+            send(&source).events,
+            vec![Event::Hole(5 << 20), Event::Data(data_of(BLOCK, 4))]
+        );
+
+        let mut bytes = data_of(BLOCK, 5);
+        bytes.extend(vec![0u8; 2 << 20]);
+        let source = source_of(&tree, "trail.img", &bytes);
+        assert_eq!(
+            send(&source).events,
+            vec![Event::Data(data_of(BLOCK, 5)), Event::Hole(2 << 20)]
+        );
+    }
+
+    #[test]
+    fn send_sparse_sends_the_checked_head_and_never_reads_those_bytes_again() {
+        let tree = Tree::new("sparse-head");
+        let bytes = data_of(HEAD_LEN + 3 * BLOCK, 6);
+        let source = source_of(&tree, "head.img", &bytes);
+        // Change the file under the open handle, as another process could after the check.
+        let other = fs::OpenOptions::new()
+            .write(true)
+            .open(&source.path)
+            .unwrap();
+        other.write_all_at(&[0xEE; 4096], 0).unwrap();
+        let sink = send(&source);
+        assert_eq!(
+            &sink.bytes()[..HEAD_LEN],
+            &bytes[..HEAD_LEN],
+            "the head is the checked buffer"
+        );
+        assert_eq!(&sink.bytes()[HEAD_LEN..], &bytes[HEAD_LEN..]);
+    }
+
+    #[test]
+    fn send_sparse_reads_from_the_open_file_and_not_from_the_path() {
+        let tree = Tree::new("sparse-path");
+        let bytes = data_of(HEAD_LEN + 5 * BLOCK, 7);
+        let source = source_of(&tree, "swap.img", &bytes);
+        // Another file takes the name after the check: a reopen of the path would read it.
+        let replacement = tree.share.join("replacement.img");
+        fs::write(&replacement, data_of(bytes.len(), 99)).unwrap();
+        fs::rename(&replacement, &source.path).unwrap();
+        assert_eq!(send(&source).bytes(), bytes);
+    }
+
+    #[test]
+    fn send_sparse_sends_no_more_than_the_length_the_check_saw() {
+        let tree = Tree::new("sparse-grow");
+        let bytes = data_of(HEAD_LEN + 2 * BLOCK, 8);
+        let source = source_of(&tree, "grow.img", &bytes);
+        // The file grows after the check, by data and by a long zero run.
+        let other = fs::OpenOptions::new()
+            .append(true)
+            .open(&source.path)
+            .unwrap();
+        other
+            .write_all_at(&data_of(1 << 20, 9), source.file_len)
+            .unwrap();
+        other
+            .write_all_at(&[0u8; 1 << 20], source.file_len + (1 << 20))
+            .unwrap();
+        let sink = send(&source);
+        assert_eq!(sink.bytes(), bytes, "the appended bytes are not sent");
+    }
+
+    #[test]
+    fn send_sparse_refuses_a_file_that_shrank_and_a_head_longer_than_the_length() {
+        let tree = Tree::new("sparse-short");
+        let bytes = data_of(HEAD_LEN + 2 * BLOCK, 10);
+        let source = source_of(&tree, "short.img", &bytes);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source.path)
+            .unwrap()
+            .set_len(HEAD_LEN as u64)
+            .unwrap();
+        let err = send_sparse(
+            &mut Recorder::default(),
+            &source.head,
+            &source.file,
+            source.file_len,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("changed"), "{err:#}");
+        let err =
+            send_sparse(&mut Recorder::default(), &source.head, &source.file, 100).unwrap_err();
+        assert!(format!("{err:#}").contains("longer"), "{err:#}");
+    }
+
+    #[test]
+    fn send_sparse_stops_at_the_first_sink_failure() {
+        let tree = Tree::new("sparse-fail");
+        let mut bytes = data_of(BLOCK, 11);
+        bytes.extend(vec![0u8; 1 << 20]);
+        bytes.extend(data_of(BLOCK, 12));
+        let source = source_of(&tree, "fail.img", &bytes);
+        let mut sink = Recorder {
+            fail_at: Some(1),
+            ..Recorder::default()
+        };
+        let err = send_sparse(&mut sink, &source.head, &source.file, source.file_len).unwrap_err();
+        assert!(format!("{err:#}").contains("broke"), "{err:#}");
+        assert_eq!(sink.calls, 2, "nothing is sent after the failure");
+    }
+
+    #[test]
+    fn open_source_reports_the_data_a_sparse_file_holds_apart_from_its_length() {
+        let tree = Tree::new("data-len");
+        let dense = source_of(&tree, "dense.img", &data_of(1 << 20, 13));
+        assert!(dense.data_len > 0 && dense.data_len <= dense.file_len);
+        let sparse_path = tree.share.join("sparse.img");
+        let f = fs::File::create(&sparse_path).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.write_all_at(&data_of(BLOCK, 14), 0).unwrap();
+        let sparse = open_source(&tree.config, &tree.pools(), s(&sparse_path), false).unwrap();
+        assert_eq!(sparse.file_len, 64 << 20);
+        assert!(
+            sparse.data_len < sparse.file_len / 2,
+            "a 64 MiB file with one block of data has data_len {}",
+            sparse.data_len
+        );
+    }
+
+    const VOLUME: &str = "<volume type='file'><name>vm.img</name><capacity unit='bytes'>4294967296</capacity>\
+        <allocation unit='bytes'>1073745920</allocation><physical unit='bytes'>4294967296</physical>\
+        <target><path>/pool/vm.img</path><format type='raw'/></target></volume>";
+
+    #[test]
+    fn a_volume_with_the_probed_format_and_no_backing_file_passes() {
+        check_volume_xml(VOLUME, Format::Raw).unwrap();
+        let qcow2 = VOLUME.replace("type='raw'", "type='qcow2'");
+        check_volume_xml(&qcow2, Format::Qcow2).unwrap();
+        let empty = VOLUME.replace(
+            "</volume>",
+            "<backingStore><path></path></backingStore></volume>",
+        );
+        check_volume_xml(&empty, Format::Raw).unwrap();
+    }
+
+    #[test]
+    fn a_volume_with_a_backing_file_or_another_format_is_refused() {
+        let backed = VOLUME.replace(
+            "</volume>",
+            "<backingStore><path>/etc/shadow</path><format type='raw'/></backingStore></volume>",
+        );
+        let msg = format!("{:#}", check_volume_xml(&backed, Format::Raw).unwrap_err());
+        assert!(
+            msg.contains("backing") && msg.contains("/etc/shadow"),
+            "{msg}"
+        );
+        // libvirt reads a raw upload that starts with the qcow2 magic as qcow2.
+        let msg = format!(
+            "{:#}",
+            check_volume_xml(&VOLUME.replace("type='raw'", "type='qcow2'"), Format::Raw)
+                .unwrap_err()
+        );
+        assert!(msg.contains("qcow2") && msg.contains("raw"), "{msg}");
+        let msg = format!(
+            "{:#}",
+            check_volume_xml(&VOLUME.replace("type='raw'", "type='vmdk'"), Format::Qcow2)
+                .unwrap_err()
+        );
+        assert!(msg.contains("vmdk"), "{msg}");
+        assert!(check_volume_xml("<volume><target/></volume>", Format::Raw).is_err());
+        assert!(check_volume_xml("not xml", Format::Raw).is_err());
+    }
+
+    #[test]
+    fn the_size_limits_hold_at_their_edges_and_the_refusals_carry_the_numbers() {
+        let gib = 1u64 << 30;
+        // Virtual size.
+        check_size_limits(32, 8, 32 * gib, gib, 10 * gib).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_size_limits(32, 8, 32 * gib + 1, gib, 10 * gib).unwrap_err()
+        );
+        assert!(
+            msg.contains("manage.max_disk_gib") && msg.contains("32"),
+            "{msg}"
+        );
+        // Data size, with the way out for an image above the cap.
+        check_size_limits(32, 8, 32 * gib, 8 * gib, 10 * gib).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_size_limits(32, 8, 32 * gib, 8 * gib + 1, 10 * gib).unwrap_err()
+        );
+        assert!(
+            msg.contains("limits.max_disk_image_gib") && msg.contains("8"),
+            "{msg}"
+        );
+        assert!(msg.contains("template_create"), "{msg}");
+        // Free space.
+        check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib - 1).unwrap_err()
+        );
+        assert!(msg.contains("free"), "{msg}");
+        // A cap near the top of the range does not overflow.
+        check_size_limits(u64::MAX, u64::MAX, 1, 1, 1).unwrap();
     }
 }
