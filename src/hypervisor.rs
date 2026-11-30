@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use virt::connect::Connect;
 use virt::domain::Domain;
+use virt::storage_pool::StoragePool;
 use virt::sys;
 
 use crate::config::Config;
@@ -286,6 +287,48 @@ pub(crate) fn resolve_existing(path: &std::path::Path) -> PathBuf {
     }
 }
 
+/// How often `refresh_pool` tries, and how long it waits between tries: up to about 10 s in all.
+const REFRESH_TRIES: u32 = 50;
+const REFRESH_PAUSE: Duration = Duration::from_millis(200);
+
+/// Rescans `pool`. libvirt refuses a rescan with "pool has asynchronous jobs running" while another volume create is
+/// running on the pool, such as one of a parallel `create_vm`, so that refusal alone is tried again after a short
+/// pause. The error is libvirt's message, and any other error ends the attempts.
+///
+/// # Errors
+///
+/// Fails with libvirt's message when the rescan fails for any other reason, or is still refused after the last try.
+pub(crate) fn refresh_pool(pool: &StoragePool) -> std::result::Result<(), String> {
+    retry_while_busy(REFRESH_TRIES, REFRESH_PAUSE, || {
+        pool.refresh(0)
+            .map(drop)
+            .map_err(|e| e.message().to_string())
+    })
+}
+
+/// Whether libvirt's message says the pool is busy with another job.
+fn pool_is_busy(message: &str) -> bool {
+    message.contains("has asynchronous jobs running")
+}
+
+/// Runs `op` up to `tries` times, `pause` apart, for as long as it fails because the pool is busy.
+fn retry_while_busy(
+    tries: u32,
+    pause: Duration,
+    mut op: impl FnMut() -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Err(message) if pool_is_busy(&message) && attempt < tries => {
+                attempt += 1;
+                std::thread::sleep(pause);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 /// The `<target><path>` of a storage pool's XML, if it has one.
 pub(crate) fn pool_target(xml: &str) -> Result<Option<PathBuf>> {
     let doc = roxmltree::Document::parse(xml).context("parsing storage pool XML")?;
@@ -338,5 +381,35 @@ mod tests {
         );
         assert_eq!(resolve_existing(&link), real);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_busy_pool_is_tried_again_and_any_other_error_is_not() {
+        let busy = "internal error: pool 'agent-vms' has asynchronous jobs running";
+        let mut calls = 0;
+        let outcome = retry_while_busy(5, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(busy.to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((outcome, calls), (Ok(()), 3));
+        // Another error ends the attempts at once, and its message is the result.
+        let mut calls = 0;
+        let outcome = retry_while_busy(5, Duration::ZERO, || {
+            calls += 1;
+            Err("pool is not active".to_string())
+        });
+        assert_eq!((outcome, calls), (Err("pool is not active".to_string()), 1));
+        // A pool that stays busy fails after the last try with libvirt's message.
+        let mut calls = 0;
+        let outcome = retry_while_busy(5, Duration::ZERO, || {
+            calls += 1;
+            Err(busy.to_string())
+        });
+        assert_eq!((outcome, calls), (Err(busy.to_string()), 5));
+        assert!(pool_is_busy(busy) && !pool_is_busy("no such pool"));
     }
 }

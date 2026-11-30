@@ -574,9 +574,8 @@ pub trait VolumeXml {
 
 impl VolumeXml for StoragePool {
     fn refresh(&self) -> Result<()> {
-        StoragePool::refresh(self, 0)
-            .map(drop)
-            .map_err(|e| anyhow!("refreshing the storage pool: {}", e.message()))
+        crate::hypervisor::refresh_pool(self)
+            .map_err(|message| anyhow!("refreshing the storage pool: {message}"))
     }
 
     fn volume_xml(&self, name: &str) -> Result<String> {

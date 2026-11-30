@@ -2853,9 +2853,8 @@ trait PoolListing {
 impl PoolListing for StoragePool {
     fn refresh(&self) -> Result<()> {
         let name = self.get_name().unwrap_or_default();
-        StoragePool::refresh(self, 0)
-            .map(drop)
-            .map_err(|e| anyhow!("cannot refresh storage pool '{name}': {}", e.message()))
+        hypervisor::refresh_pool(self)
+            .map_err(|message| anyhow!("cannot refresh storage pool '{name}': {message}"))
     }
 
     fn has_volume(&self, name: &str) -> Result<bool> {
@@ -2937,12 +2936,8 @@ pub fn refresh_pool(hv: &Hypervisor) -> Result<()> {
     hv.with_conn(|conn| {
         let pool = StoragePool::lookup_by_name(conn, &m.disk_pool)
             .map_err(|e| anyhow!("storage pool '{}': {}", m.disk_pool, e.message()))?;
-        pool.refresh(0).map_err(|e| {
-            anyhow!(
-                "cannot refresh storage pool '{}': {}",
-                m.disk_pool,
-                e.message()
-            )
+        hypervisor::refresh_pool(&pool).map_err(|message| {
+            anyhow!("cannot refresh storage pool '{}': {message}", m.disk_pool)
         })?;
         Ok(())
     })
@@ -3005,11 +3000,10 @@ pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
         // Rescan so the pool lists the file libvirt made at this start; the caller skips its own rescan after a
         // record. The listing proves nothing about which start made the file: `firmware_record_due` decided that
         // from the listing before the start.
-        pool.refresh(0).map_err(|e| {
+        hypervisor::refresh_pool(&pool).map_err(|message| {
             anyhow!(
-                "cannot refresh storage pool '{}': {}",
-                hv.config.manage.disk_pool,
-                e.message()
+                "cannot refresh storage pool '{}': {message}",
+                hv.config.manage.disk_pool
             )
         })?;
         let dir = pool_dir(&pool)?.ok_or_else(|| anyhow!("the pool has no directory"))?;

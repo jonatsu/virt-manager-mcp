@@ -83,10 +83,11 @@ that name that already exists, names it, and leaves it alone: remove it with the
 error. Before the copy starts, the call runs the same checks as a new empty disk, such as a leftover `<name>.vars` or
 `<name>.tpm` and the TPM requirements, checks the pool's free space for an ordinary user, and reserves the most data the
 copy may write. A parallel `create_vm` with `disk_image` is refused, naming the figures, when its reservation and those
-of the copies running would pass the free space, and the copies running count toward `manage.max_vms`. After the copy,
-it rescans the pool, reads the volume back from libvirt, and deletes it and fails when libvirt shows a backing file or
-another format. A failure at any step deletes the volume, and one that cannot delete it names the volume and the
-`virsh vol-delete` command that removes it.
+of the copies running would pass the free space, and the copies running count toward `manage.max_vms`. The pool rescans
+that the call makes, which libvirt refuses while another create runs on the pool, are tried again for up to 10 seconds.
+After the copy, it rescans the pool, reads the volume back from libvirt, and deletes it and fails when libvirt shows a
+backing file or another format. A failure at any step deletes the volume, and one that cannot delete it names the volume
+and the `virsh vol-delete` command that removes it.
 
 `limits.max_disk_image_gib`, 8 by default, caps the data in the image, which keeps the copy within a client's call
 timeout. A larger image is refused. The copy counts the data it sends, and stops with an error and deletes the volume

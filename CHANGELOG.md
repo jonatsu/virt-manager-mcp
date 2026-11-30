@@ -46,7 +46,9 @@ Notable changes for people who run the server and for the agents that use it, ne
   its virtual size plus room for its tables is refused. While one `disk_image` copy runs, another `create_vm` with
   `disk_image` is refused when the two could not fit together in the pool's free space, and the copies in progress
   count toward `manage.max_vms`. A `create_vm` that fails, at the copy or at the definition of the VM, and cannot
-  delete its volumes names each volume and the `virsh vol-delete` command that removes it.
+  delete its volumes names each volume and the `virsh vol-delete` command that removes it. A rescan of the disk pool
+  that libvirt refuses with "pool has asynchronous jobs running", because another volume is being created, is tried
+  again for up to 10 seconds, so parallel calls do not fail on it.
 
 - `create_vm` has a new parameter `disk_bus`: `virtio` (the default), `sata` or `usb` for the system disk, imported or
   new. A USB disk is removable. A SATA disk takes one of the six SATA ports with the CD-ROM drives, and `create_vm`
