@@ -146,6 +146,69 @@
     }
   },
   {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-xu",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "disk_gib": 1,
+      "firmware": "bios",
+      "disk_bus": "usb",
+      "iso": "${iso}/install.iso",
+      "driver_iso": "${iso}/drivers.iso",
+      "extra_isos": [
+        "${iso}/e1.iso",
+        "${iso}/e2.iso",
+        "${iso}/e3.iso",
+        "${iso}/e4.iso"
+      ]
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-xu'",
+        "usb bus"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-xu"
+    },
+    "expect": {
+      "matches": "(?s)\"bus\": \"usb\".*\"target\": \"sda\".*\"source\": \"[^\"]*/e4\\.iso\",\\s+\"target\": \"sdg\""
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-xu"
+    },
+    "expect": {
+      "contains": "VM 't-xu': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-xu",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-xu' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-xu"
+    },
+    "expect": {
+      "contains": "deleted VM 't-xu'"
+    }
+  },
+  {
     "tool": "create_vm_from_template",
     "args": {
       "name": "t-xt",
