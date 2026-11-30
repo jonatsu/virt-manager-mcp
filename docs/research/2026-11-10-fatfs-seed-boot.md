@@ -4,7 +4,7 @@ Date: 2026-11-10. Host: as in [`2026-11-09-cloud-init-overlay-probe.md`](2026-11
 after a host restart. Guest: Debian 13 `genericcloud` amd64, build `20261103-2651` from
 `cloud.debian.org/images/cloud/trixie/latest`, SHA-512 verified; kernel `6.12.115+deb13.1-cloud-amd64`.
 
-This note answers unit 1 of [`disposable-vms-implementation-plan.md`](../plans/disposable-vms-implementation-plan.md):
+This note answers unit 1 of [`disposable-vms-implementation-plan.md`](../plans/archive/disposable-vms-implementation-plan.md):
 does cloud-init accept a seed image built in memory with the `fatfs` crate?
 
 ## Method

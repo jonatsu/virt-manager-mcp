@@ -104,7 +104,7 @@ Reviews of earlier work found these. None blocks the server's use.
     as CLIXML whenever it runs `-EncodedCommand`, whatever `-OutputFormat` says. An agent's command now runs through
     `-Command -OutputFormat Text` as a script block decoded from base64, which keeps the command line ASCII, and a
     last line keeps the exit status `-Command` gives. On `t-win11`, ten probe commands kept their exit codes, and
-    `win-exec.json` checks a failing command's text ([run record](followups-run-2-implementation-plan.md)).
+    `win-exec.json` checks a failing command's text ([run record](archive/followups-run-2-implementation-plan.md)).
 16. **A restart of `QEMU-GA` can leave a Windows guest's agent unreachable.** With `virtio-win` 0.1.302, 4 of about 22
     restarts left libvirt reporting the channel disconnected until a power cycle
     ([probe note](../research/2026-11-11-windows-jobs-probe.md)). Retry with a newer `virtio-win`, and report it
@@ -112,7 +112,7 @@ Reviews of earlier work found these. None blocks the server's use.
 17. **Done: `exec` refuses `args` given with `command`.** It ran the command line without the arguments and reported
     no error, so `sha256sum` with `args` hashed empty input
     ([probe note](../research/2026-11-11-transfer-probe.md)). It now refuses the combination before any guest call
-    ([plan](transfer-followups-implementation-plan.md)).
+    ([plan](archive/transfer-followups-implementation-plan.md)).
 18. **Done: `VIRTMANAGER_OCR_DOWNLOAD=1` downloads the OCR models.** While `display.ocr_models` is unset, the server
     downloads the models after startup, with `curl`, into `$XDG_DATA_HOME/virtmanager-mcp/ocr-models`. It runs in
     the background so that the client's handshake never waits for it, and a failure never stops the server.
@@ -125,16 +125,16 @@ Reviews of earlier work found these. None blocks the server's use.
     push write anywhere. The push creates the directory with a protected access list, checks it, and gives the tree
     its inherited list back after the unpack
     ([probe note](../research/2026-11-13-windows-followups-probe.md),
-    [plan](transfer-followups-implementation-plan.md)). Follow-up 23 holds what stays open.
+    [plan](archive/transfer-followups-implementation-plan.md)). Follow-up 23 holds what stays open.
 20. **Done: Windows directory transfers work with paths that are not ASCII.** Pushes to `C:\Windows\Temp\vmm-日本`
     and `vmm-été` already worked. Pulls from them failed, because the guest agent fails a `guest-exec` whose arguments
     are not ASCII, so such a pull now runs `tar.exe` from PowerShell. A pull of a tree holding a name outside the
     guest's ANSI code page fails with a message naming that cause
     ([probe note](../research/2026-11-13-windows-followups-probe.md),
-    [plan](transfer-followups-implementation-plan.md)).
+    [plan](archive/transfer-followups-implementation-plan.md)).
 21. **Done: a Windows push retries its cleanup after a timed-out unpack.** A timeout is now an error type of its own,
     and after a timed-out unpack or inherit step the cleanup tries again every second for up to 10 s, as the pull
-    retries removing its archive ([plan](transfer-followups-implementation-plan.md)).
+    retries removing its archive ([plan](archive/transfer-followups-implementation-plan.md)).
 22. **Done: `exec` refuses text the Windows guest agent cannot pass.** The guest agent fails a `guest-exec` whose
     program path or arguments are not ASCII, and libvirt reports only `failed to parse JSON: invalid utf-8 string`
     ([probe note](../research/2026-11-13-windows-followups-probe.md)). On `t-win11`, a non-ASCII `env` entry fails
@@ -148,13 +148,14 @@ Reviews of earlier work found these. None blocks the server's use.
     One `Place` step then runs a C# helper that PowerShell compiles with `Add-Type`: it opens each directory of the
     target's path without following reparse points, moves the tree into place, or copies it when the target is on
     another drive, gives it the parent's access list, and deletes a replaced tree, all on open handles
-    ([design](windows-push-staging-design.md), [plan and run record](windows-push-staging-implementation-plan.md)).
-    Refusing such parents would have blocked pushes into a user's own folders. `win-push-place.json` and
-    `win-push-volume.json` cover user-owned parents, junctions and a second volume.
+    ([design](windows-push-staging-design.md),
+    [plan and run record](archive/windows-push-staging-implementation-plan.md)). Refusing such parents would have
+    blocked pushes into a user's own folders. `win-push-place.json` and `win-push-volume.json` cover user-owned parents,
+    junctions and a second volume.
 24. **Done: the Windows transfer scripts write their error text as UTF-8.** Every script in `src/winsteps/` that
     writes to stderr does so through a UTF-8 writer with `AutoFlush`, as `pull-pack.ps1` did, so a non-ASCII path in
     a message arrives intact. `pull-prepare.ps1` writes no error text. `win-transfer.json` checks one such message
-    under code page 437 ([run record](followups-run-2-implementation-plan.md)).
+    under code page 437 ([run record](archive/followups-run-2-implementation-plan.md)).
 25. **Done: a Windows push's archive no longer inherits its parent's access list.** The guest agent wrote
     `.vmm-<id>.tar` beside the target before the staging directory existed. Under `C:\Users\Public`, files that
     `SYSTEM` creates inherit `INTERACTIVE:(M,DC)`, so an interactive user could rewrite the archive before `tar.exe`
@@ -284,8 +285,8 @@ it is built.
    the test bed. `reset_vm` returns a VM to its template's state, and VMs with a lifetime expire through a sweep.
    `scripts/make-template.sh` builds a Debian 13 template. Design:
    [`disposable-vms-design.md`](disposable-vms-design.md). Evidence:
-   [`disposable-vms-implementation-plan.md`](disposable-vms-implementation-plan.md), whose execution record holds each
-   unit's commits, test-bed results and reviews, and
+   [`disposable-vms-implementation-plan.md`](archive/disposable-vms-implementation-plan.md), whose execution record
+   holds each unit's commits, test-bed results and reviews, and
    [`2026-11-10-fatfs-seed-boot.md`](../research/2026-11-10-fatfs-seed-boot.md).
 2. **Done: reliable interaction with a live guest.** An agent knows when a guest is ready and does not lose input, with
    or without a guest agent: installers, bootloaders, kernels, Windows and appliances. `wait_for` waits on console
@@ -293,24 +294,24 @@ it is built.
    screenshots, paced console input, and background jobs on Linux and Windows. Design:
    [`live-interaction-design.md`](live-interaction-design.md). It was built in three runs, and each plan's execution
    record holds the commits, test-bed results and reviews:
-   - [run 1](live-interaction-run-1-implementation-plan.md): console, guest-agent, command and job waits, paced
+   - [run 1](archive/live-interaction-run-1-implementation-plan.md): console, guest-agent, command and job waits, paced
      `console_write`, and Linux jobs, with the OpenWrt guest `t-owrt`;
-   - [run 2](live-interaction-run-2-implementation-plan.md): screen waits through `ocrs` 0.14, region screenshots and
-     the `mouse` tool, with the guests `t-inst` and `t-win`;
-   - [run 3](live-interaction-run-3-implementation-plan.md): Windows jobs, started through WMI and run as `SYSTEM`,
-     and the command and job conditions on Windows, with the Windows 11 guest `t-win11`
+   - [run 2](archive/live-interaction-run-2-implementation-plan.md): screen waits through `ocrs` 0.14, region
+     screenshots and the `mouse` tool, with the guests `t-inst` and `t-win`;
+   - [run 3](archive/live-interaction-run-3-implementation-plan.md): Windows jobs, started through WMI and run as
+     `SYSTEM`, and the command and job conditions on Windows, with the Windows 11 guest `t-win11`
      ([probe note](../research/2026-11-11-windows-jobs-probe.md)).
 3. **Done: moving code and results in and out.** An agent pushes a checkout in and pulls artifacts or logs back
    without passing them through its context, and reaches services in the guest at its address. Design:
    [`guest-transfer-design.md`](guest-transfer-design.md), accepted. It covers pulling files and directories into
    operator-set pull directories, pushing directories, background copies, and `vm_addresses`, in two runs. Port
    forwarding is left to outcomes 6 and 7, where the host cannot route to a guest.
-   - Done: [run 1](guest-transfer-run-1-implementation-plan.md) built `copy_from_vm`, `copy_dir_to_vm`,
+   - Done: [run 1](archive/guest-transfer-run-1-implementation-plan.md) built `copy_from_vm`, `copy_dir_to_vm`,
      `copy_dir_from_vm`, background copies with `transfer_done`, and `vm_addresses`, for Linux guests. On `t-win11`
      the file tools work, and `vm_addresses` returns an empty list because that guest has no network interface. Its
      execution record holds the commits, test-bed results and reviews.
-   - Done: [run 2](guest-transfer-run-2-implementation-plan.md) built `copy_dir_to_vm` and `copy_dir_from_vm` for
-     Windows guests through the guest's own `tar.exe`, tested on `t-win11`
+   - Done: [run 2](archive/guest-transfer-run-2-implementation-plan.md) built `copy_dir_to_vm` and `copy_dir_from_vm`
+     for Windows guests through the guest's own `tar.exe`, tested on `t-win11`
      ([probe note](../research/2026-11-12-windows-tar-probe.md)). Its execution record holds the commits, test-bed
      results and reviews.
 4. **Done: seeing what happened.** When something fails in the guest, an agent can find out why. A VM this server
@@ -319,8 +320,8 @@ it is built.
    that happened outside any tool call, and `wait_for` can wait on them. `vm_stats` reports CPU, memory, disk, network
    and filesystem use. Created VMs get a panic device, balloon statistics and the crash action `manage.on_crash`.
    Design: [`seeing-what-happened-design.md`](seeing-what-happened-design.md). Its
-   [plan](seeing-what-happened-implementation-plan.md)'s execution record holds each unit's commits, test-bed results
-   and reviews, with the [crash and events probe](../research/2026-11-23-crash-and-events-probe.md).
+   [plan](archive/seeing-what-happened-implementation-plan.md)'s execution record holds each unit's commits, test-bed
+   results and reviews, with the [crash and events probe](../research/2026-11-23-crash-and-events-probe.md).
 5. **Custom templates and images.** An agent tests images built anywhere, such as installer ISOs and disk images from
    a Nix build, and keeps a prepared VM as a template: a fully updated Windows 11 with WSL, or a desktop to compare
    settings against. A template is a VM's disk together with its UEFI variables, so a Secure Boot certificate update

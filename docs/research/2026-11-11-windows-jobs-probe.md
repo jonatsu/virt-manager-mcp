@@ -1,7 +1,7 @@
 # Windows jobs probe (2026-11-11)
 
 This probe settles, on a real Windows guest, the mechanisms behind the six design amendments in
-[`live-interaction-run-3-implementation-plan.md`](../plans/live-interaction-run-3-implementation-plan.md). They cover
+[`live-interaction-run-3-implementation-plan.md`](../plans/archive/live-interaction-run-3-implementation-plan.md). They cover
 how a job starts and survives a restart of the guest agent, and how its output, exit code and liveness are read
 through the agent. They also cover how a job is stopped and how its directory is protected.
 

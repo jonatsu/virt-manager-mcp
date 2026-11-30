@@ -1,6 +1,6 @@
 # Disposable VMs from templates: implementation plan
 
-Status: plan for roadmap outcome 1, built from [`disposable-vms-design.md`](disposable-vms-design.md) and revised for
+Status: plan for roadmap outcome 1, built from [`disposable-vms-design.md`](../disposable-vms-design.md) and revised for
 the plan-critic review of 2026-11-09. The design owns behaviour; this plan owns order and checks. Progress goes in
 the execution record at the end.
 
@@ -87,7 +87,7 @@ as `t-tpl-build` with 1 vCPU and 1 GiB and a seed that installs the guest agent,
 `cloud-init clean --logs --machine-id` through the agent, powers off and undefines the domain. It builds that seed
 with `xorriso`, as the probe did, because the script runs before the server is configured. It uses one vCPU because
 the fresh cloud image reset in a loop on its first boots with two
-([`2026-11-10-fatfs-seed-boot.md`](../research/2026-11-10-fatfs-seed-boot.md)). The how-to goes in
+([`2026-11-10-fatfs-seed-boot.md`](../../research/2026-11-10-fatfs-seed-boot.md)). The how-to goes in
 `docs/how-to/create-a-template-by-hand.md`, linked from the README.
 
 **Verification.** `shellcheck` and `shfmt` pass through `pre-commit`. Running the script for `tpl-debian13.qcow2`
@@ -209,7 +209,7 @@ against the design and this plan. Both close before the outcome counts as done.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
-| 1 Seed image | `aacafce`, `6a92967`, `bae9a5a` | `fatfs` seed applied: [`2026-11-10-fatfs-seed-boot.md`](../research/2026-11-10-fatfs-seed-boot.md) | `code-reviewer`: approved; its three optional findings applied (flush errors, plain meta-data tokens, exact header line) |
+| 1 Seed image | `aacafce`, `6a92967`, `bae9a5a` | `fatfs` seed applied: [`2026-11-10-fatfs-seed-boot.md`](../../research/2026-11-10-fatfs-seed-boot.md) | `code-reviewer`: approved; its three optional findings applied (flush errors, plain meta-data tokens, exact header line) |
 | 2 Template script | `0a9f510` | built `tpl-debian13.qcow2` (3 GiB) in 57 s; no `t-tpl-build` domain or seed left; a second run refused; bad names and missing pools refused; SHA-256 `c280796e3989db6bb1331cd76344730afd889fd6302a750e424449ce08d101c9`. The README link to `docs/how-to/create-a-template-by-hand.md` lands with unit 8's README section, because the tools it describes do not exist before then | self-review |
 | 3 Template config | `65d83ed` | unit tests: defaults, parsing, refusals (firmware, os, unknown key, template names, volume paths, zero lifetime), hostname rule; the example config parses | `code-reviewer` (Opus, with unit 4): approved, no findings |
 | 4 Volumes and domain XML | `25e43c0` | unit tests: create_vm XML (targets, boot order, firmware, no UUID), template XML (seed read-only raw vdb, UUID, MAC, owner attributes), owner round trip, foreign and renamed owner elements not owned, overlay XML; `lifecycle-guardrails.json` (VMs renamed `t-new*`) shows create_vm and its refusals unchanged and leaves no volume | `code-reviewer` (Opus, with unit 3): approved, no findings; its note on the `AGENTS.md` ownership text is fixed in `14a3d5e` |

@@ -1,10 +1,10 @@
 # Follow-ups 17 and 19 to 21: implementation plan
 
 Status: approved; built. Built from roadmap follow-ups 17 and 19 to 21 in
-[`fork-roadmap.md`](fork-roadmap.md) at `d41fa1c`, and from [`guest-transfer-design.md`](guest-transfer-design.md),
-which owns the behaviour of the transfer tools. Evidence is in
-[`2026-11-13-windows-followups-probe.md`](../research/2026-11-13-windows-followups-probe.md). This plan owns order and
-checks. Progress goes in the execution record at the end.
+[`fork-roadmap.md`](../fork-roadmap.md) at `d41fa1c`, and from
+[`guest-transfer-design.md`](../guest-transfer-design.md), which owns the behaviour of the transfer tools. Evidence is
+in [`2026-11-13-windows-followups-probe.md`](../../research/2026-11-13-windows-followups-probe.md). This plan owns order
+and checks. Progress goes in the execution record at the end.
 
 ## Overview
 

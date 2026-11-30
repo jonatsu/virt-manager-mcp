@@ -1,6 +1,6 @@
 # Guest panics, crash devices and libvirt event sequences (2026-11-23)
 
-Probe for unit 3 of the [outcome 4 plan](../plans/seeing-what-happened-implementation-plan.md). libvirt 12.0.0 on
+Probe for unit 3 of the [outcome 4 plan](../plans/archive/seeing-what-happened-implementation-plan.md). libvirt 12.0.0 on
 `qemu:///system`; `virsh event --all --loop --timestamp` ran throughout. The Linux guest was `t-pr`, made by
 `create_vm_from_template` from `debian13` (BIOS, kernel `6.12.115+deb13.1-cloud-amd64`) and given, with `virt-xml`,
 `<panic model='isa'/>`, `<stats period='5'/>` in its balloon, and each `<on_crash>` value. The Windows guest was

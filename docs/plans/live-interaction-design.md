@@ -318,10 +318,11 @@ published.
    for `screen_settled`, before it types.
 
 The run-2 evidence for risks 1, 6 and 7 is in the execution record of
-[`live-interaction-run-2-implementation-plan.md`](live-interaction-run-2-implementation-plan.md), and the OCR probe is
-[`2026-11-10-ocr-probe.md`](../research/2026-11-10-ocr-probe.md). The run-3 evidence for risks 3 and 6 is in the
-execution record of [`live-interaction-run-3-implementation-plan.md`](live-interaction-run-3-implementation-plan.md)
-and in [`2026-11-11-windows-jobs-probe.md`](../research/2026-11-11-windows-jobs-probe.md).
+[`live-interaction-run-2-implementation-plan.md`](archive/live-interaction-run-2-implementation-plan.md), and the OCR
+probe is [`2026-11-10-ocr-probe.md`](../research/2026-11-10-ocr-probe.md). The run-3 evidence for risks 3 and 6 is in
+the execution record of
+[`live-interaction-run-3-implementation-plan.md`](archive/live-interaction-run-3-implementation-plan.md) and in
+[`2026-11-11-windows-jobs-probe.md`](../research/2026-11-11-windows-jobs-probe.md).
 
 ## Open questions
 
