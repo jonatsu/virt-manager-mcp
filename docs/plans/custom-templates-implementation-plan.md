@@ -1147,6 +1147,12 @@ Judgement calls and parked questions:
   has a place. A template with both a `.qcow2` and an `.img` volume is incomplete. Until unit 21, a captured UEFI
   template would start a VM with fresh variables; release C ships units 16 to 21 together, so no release carries that
   gap. Undo: revert `0d08417`.
+- Unit 14: `open_source` takes the pool directories of every pool, as `Hypervisor::pool_targets` lists them, and
+  resolves each itself; unit 15 passes that list. It refuses VMDK, QED, VHD, VHDX, VDI, LUKS and gzip, zstd, xz and
+  bzip2 signatures even with `forced_raw`, because the design refuses every format but raw and qcow2. A hard link in a
+  share to a file outside it is not refused: making one needs write access to the share, the kernel's
+  `protected_hardlinks` limits the targets, and refusing every linked file would reject ordinary ones. Undo: revert
+  `201dd18`.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1163,7 +1169,7 @@ Judgement calls and parked questions:
 | 11 Config templates: hardware | `ba8723e`, `b754312` | Gate green, 604 tests, also on Rust 1.94; `templates-hardware`, `hibernate` with its template part, `tpm`, `templates-tpm`, `templates-create`, `templates-reset` and `uefi-vars` pass; `tpm-refused` skips because the gate passes | Self-review by the main session; tests were written beside the code, not first |
 | 12 Config templates: seed and raw disks | `3ca964d`, `c75e468` | Gate green, 610 tests, also on Rust 1.94; tests written first; `templates-seed-raw` (a raw template and one without a seed disk, each reset), `templates-create`, `templates-hardware` and the reset cases pass | Self-review by the main session |
 | 13 Template records and the pool resolver | `0d08417`, `0a34aac` | Gate green, 626 tests, also on Rust 1.94; record tests written first against a fake store; `agent-templates-gating` lists `tpl@t-broken.meta` as incomplete, and hand-made ready, building and missing-`.vars` records listed as expected on the pool; review fixes in `258ed46`, 630 tests | Sonnet `code-reviewer`: ready, no blocking finding; fixed in `258ed46`: a test-bed refusal of an unusable template, the usable list sorted by template name, a stale module doc, and bounds in `decode` on `vcpus`, `memory_mib`, `capture_id` and error text |
-| 14 Image source checks |  |  |  |
+| 14 Image source checks | `7fcd820`, `201dd18` | Gate green, 656 tests, also on Rust 1.94; tests written first against stubs, and the symlink and `/proc/self/fd` tests shown failing with each check removed; review fixes in `201dd18`, 658 tests, each new test shown failing first | Sonnet `code-reviewer` and security review: ready after changes; fixed in `201dd18`: a pool directory behind a symlink or `..` escaped the pool refusal, other pools than `disk_pool` were not refused, foreign formats and unknown qcow2 incompatible bits were accepted, a dead bound check |
 | 15 Sparse upload, `disk_image`, `disk_bus` |  |  |  |
 | 16 `template_create` imports an image |  |  |  |
 | 17 `template_delete` |  |  |  |
