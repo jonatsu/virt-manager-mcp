@@ -21,6 +21,16 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
 - Write plans and designs in the project's own voice. State what holds and what was decided, not who decided it or
   when, and never refer to the maintainer in the third person.
 
+## Where to read
+
+- Read before work that could change the project's purpose, goals, constraints or scope:
+  [the project goals](docs/goals.md).
+- Read when a change affects what operators or agents see, to find each page that must change with it:
+  [the documentation index](docs/README.md).
+- Read when you plan, record or close work: [the roadmap](docs/plans/fork-roadmap.md).
+- Read before a libvirt-backed test: [the test bed](tests/testbed/README.md).
+- Read before a release or a version bump: [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Build gate
 
 Building needs the libvirt development files (`libvirt-dev` on Debian and Ubuntu). The pre-commit hooks for the
