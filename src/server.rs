@@ -70,6 +70,8 @@ const CREATE_TOOLS: &[&str] = &["create_vm"];
 const TEMPLATE_TOOLS: &[&str] = &["list_templates", "create_vm_from_template"];
 /// Behind [manage] create and `agent_templates`, whatever the config's templates are.
 const AGENT_TEMPLATE_CREATE_TOOLS: &[&str] = &["template_create"];
+/// Behind [manage] delete and `agent_templates`: an agent-made template is deleted like a VM.
+const AGENT_TEMPLATE_DELETE_TOOLS: &[&str] = &["template_delete"];
 /// Behind [manage] create and delete with at least one template, because a reset destroys disk state.
 const RESET_TOOLS: &[&str] = &["reset_vm"];
 const DELETE_TOOLS: &[&str] = &["delete_vm"];
@@ -648,6 +650,14 @@ pub struct TemplateCreateParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct TemplateDeleteParams {
+    /// Name of an agent-made template, as `list_templates` shows it, finished or incomplete. A template from the
+    /// server's config is refused.
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateFromTemplateParams {
     /// Name of the new VM, also its hostname: lowercase letters, digits and hyphens, starting with a letter, not
     /// ending with a hyphen, at most 63 characters.
@@ -798,6 +808,10 @@ pub fn hidden_tools(config: &Config) -> Vec<&'static str> {
         off(
             m.create && m.delete && templates::has_source(m),
             RESET_TOOLS,
+        ),
+        off(
+            templates::delete_offered(config),
+            AGENT_TEMPLATE_DELETE_TOOLS,
         ),
         off(m.delete, DELETE_TOOLS),
         off(m.reconfigure, RECONFIGURE_TOOLS),
@@ -2206,6 +2220,31 @@ impl VirtServer {
             destructive_hint = true,
             idempotent_hint = false
         ),
+        description = "Delete an agent-made template, finished, half-built or damaged: its disk, its firmware \
+        variables and its record, the record last. The call is refused while any volume in any active storage pool \
+        backs onto the template's disk (the reply gives the count; delete those VMs first), while an import of the \
+        template still runs, and for a template from the server's config. A volume the server cannot \
+        read also refuses the call and is named. Any agent may delete any agent-made template. Cannot be undone."
+    )]
+    async fn template_delete(
+        &self,
+        Parameters(p): Parameters<TemplateDeleteParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.blocking(move |s| {
+            let msg = manage::delete_template(&s.hv, &p.name, &|name| {
+                s.transfers.template_import_running(name)
+            })?;
+            Ok(vec![ContentBlock::text(msg)])
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        ),
         description = "Return a VM made by create_vm_from_template to its template's state: it is powered off, its \
         disks, snapshots and attached disks are replaced by fresh ones from the template, and it starts again with \
         the same name, MAC address, hardware and expiry. Everything written to its disks is lost. VMs made by \
@@ -2843,6 +2882,12 @@ fn manage_instructions(m: &crate::config::Manage) -> String {
             m.max_templates, m.max_template_gib
         ));
     }
+    if m.agent_templates && m.delete {
+        out.push_str(
+            " template_delete deletes an agent-made template, and is refused while a VM's disk backs onto it, so delete \
+             those VMs first.",
+        );
+    }
     out
 }
 
@@ -3026,7 +3071,7 @@ mod tests {
     #[test]
     fn every_tool_states_its_hints() {
         let tools = VirtServer::tool_router().list_all();
-        assert_eq!(tools.len(), 48);
+        assert_eq!(tools.len(), 49);
         let read_only_mode = hidden_tools(
             &toml::from_str(
                 r#"
@@ -3428,6 +3473,86 @@ mod tests {
             toml::from_str("volume = \"tpl.qcow2\"").unwrap(),
         );
         assert!(hidden_tools(&table).contains(&"template_create"));
+    }
+
+    #[test]
+    fn template_delete_shows_only_with_the_agent_switch_and_delete() {
+        let config = |delete: bool, switch: bool, read_only: bool| -> Config {
+            let mut config: Config = toml::from_str(&format!(
+                "read_only = {read_only}\n[manage]\ncreate = true\ndelete = {delete}\nagent_templates = {switch}\n"
+            ))
+            .unwrap_or_default();
+            config.manage.create = true;
+            config.manage.delete = delete;
+            config.manage.agent_templates = switch;
+            config.manage.disk_pool = "pool".into();
+            config.read_only = read_only;
+            config
+        };
+        for (delete, switch, read_only, shown) in [
+            (true, true, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, false, false),
+            (true, true, true, false),
+        ] {
+            let config = config(delete, switch, read_only);
+            let hidden = hidden_tools(&config);
+            let case = format!("delete {delete}, switch {switch}, read_only {read_only}");
+            assert_eq!(!hidden.contains(&"template_delete"), shown, "{case}");
+            assert_eq!(templates::delete_offered(&config), shown, "{case}");
+        }
+        // A config template and delete do not offer it: only the switch lets agents make templates, and so delete them.
+        let mut table = config(true, false, false);
+        table.manage.templates.insert(
+            "debian".into(),
+            toml::from_str("volume = \"tpl.qcow2\"").unwrap(),
+        );
+        assert!(hidden_tools(&table).contains(&"template_delete"));
+    }
+
+    #[test]
+    fn template_delete_takes_a_name_and_nothing_else_and_is_destructive() {
+        let ok = serde_json::from_value::<TemplateDeleteParams>(json!({ "name": "t-x" })).unwrap();
+        assert_eq!(ok.name, "t-x");
+        for bad in [
+            json!({}),
+            json!({ "name": "t-x", "force": true }),
+            json!({ "name": "t-x", "volume": "tpl@t-x.qcow2" }),
+        ] {
+            assert!(
+                serde_json::from_value::<TemplateDeleteParams>(bad.clone()).is_err(),
+                "{bad} was accepted"
+            );
+        }
+        let tools = VirtServer::tool_router().list_all();
+        let tool = tools.iter().find(|t| t.name == "template_delete").unwrap();
+        let a = tool.annotations.as_ref().unwrap();
+        assert_eq!(
+            (a.read_only_hint, a.destructive_hint),
+            (Some(false), Some(true))
+        );
+        assert_eq!(tool.input_schema["additionalProperties"], json!(false));
+        let props = tool.input_schema["properties"].as_object().unwrap();
+        assert_eq!(props.keys().collect::<Vec<_>>(), ["name"]);
+    }
+
+    #[test]
+    fn the_instructions_name_template_delete_with_the_switch_and_delete() {
+        let mut m = crate::config::Manage {
+            create: true,
+            agent_templates: true,
+            ..Default::default()
+        };
+        assert!(!manage_instructions(&m).contains("template_delete"));
+        m.delete = true;
+        let text = manage_instructions(&m);
+        assert!(
+            text.contains("template_delete") && text.contains("backs onto"),
+            "{text}"
+        );
+        m.agent_templates = false;
+        assert!(!manage_instructions(&m).contains("template_delete"));
     }
 
     #[test]

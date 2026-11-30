@@ -1,0 +1,232 @@
+[
+  {
+    "tool": "__list__",
+    "expect": {
+      "contains": [
+        "- template_delete(",
+        "- template_create("
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tdone",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "contains": "imported template 't-tdone'"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tdv1",
+      "template": "t-tdone",
+      "start": false
+    },
+    "expect": {
+      "contains": "created VM 't-tdv1' from template 't-tdone'"
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdone"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-tdone' was not deleted",
+        "1 volume backs onto its disk"
+      ],
+      "absent": "t-tdv1"
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-tdone\"",
+        "\"vms_using_it\": 1",
+        "\"name\": \"t-tdbroken\"",
+        "the record does not parse"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tdv1"
+    },
+    "expect": {
+      "contains": "t-tdv1"
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdone"
+    },
+    "expect": {
+      "contains": [
+        "deleted template 't-tdone'",
+        "tpl@t-tdone.qcow2",
+        "tpl@t-tdone.meta"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "absent": "t-tdone"
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdone"
+    },
+    "expect": {
+      "error": true,
+      "contains": "no template named 't-tdone'"
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "debian13"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "'debian13' is a template from the server's config",
+        "no tool deletes one"
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "../agent-vms/tpl-debian13"
+    },
+    "expect": {
+      "error": true,
+      "contains": "is not a template name"
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdnone"
+    },
+    "expect": {
+      "error": true,
+      "contains": "no template named 't-tdnone'"
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-tdbroken\"",
+        "\"name\": \"debian13\""
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdbroken"
+    },
+    "expect": {
+      "contains": [
+        "deleted template 't-tdbroken': tpl@t-tdbroken.meta",
+        "its record did not parse"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tdrun",
+      "image": "${share}/random3g.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdrun"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-tdrun' is being imported",
+        "transfer_done"
+      ]
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 8
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 30
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "imported template 't-tdrun'"
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tdrun"
+    },
+    "expect": {
+      "contains": [
+        "deleted template 't-tdrun'",
+        "tpl@t-tdrun.img",
+        "tpl@t-tdrun.meta"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "absent": [
+        "t-tdrun",
+        "t-tdbroken"
+      ]
+    }
+  }
+]

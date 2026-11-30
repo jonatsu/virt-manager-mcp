@@ -13,7 +13,7 @@ use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 use virt::sys;
 
-use crate::config::{Firmware, GuestOs, Manage, SecureBoot, Seed, Template, is_hostname};
+use crate::config::{Config, Firmware, GuestOs, Manage, SecureBoot, Seed, Template, is_hostname};
 use crate::manage::{
     check_memory, check_secure_boot, check_vcpus, disk_pool, parse_disks, uses_volume,
     volume_format,
@@ -98,6 +98,11 @@ pub struct Resolved {
 /// Whether any template source exists: a config template, or agents may make their own.
 pub fn has_source(m: &Manage) -> bool {
     m.agent_templates || !m.templates.is_empty()
+}
+
+/// Whether `template_delete` is offered: agents may make templates and delete, and the server is not read-only.
+pub fn delete_offered(config: &Config) -> bool {
+    config.manage.agent_templates && config.manage.delete && !config.read_only
 }
 
 /// The names of the templates the config defines, in order.

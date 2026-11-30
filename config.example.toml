@@ -64,7 +64,8 @@ max_lifetime_minutes = 1440 # longest lifetime an agent may give a VM made from 
 on_crash = "preserve"       # or "destroy": what a crashed VM made by this server does; preserve keeps
                             # it stopped in place, holding its memory, until stopped with force
 # Shows the template tools and keeps the expiry sweep running when no template is configured below, for
-# templates agents make themselves. Needs create = true.
+# templates agents make themselves. Needs create = true. With delete = true as well, agents may delete the templates
+# they made, as long as no VM's disk is backed by one.
 agent_templates = false
 # What agent_templates allows: most templates the pool may hold, and most GiB they may occupy together (the space
 # allocated on disk, not the disks' virtual sizes). An import or a capture that would pass either is refused with the

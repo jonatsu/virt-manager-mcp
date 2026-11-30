@@ -37,8 +37,10 @@ use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
 mod import;
+mod template_delete;
 
 pub use import::{NewTemplate, PreparedImport, prepare_import};
+pub use template_delete::delete_template;
 
 /// XML namespace of the metadata element that marks VMs created by this server.
 const OWNER_NS: &str = "http://virtmanager-mcp/owner/1";

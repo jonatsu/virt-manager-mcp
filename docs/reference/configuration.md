@@ -17,7 +17,8 @@ The server refuses a file with an unknown key.
   `read_only`;
 - `[manage]`: VM management, which is off by default, and `[manage.templates.<name>]` for VMs made from templates,
   which may also record `memory_mib`, `vcpus`, `tpm`, `hibernate` and `seed`; `manage.agent_templates` is the switch for
-  templates that agents make, and it needs `manage.create`; `manage.max_templates` and `manage.max_template_gib` cap
+  templates that agents make, and it needs `manage.create`, while `manage.delete` lets agents delete them again;
+  `manage.max_templates` and `manage.max_template_gib` cap
   how many agent-made templates the pool holds and how much space they occupy;
 - `[limits]`: timeouts and size caps, such as `exec_timeout_secs`, `max_output_bytes`, `max_wait_secs` and
   `max_pull_bytes`, `max_disk_image_gib` for the data a `create_vm` `disk_image` may copy, and `console_log_bytes` for

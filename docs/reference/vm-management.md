@@ -281,6 +281,36 @@ volume. A config template, which has no record, keeps the volume it names.
   reasons appear in `incomplete`;
 - its seed is `nocloud` and its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
 
+### Delete a template
+
+`template_delete` deletes an agent-made template, finished, half-built or damaged. It needs `manage.agent_templates` and
+`manage.delete`, and read-only mode hides it. The call takes the template's `name`, as `list_templates` shows it, in
+either of its lists. Any agent may delete any agent-made template. A template from the config is refused, because the
+operator owns it.
+
+The call runs under the management lock, which `create_vm_from_template` also takes while it makes an overlay, so no VM
+can be made from the template while the call checks and deletes. It then refuses, and deletes nothing, in these cases:
+
+- A volume in any active storage pool, not only `manage.disk_pool`, names the template's disk as its backing file. The
+  reply gives the count, and the server log names the volumes. Delete the VMs made from the template first.
+- A volume of an active pool cannot be read, so the server cannot tell whether it backs onto the template. The reply
+  names the volume and why.
+- The record does not say `ready`, and this server's transfer for the template's import still runs. Wait for it with
+  `wait_for` and a lone `transfer_done` condition. Once no import runs, the same call deletes a template whose record
+  says `building` or does not parse, and a template with no disk volume at all.
+- The pool has no record `tpl@<name>.meta` for the name. Volumes that carry a template's name but have no record are no
+  template: the reply names them and the `virsh vol-delete` commands that remove them.
+
+The server deletes `tpl@<name>.qcow2` or `tpl@<name>.img`, then `tpl@<name>.vars` if it exists, and the record last. It
+derives the volume names from the template name and takes nothing from the record, and it touches only volumes of
+`manage.disk_pool`. Before it deletes anything, and again before it deletes the record, it reads the record and checks
+that it still carries the ID it had at the start, so a name that another import claimed in between is left alone. A
+volume that cannot be deleted stops the call and leaves the record, so `list_templates` still shows the template under
+`incomplete`, and the same call again finishes the job.
+
+The check sees only volumes that libvirt lists in its pools, so a disk outside every pool that backs onto a template is
+invisible to it. It does not see an import that runs in another server process either.
+
 ### Lifetime and expiry
 
 With `lifetime_minutes`, at most `max_lifetime_minutes`, the server deletes the VM and its disks once the time has

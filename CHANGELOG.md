@@ -16,6 +16,12 @@ Notable changes for people who run the server and for the agents that use it, ne
   the copy ends, `list_templates` shows the template under `incomplete`; then it shows it as `imported`, with the
   transfer ID as its ID. A failed copy deletes its volume and its record.
 
+- `template_delete` deletes an agent-made template: its disk, its firmware variables and, last, its record. It is shown
+  while `manage.agent_templates` and `manage.delete` are on. Any agent may delete any agent-made template, a half-built
+  or damaged one included. The call is refused, with nothing deleted, while a volume in any active storage pool backs
+  onto the template's disk (the reply gives the count and the server log names the volumes), while a volume cannot be
+  read, while the template's import still runs, and for a template from the config.
+
 - `manage.max_templates`, 4 by default, caps how many agent-made templates the pool holds, finished or not.
   `manage.max_template_gib`, 100 by default, caps the space they occupy together, counted as allocated on disk. An
   import that would pass either is refused with the numbers. An import counts toward neither `manage.max_vms` nor

@@ -314,7 +314,7 @@ fn import_reply(name: &str, record: &Record, format: Format, size: ImageSize) ->
 
 /// Why a step left a record as it was.
 #[derive(Debug, PartialEq, Eq)]
-enum RecordLeft {
+pub(super) enum RecordLeft {
     /// The record is another import's, so it was not written or deleted. The text says whose.
     NotMine(String),
     /// The record could not be read, twice, so nobody knows whose it is, and it was not written or deleted. The text is
@@ -325,7 +325,7 @@ enum RecordLeft {
 }
 
 /// A record store that also tells whether a volume exists and deletes one.
-trait RecordVolumes: RecordStore {
+pub(super) trait RecordVolumes: RecordStore {
     /// Whether the pool has the volume.
     fn exists(&self, volume: &str) -> std::result::Result<bool, String>;
     /// Deletes the volume.
@@ -351,7 +351,7 @@ impl RecordVolumes for PoolStore<'_> {
 /// Reads the record of template `name`, once more if the first read fails, and checks that it is the import `id`'s own.
 /// Another import may hold the name by now, after a delete freed it, and a write or a delete would then reach that
 /// import's record.
-fn check_owner(
+pub(super) fn check_owner(
     store: &dyn RecordStore,
     name: &str,
     id: &str,
@@ -415,7 +415,7 @@ fn left_note(config: &Config, name: &str, left: &RecordLeft) -> String {
 }
 
 /// The command that deletes `volume` from the disk pool.
-fn vol_delete_command(config: &Config, volume: &str) -> String {
+pub(super) fn vol_delete_command(config: &Config, volume: &str) -> String {
     format!(
         "virsh -c {} vol-delete --pool {} {volume}",
         config.uri, config.manage.disk_pool

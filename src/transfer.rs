@@ -206,6 +206,19 @@ impl Transfers {
         started
     }
 
+    /// Whether a template import named `template` is running: a transfer that has not ended and has no UUID, which is
+    /// what an import's owner looks like. A VM's copy of the same name has a UUID and never counts.
+    pub fn template_import_running(&self, template: &str) -> bool {
+        let (lock, _) = &*self.table;
+        let table = lock
+            .lock()
+            .expect("no thread panics while holding this lock");
+        table
+            .entries
+            .values()
+            .any(|e| e.outcome.is_none() && e.uuid.is_empty() && e.vm == template)
+    }
+
     /// The transfer `id` of the VM named `vm`, refusing an unknown ID and a transfer of another VM.
     #[cfg(test)]
     pub fn status(&self, id: &str, vm: Option<&str>) -> Result<Status> {
@@ -494,6 +507,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown transfer"), "{err}");
+    }
+
+    #[test]
+    fn a_template_import_is_running_until_it_ends_and_a_vms_copy_of_the_same_name_is_not_one() {
+        let transfers = Transfers::default();
+        let (go, gate) = mpsc::channel::<()>();
+        let template = Owner {
+            vm: "t-tpl".into(),
+            uuid: String::new(),
+        };
+        let id = transfers
+            .start(template, 4, move |_| {
+                gate.recv().unwrap();
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(transfers.template_import_running("t-tpl"));
+        assert!(!transfers.template_import_running("t-other"));
+        assert!(!transfers.template_import_running(""));
+        // A copy into a VM that has the template's name has a UUID, so it is no import.
+        let (go_vm, gate_vm) = mpsc::channel::<()>();
+        let vm_id = transfers
+            .start(owner("t-vmcopy"), 4, move |_| {
+                gate_vm.recv().unwrap();
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(!transfers.template_import_running("t-vmcopy"));
+        go.send(()).unwrap();
+        go_vm.send(()).unwrap();
+        for (id, vm) in [(&id, "t-tpl"), (&vm_id, "t-vmcopy")] {
+            transfers
+                .wait(
+                    id,
+                    Some(vm),
+                    Duration::from_secs(5),
+                    &never_cancelled,
+                    &|_| {},
+                )
+                .unwrap();
+        }
+        assert!(!transfers.template_import_running("t-tpl"));
     }
 
     #[test]

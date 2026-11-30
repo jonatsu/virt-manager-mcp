@@ -44,7 +44,7 @@ readonly UNITS=(
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
   diag-hidden
-  agent-templates-gating image-disk template-import
+  agent-templates-gating image-disk template-import template-delete
   screen-installer screen-windows win-exec win-screen win-network win-rdp
 )
 # Memory the host must have available before an OCR case starts its VM, in MiB: the VM's own plus 1 GiB.
@@ -1511,26 +1511,38 @@ unit_image_disk() {
   rm -f -- "${WORK:?}/vars.json"
 }
 
-# Deletes the volumes of the test templates $@, which are named t-*, with virsh: no tool deletes a template yet, and the
-# cleanup at the end of the run would remove them anyway. Only the four volumes that a name derives, `tpl@<name>.<ext>`.
-delete_test_templates() {
-  local name ext vol
+# Deletes the test templates $3..., which are named t-*, with template_delete through a server that runs under config
+# $2, and then checks that none of their four volumes `tpl@<name>.<ext>` is left. A template whose record is gone is
+# left to the cleanup at the end of the run, which removes tpl@t-* volumes, and the check names it.
+delete_test_templates() { # case config name...
+  local label=$1 config=$2 file=${WORK}/delete-templates.json name ext left=() names=()
+  shift 2
+  for name in "$@"; do
+    [[ ${name} == t-* ]] || continue
+    has_vol "tpl@${name}.meta" && names+=("${name}")
+  done
+  if ((${#names[@]} > 0)); then
+    jq -n '[$ARGS.positional[] | {tool: "template_delete", args: {name: .}}]' --args "${names[@]}" > "${file}" \
+      || record "${label}" failed "could not write ${file}"
+    python3 -I "${TESTBED}/mcp_call.py" "${file}" -- "${BIN}" --config "${config}" \
+      >> "${WORK}/logs/delete-templates.out" 2>&1 || record "${label}" failed "template_delete helper failed, see ${WORK}/logs/delete-templates.out"
+  fi
+  vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
   for name in "$@"; do
     [[ ${name} == t-* ]] || continue
     for ext in qcow2 img vars meta; do
-      vol=tpl@${name}.${ext}
-      has_vol "${vol}" || continue
-      vsh vol-delete --pool "${POOL}" "${vol}" > /dev/null || record template-import failed "could not delete ${vol}"
+      has_vol "tpl@${name}.${ext}" && left+=("tpl@${name}.${ext}")
     done
   done
+  ((${#left[@]} == 0)) || record "${label}" failed "template_delete left ${left[*]}"
 }
 
 # template-import imports images from ${SHARE} with template_create, under config-agent-templates.toml with
 # host_share_dirs set to ${SHARE}. The refusals leave no volume in the pool. The caps case runs with max_templates and
 # max_template_gib at 1. The main case runs with max_wait_secs and max_transfers at 1, so that the import of random3g.img
 # replies with a transfer, which a lone transfer_done waits for and a second import finds no slot beside. The VM case
-# imports debian13.img within one call and makes a BIOS and a UEFI VM from it. The unit deletes the templates with virsh
-# afterwards, and the pool lists what it listed before.
+# imports debian13.img within one call and makes a BIOS and a UEFI VM from it. The unit deletes the templates with
+# template_delete afterwards, and the pool lists what it listed before.
 unit_template_import() {
   local base=${WORK}/config-template-import.toml caps=${WORK}/config-template-import-caps.toml
   local slow=${WORK}/config-template-import-slow.toml avail before after
@@ -1560,11 +1572,51 @@ unit_template_import() {
   run_case template-import-caps "${caps}"
   run_case template-import "${slow}"
   run_case template-import-vms "${base}"
-  delete_test_templates t-ticap t-tirand t-tirand2 t-tideb
+  delete_test_templates template-import "${base}" t-ticap t-tirand t-tirand2 t-tideb
   vsh pool-refresh "${POOL}" > /dev/null || record template-import-vms failed "could not refresh the pool"
   after=$(pool_volumes)
   [[ ${before} == "${after}" ]] \
     || record template-import-vms failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
+  rm -f -- "${WORK:?}/vars.json"
+}
+
+# template-delete runs template_delete under config-agent-templates.toml with host_share_dirs set to ${SHARE}, a config
+# template debian13, and max_wait_secs 1. The unit first makes tpl@t-tdbroken.meta, a 64 KiB volume of x bytes that no
+# record parses from, which the case deletes through the tool. The case imports tiny.qcow2 as t-tdone, refuses to
+# delete it while t-tdv1 backs onto it, deletes it after t-tdv1 is gone, refuses a config template and bad names, and
+# refuses t-tdrun, an import of random3g.img that still runs, until it has finished. What a failed case leaves goes
+# through the tool as well, and the pool lists what it listed before.
+unit_template_delete() {
+  local config=${WORK}/config-template-delete.toml junk=${WORK}/t-tdbroken.meta before after
+  if has_vol tpl@t-tdbroken.meta; then
+    record template-delete failed "tpl@t-tdbroken.meta already exists; delete it first"
+    return
+  fi
+  if ! build_share_images; then
+    record template-delete failed "could not build the images in ${SHARE}"
+    return
+  fi
+  if ! sed -e "s|^host_share_dirs = \\[\\]\$|host_share_dirs = [\"${SHARE}\"]|" -e 's/^max_vms = 3$/max_vms = 4/' \
+    "${TESTBED}/config-agent-templates.toml" > "${config}" \
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${config}" || ! grep -qxF 'max_vms = 4' "${config}"; then
+    record template-delete failed "could not write ${config}"
+    return
+  fi
+  # The config ends with the [manage] table; its template and the limits follow it.
+  printf '\n[manage.templates.debian13]\nvolume = "tpl-debian13.qcow2"\ndescription = "Debian 13"\n\n[limits]\nmax_wait_secs = 1\n' >> "${config}"
+  before=$(pool_volumes)
+  head -c 65536 /dev/zero | tr '\0' x > "${junk}"
+  if ! vsh vol-create-as "${POOL}" tpl@t-tdbroken.meta 65536 --format raw > /dev/null \
+    || ! vsh vol-upload --pool "${POOL}" tpl@t-tdbroken.meta "${junk}" > /dev/null; then
+    record template-delete failed "could not make tpl@t-tdbroken.meta"
+    return
+  fi
+  printf '{"share": "%s"}\n' "${SHARE}" > "${WORK}/vars.json"
+  run_case template-delete "${config}"
+  delete_test_templates template-delete "${config}" t-tdone t-tdbroken t-tdrun
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] \
+    || record template-delete failed "the pool lists other volumes than before the case: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
   rm -f -- "${WORK:?}/vars.json"
 }
 
@@ -1646,6 +1698,7 @@ run_unit() {
     agent-templates-gating) unit_agent_templates_gating ;;
     image-disk) unit_image_disk ;;
     template-import) unit_template_import ;;
+    template-delete) unit_template_delete ;;
     transfer-* | addresses) unit_transfer "$1" ;;
     manage-lock) unit_manage_lock ;;
     memory-cap) unit_memory_cap ;;
