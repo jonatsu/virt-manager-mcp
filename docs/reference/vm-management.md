@@ -232,11 +232,13 @@ template when the copy finishes in time, and otherwise with a transfer ID. `wait
 condition reports how the copy ended, and its `vm` may name the template or be left out. The ID is also the template's
 ID in `list_templates`.
 
-Two caps keep imports from filling the pool, and both count every template in the pool, finished or not:
+Two caps limit the templates in the pool, and both count every template there, finished or not:
 
 - `manage.max_templates`, 4 by default, is how many templates the pool may hold;
 - `manage.max_template_gib`, 100 by default, is how much space their volumes may occupy together. It counts the space
-  allocated on disk, not the disks' virtual sizes, so a mostly empty 80 GiB disk costs what it holds.
+  allocated on disk, not the disks' virtual sizes, so a mostly empty 80 GiB disk costs what it holds. It also counts
+  what the imports running may still write, which their reservations hold, so that imports that start together cannot
+  each pass it on what is on disk.
 
 An import that would pass either is refused with the numbers, and so is one whose virtual size is above
 `manage.max_disk_gib` or whose data does not fit the pool's free space for an ordinary user. An import counts toward

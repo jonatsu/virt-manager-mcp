@@ -706,6 +706,15 @@ struct ReservationState {
     held: Vec<Held>,
 }
 
+/// What a reservation is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A copy that becomes a VM.
+    VmCopy,
+    /// An import that becomes a template.
+    Import,
+}
+
 #[derive(Debug)]
 struct Held {
     id: u64,
@@ -713,6 +722,9 @@ struct Held {
     budget: u64,
     /// Whether the copy becomes a VM and so takes one of `manage.max_vms`.
     vm: bool,
+    /// Whether the copy becomes an agent-made template, whose bytes `manage.max_template_gib` counts once they are on
+    /// disk and, until then, through this reservation.
+    template: bool,
 }
 
 impl ReservationState {
@@ -723,7 +735,7 @@ impl ReservationState {
     }
 
     /// Adds a reservation of `budget` bytes, refusing it when the budgets in flight and its own pass `free`.
-    fn add(&mut self, budget: u64, free: u64, vm: bool) -> Result<u64> {
+    fn add(&mut self, budget: u64, free: u64, kind: Kind) -> Result<u64> {
         let reserved = self.reserved();
         if reserved.saturating_add(budget) > free {
             bail!(
@@ -737,7 +749,12 @@ impl ReservationState {
         }
         let id = self.next;
         self.next += 1;
-        self.held.push(Held { id, budget, vm });
+        self.held.push(Held {
+            id,
+            budget,
+            vm: kind == Kind::VmCopy,
+            template: kind == Kind::Import,
+        });
         Ok(id)
     }
 }
@@ -767,7 +784,7 @@ impl Reservations {
     ) -> Result<ImageReservation> {
         let mut state = self.lock();
         room(state.held.iter().filter(|held| held.vm).count())?;
-        let id = state.add(budget, free, true)?;
+        let id = state.add(budget, free, Kind::VmCopy)?;
         Ok(self.guard(id))
     }
 
@@ -777,8 +794,8 @@ impl Reservations {
     /// # Errors
     ///
     /// Fails when the reservations in flight and `budget` together pass `free`.
-    pub fn reserve_space(&self, budget: u64, free: u64) -> Result<ImageReservation> {
-        let id = self.lock().add(budget, free, false)?;
+    pub fn reserve_import(&self, budget: u64, free: u64) -> Result<ImageReservation> {
+        let id = self.lock().add(budget, free, Kind::Import)?;
         Ok(self.guard(id))
     }
 
@@ -787,6 +804,15 @@ impl Reservations {
             owner: self.clone(),
             id,
         }
+    }
+
+    /// The bytes that the imports in flight may still write, which the template cap counts beside what is on disk.
+    pub fn import_bytes(&self) -> u64 {
+        self.lock()
+            .held
+            .iter()
+            .filter(|held| held.template)
+            .fold(0u64, |sum, held| sum.saturating_add(held.budget))
     }
 
     /// How many reservations are in flight.
@@ -2155,7 +2181,7 @@ mod tests {
     fn a_space_reservation_shares_the_free_space_but_is_no_vm_slot() {
         let reservations = Reservations::default();
         let seen = std::cell::RefCell::new(Vec::new());
-        let import = reservations.reserve_space(6 * GIB, FREE).unwrap();
+        let import = reservations.reserve_import(6 * GIB, FREE).unwrap();
         // The import is in flight, yet the room check of a VM copy sees no copy that counts toward `max_vms`.
         let copy = reservations
             .reserve(3 * GIB, FREE, |n| {
@@ -2171,7 +2197,7 @@ mod tests {
         assert!(err.to_string().contains("1 VMs are the limit"), "{err:#}");
         // The space is shared: 6 and 3 GiB are held, so another 2 GiB does not fit, whoever asks.
         for refused in [
-            reservations.reserve_space(2 * GIB, FREE).unwrap_err(),
+            reservations.reserve_import(2 * GIB, FREE).unwrap_err(),
             reservations.reserve(2 * GIB, FREE, |_| Ok(())).unwrap_err(),
         ] {
             let msg = format!("{refused:#}");
@@ -2182,20 +2208,40 @@ mod tests {
         }
         assert_eq!(reservations.in_flight(), 2);
         // A space reservation made while VM copies run is refused the same way, and fits when it is exact.
-        let exact = reservations.reserve_space(GIB, FREE).unwrap();
+        let exact = reservations.reserve_import(GIB, FREE).unwrap();
         drop((import, copy, exact));
         assert_eq!(reservations.in_flight(), 0);
     }
 
     #[test]
+    fn the_import_bytes_in_flight_count_imports_only_and_end_with_their_reservations() {
+        let reservations = Reservations::default();
+        assert_eq!(reservations.import_bytes(), 0);
+        let first = reservations.reserve_import(3 * GIB, FREE).unwrap();
+        let second = reservations.reserve_import(2 * GIB, FREE).unwrap();
+        // A copy that becomes a VM holds space too, but it is no template and counts toward no template cap.
+        let copy = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
+        assert_eq!(reservations.import_bytes(), 5 * GIB);
+        drop(first);
+        assert_eq!(reservations.import_bytes(), 2 * GIB);
+        drop((second, copy));
+        assert_eq!(reservations.import_bytes(), 0);
+        // A refused import holds nothing.
+        let held = reservations.reserve_import(9 * GIB, FREE).unwrap();
+        assert!(reservations.reserve_import(2 * GIB, FREE).is_err());
+        assert_eq!(reservations.import_bytes(), 9 * GIB);
+        drop(held);
+    }
+
+    #[test]
     fn a_reservation_moves_to_another_thread_and_frees_its_bytes_there() {
         let reservations = Reservations::default();
-        let held = reservations.reserve_space(9 * GIB, FREE).unwrap();
-        assert!(reservations.reserve_space(2 * GIB, FREE).is_err());
+        let held = reservations.reserve_import(9 * GIB, FREE).unwrap();
+        assert!(reservations.reserve_import(2 * GIB, FREE).is_err());
         // A transfer thread owns its reservation, so it cannot borrow the record.
         std::thread::spawn(move || drop(held)).join().unwrap();
         assert_eq!(reservations.in_flight(), 0);
-        reservations.reserve_space(2 * GIB, FREE).unwrap();
+        reservations.reserve_import(2 * GIB, FREE).unwrap();
     }
 
     const VOLUME: &str = "<volume type='file'><name>vm.img</name><capacity unit='bytes'>4294967296</capacity>\

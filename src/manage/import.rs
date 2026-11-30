@@ -195,18 +195,21 @@ struct ImportPlan {
 }
 
 /// Checks an image against the caps and the free space. Imports count toward neither `manage.max_vms` nor
-/// `limits.max_disk_image_gib`, which belongs to the copy that runs inside a `create_vm` call.
+/// `limits.max_disk_image_gib`, which belongs to the copy that runs inside a `create_vm` call. `in_flight` is the bytes
+/// that the imports running may still write, from `Reservations::import_bytes`, because their volumes show little
+/// allocation on disk yet.
 ///
 /// # Errors
 ///
 /// Fails, with the numbers, when the name is taken, the pool holds `manage.max_templates` templates, the image's virtual
-/// size is above `manage.max_disk_gib`, the templates and the image's data would pass `manage.max_template_gib`, or
-/// the data does not fit the free space.
+/// size is above `manage.max_disk_gib`, the templates, the imports running and the image's data would pass
+/// `manage.max_template_gib`, or the data does not fit the free space.
 fn plan_import(
     config: &Config,
     facts: &PoolFacts,
     size: ImageSize,
     name: &str,
+    in_flight: u64,
 ) -> Result<ImportPlan> {
     let m = &config.manage;
     check_name_free(config, &facts.template_volumes, name)?;
@@ -229,11 +232,14 @@ fn plan_import(
     // What the upload may send: the data the check found, and the start of a qcow2 image that goes as data whatever
     // it holds.
     let send = size.data_len.saturating_add(size.dense);
-    if used.bytes.saturating_add(send) > cap {
+    // The imports in flight have written little of what they may, so the cap counts their reservations too: two
+    // imports that start together cannot each pass it on what is on disk.
+    if used.bytes.saturating_add(in_flight).saturating_add(send) > cap {
         bail!(
-            "the agent-made templates occupy {} GiB and the image holds {} GiB of data, together above \
-             manage.max_template_gib = {}",
+            "the agent-made templates occupy {} GiB, {} GiB may still be written by imports running, and the image \
+             holds {} GiB of data, together above manage.max_template_gib = {}",
             image::gib_text(used.bytes),
+            image::gib_text(in_flight),
             image::gib_text(size.data_len),
             m.max_template_gib
         );
@@ -536,8 +542,14 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
     let size = ImageSize::of(&source);
     let _lock = lock_for_create(hv)?;
     let facts = hv.with_conn(|conn| read_pool(hv, conn))?;
-    let ImportPlan { budget, reserve } = plan_import(&hv.config, &facts, size, &request.name)?;
-    let reservation = hv.image_reservations.reserve_space(reserve, facts.free)?;
+    let ImportPlan { budget, reserve } = plan_import(
+        &hv.config,
+        &facts,
+        size,
+        &request.name,
+        hv.image_reservations.import_bytes(),
+    )?;
+    let reservation = hv.image_reservations.reserve_import(reserve, facts.free)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let record = building_record(&request, &id, now_epoch());
     let written = hv.with_conn(|conn| {
@@ -723,7 +735,7 @@ mod tests {
     fn plan(config: &Config, facts: &PoolFacts, size: ImageSize) -> String {
         format!(
             "{:#}",
-            plan_import(config, facts, size, "t-img").unwrap_err()
+            plan_import(config, facts, size, "t-img", 0).unwrap_err()
         )
     }
 
@@ -785,7 +797,7 @@ mod tests {
             vec![vol("tpl@t-imgs.meta", 1), vol("tpl@t-im.qcow2", 1)],
             50,
         );
-        plan_import(&config, &other, small(), "t-img").unwrap();
+        plan_import(&config, &other, small(), "t-img", 0).unwrap();
     }
 
     #[test]
@@ -793,7 +805,7 @@ mod tests {
         let mut config = config();
         config.manage.max_templates = 2;
         let one = facts(vec![vol("tpl@a.meta", 0)], 50);
-        plan_import(&config, &one, small(), "t-img").unwrap();
+        plan_import(&config, &one, small(), "t-img", 0).unwrap();
         let two = facts(vec![vol("tpl@a.meta", 0), vol("tpl@b.img", 1)], 50);
         let msg = plan(&config, &two, small());
         assert!(
@@ -814,7 +826,7 @@ mod tests {
             data_len: 4 * GIB,
             dense: 0,
         };
-        plan_import(&config, &held, four, "t-img").unwrap();
+        plan_import(&config, &held, four, "t-img", 0).unwrap();
         let over = ImageSize {
             data_len: 4 * GIB + 1,
             ..four
@@ -833,7 +845,71 @@ mod tests {
             dense: 0,
         };
         config.manage.max_disk_gib = 32;
-        plan_import(&config, &facts(vec![], 50), sparse, "t-img").unwrap();
+        plan_import(&config, &facts(vec![], 50), sparse, "t-img", 0).unwrap();
+    }
+
+    #[test]
+    fn the_space_cap_counts_the_imports_in_flight_so_parallel_imports_cannot_pass_it_together() {
+        let mut config = config();
+        config.manage.max_template_gib = 100;
+        config.manage.max_disk_gib = 100;
+        let pool = facts(vec![], 500);
+        let big = ImageSize {
+            virtual_size: 60 * GIB,
+            data_len: 60 * GIB,
+            dense: 0,
+        };
+        let reservations = image::Reservations::default();
+        // The first import passes and holds its reservation, which no allocation on disk shows yet.
+        plan_import(&config, &pool, big, "t-first", reservations.import_bytes()).unwrap();
+        let first = reservations.reserve_import(60 * GIB, 500 * GIB).unwrap();
+        // The second would take the templates to 120 GiB of the 100.
+        let err =
+            plan_import(&config, &pool, big, "t-second", reservations.import_bytes()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("occupy 0.00 GiB")
+                && msg.contains("60.00 GiB may still be written by imports running")
+                && msg.contains("60.00 GiB of data")
+                && msg.contains("manage.max_template_gib = 100"),
+            "{msg}"
+        );
+        // A smaller one that fits beside it passes, and exactly the cap passes.
+        let forty = ImageSize {
+            data_len: 40 * GIB,
+            ..big
+        };
+        plan_import(
+            &config,
+            &pool,
+            forty,
+            "t-second",
+            reservations.import_bytes(),
+        )
+        .unwrap();
+        let over = ImageSize {
+            data_len: 40 * GIB + 1,
+            ..big
+        };
+        assert!(
+            plan_import(
+                &config,
+                &pool,
+                over,
+                "t-second",
+                reservations.import_bytes()
+            )
+            .is_err()
+        );
+        // The reservation ends with the import, and then the second passes.
+        drop(first);
+        plan_import(&config, &pool, big, "t-second", reservations.import_bytes()).unwrap();
+        // The volumes the first import left on disk count as allocated, as before.
+        let on_disk = facts(
+            vec![vol("tpl@t-first.img", 60), vol("tpl@t-first.meta", 0)],
+            500,
+        );
+        assert!(plan_import(&config, &on_disk, big, "t-second", 0).is_err());
     }
 
     #[test]
@@ -846,7 +922,7 @@ mod tests {
             data_len: GIB,
             dense: 0,
         };
-        plan_import(&config, &free, at, "t-img").unwrap();
+        plan_import(&config, &free, at, "t-img", 0).unwrap();
         let msg = plan(
             &config,
             &free,
@@ -869,7 +945,7 @@ mod tests {
             data_len: 5 * GIB,
             dense: 0,
         };
-        plan_import(&config, &facts(vec![], 5), size, "t-img").unwrap();
+        plan_import(&config, &facts(vec![], 5), size, "t-img", 0).unwrap();
         let tight = PoolFacts {
             template_volumes: vec![],
             free: 5 * GIB - 1,
@@ -886,7 +962,7 @@ mod tests {
         let config = config();
         let empty = facts(vec![vol("tpl@a.qcow2", 30)], 500);
         // A raw image may send what it held at the check, and reserves exactly that.
-        let plan = plan_import(&config, &empty, small(), "t-img").unwrap();
+        let plan = plan_import(&config, &empty, small(), "t-img", 0).unwrap();
         assert_eq!(
             plan,
             ImportPlan {
@@ -900,7 +976,7 @@ mod tests {
             dense: MIB,
             ..small()
         };
-        let plan = plan_import(&config, &empty, qcow2, "t-img").unwrap();
+        let plan = plan_import(&config, &empty, qcow2, "t-img", 0).unwrap();
         assert_eq!(
             plan,
             ImportPlan {
@@ -911,22 +987,22 @@ mod tests {
         // The cap and the free space are checked against what may be sent, the start included.
         let mut tight = config.clone();
         tight.manage.max_template_gib = 32;
-        plan_import(&tight, &empty, small(), "t-img").unwrap();
+        plan_import(&tight, &empty, small(), "t-img", 0).unwrap();
         let msg = format!(
             "{:#}",
-            plan_import(&tight, &empty, qcow2, "t-img").unwrap_err()
+            plan_import(&tight, &empty, qcow2, "t-img", 0).unwrap_err()
         );
         assert!(msg.contains("manage.max_template_gib = 32"), "{msg}");
         let exact = PoolFacts {
             free: 2 * GIB + MIB,
             ..facts(vec![], 0)
         };
-        plan_import(&config, &exact, qcow2, "t-img").unwrap();
+        plan_import(&config, &exact, qcow2, "t-img", 0).unwrap();
         let short = PoolFacts {
             free: 2 * GIB + MIB - 1,
             ..exact
         };
-        assert!(plan_import(&config, &short, qcow2, "t-img").is_err());
+        assert!(plan_import(&config, &short, qcow2, "t-img", 0).is_err());
     }
 
     /// Collects the bytes `send_sparse` sends as data.
@@ -980,7 +1056,7 @@ mod tests {
             let source = undercounted(format, 64 * 1024);
             let size = ImageSize::of(&source);
             assert_eq!(size.dense, dense, "{format:?}");
-            let plan = plan_import(&config, &facts(vec![], 50), size, "t-img").unwrap();
+            let plan = plan_import(&config, &facts(vec![], 50), size, "t-img", 0).unwrap();
             assert_eq!(plan.reserve, 64 * 1024 + dense, "{format:?}");
             let mut sink = Counted::default();
             let err = image::send_sparse(
