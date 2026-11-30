@@ -1,7 +1,8 @@
 //! The capture mark: the `capturing` attribute of a VM's owner element, which says that a capture is copying the VM's disk
 //! into a template, and how a process tells a live mark from a stale one.
 //!
-//! A capture holds an advisory lock on `~/.cache/virtmanager-mcp/capture-<template>.lock` for as long as it runs. A process
+//! A capture holds an advisory lock on `~/.cache/virtmanager-mcp/capture-NN.lock`, the file of the bucket its template's
+//! name hashes to (`lock_path`), for as long as it runs. A process
 //! of the same account, with the same `HOME`, sees that lock, so a mark is live while the lock is held and stale when
 //! it is free. Any other process cannot see the lock and honours the mark for 24 hours. Nothing writes a mark yet;
 //! `manage::set_mark` is the writer the capture will use.
@@ -34,6 +35,9 @@ pub use gather::{Definition, Stamps, disk_bus, gather, volume_mtime};
 
 /// How long a process that cannot see the capture lock honours a mark.
 pub const FOREIGN_MARK_SECS: u64 = 24 * 60 * 60;
+
+/// How many capture lock files exist at most: a template's lock is the file of the bucket its name hashes to.
+pub const LOCK_BUCKETS: u64 = 64;
 
 /// The version tag of the encoded value, so a later layout cannot be read as this one.
 const VERSION: &str = "v1";
@@ -154,9 +158,23 @@ fn unescape(text: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The capture lock of `template`: `<home>/.cache/virtmanager-mcp/capture-<template>.lock`. `None` when `home` is not an
-/// absolute path, or the name is empty, starts with a dot or holds a byte outside letters, digits and `-._`, so the
-/// name cannot step out of the directory.
+/// The FNV-1a hash of `bytes`, written out here because the lock file of a name must be the same in every process
+/// and release that reads a mark, and `std`'s hashers promise no such thing.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The capture lock of `template`: `<home>/.cache/virtmanager-mcp/capture-NN.lock`, where `NN` is the bucket, one of
+/// `LOCK_BUCKETS`, that a hash of the name selects. A name can therefore never add a file beyond the buckets, whatever
+/// an agent asks for. Two names in one bucket share a file, so a capture of one reads as a held lock to the other and
+/// to a `template_delete` of it. That fails closed: the call is refused until the other capture ends, and nothing is
+/// deleted or copied under a running capture. The files are never unlinked, because unlinking a file that processes
+/// lock races: a process could lock the unlinked file while another locks a new one of the same name.
+///
+/// `None` when `home` is not an absolute path, or the name is empty, starts with a dot or holds a byte outside
+/// letters, digits and `-._`, which no template has.
 pub fn lock_path(home: Option<OsString>, template: &str) -> Option<PathBuf> {
     let safe = !template.is_empty()
         && !template.starts_with('.')
@@ -164,10 +182,11 @@ pub fn lock_path(home: Option<OsString>, template: &str) -> Option<PathBuf> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
     let home = home.map(PathBuf::from).filter(|p| p.is_absolute())?;
+    let bucket = fnv1a(template.as_bytes()) % LOCK_BUCKETS;
     safe.then(|| {
         home.join(".cache")
             .join("virtmanager-mcp")
-            .join(format!("capture-{template}.lock"))
+            .join(format!("capture-{bucket:02}.lock"))
     })
 }
 
@@ -190,8 +209,7 @@ impl LockProbe for HostProbe {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("opening the capture lock {}", path.display()));
+                return Err(e).context("opening the capture lock file");
             }
         };
         match file.try_lock_shared() {
@@ -200,9 +218,7 @@ impl LockProbe for HostProbe {
                 Ok(false)
             }
             Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("probing the capture lock {}", path.display()))
-            }
+            Err(TryLockError::Error(e)) => Err(e).context("probing the capture lock file"),
         }
     }
 }
@@ -229,7 +245,7 @@ impl CaptureLock {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
-                .with_context(|| format!("creating {}", dir.display()))?;
+                .context("creating the capture lock directory")?;
         }
         let file = OpenOptions::new()
             .read(true)
@@ -238,19 +254,17 @@ impl CaptureLock {
             .truncate(false)
             .mode(0o600)
             .open(path)
-            .with_context(|| format!("opening the capture lock file {}", path.display()))?;
+            .context("opening the capture lock file")?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
                 file,
                 path: path.to_path_buf(),
             }),
             Err(TryLockError::WouldBlock) => bail!(
-                "another capture holds the capture lock {}; try again once it has finished",
-                path.display()
+                "another capture holds the capture lock that this template name maps to; try again once it has \
+                 finished"
             ),
-            Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("locking {}", path.display()))
-            }
+            Err(TryLockError::Error(e)) => Err(e).context("locking the capture lock file"),
         }
     }
 
@@ -540,7 +554,7 @@ mod tests {
             capture_id: "0b9f6c2e".into(),
             started: 1_000_000,
             uid: 1000,
-            lock_path: PathBuf::from("/home/me/.cache/virtmanager-mcp/capture-t-base.lock"),
+            lock_path: lock_path(Some("/home/me".into()), "t-base").unwrap(),
         }
     }
 
@@ -698,9 +712,10 @@ mod tests {
 
     #[test]
     fn the_capture_lock_sits_beside_the_management_lock_and_takes_only_safe_names() {
+        let path = lock_path(Some("/home/me".into()), "t-base").unwrap();
         assert_eq!(
-            lock_path(Some("/home/me".into()), "t-base").unwrap(),
-            Path::new("/home/me/.cache/virtmanager-mcp/capture-t-base.lock")
+            path.parent().unwrap(),
+            Path::new("/home/me/.cache/virtmanager-mcp")
         );
         for name in ["", ".hidden", "a/b", "..", "a b", "a\0b", "../x"] {
             assert_eq!(lock_path(Some("/home/me".into()), name), None, "{name:?}");
@@ -708,6 +723,93 @@ mod tests {
         for home in [None, Some(OsString::new()), Some("home/me".into())] {
             assert_eq!(lock_path(home, "t-base"), None);
         }
+    }
+
+    /// The names `t-0`, `t-1`, … whose lock files are in `bucket_of`'s bucket, the first two that share one.
+    fn two_names_in_one_bucket() -> (String, String) {
+        let path = |name: &str| lock_path(Some("/home/me".into()), name).unwrap();
+        let first = "t-first".to_string();
+        let second = (0..10_000)
+            .map(|i| format!("t-{i}"))
+            .find(|name| *name != first && path(name) == path(&first))
+            .expect("64 buckets hold two of 10000 names");
+        (first, second)
+    }
+
+    #[test]
+    fn the_lock_file_is_keyed_on_a_bounded_hash_of_the_name() {
+        let path = |name: &str| lock_path(Some("/home/me".into()), name).unwrap();
+        let file = |name: &str| {
+            path(name)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap()
+                .to_string()
+        };
+        // The file names a bucket and not the template, and the same name always gets the same file.
+        assert!(
+            file("t-base").starts_with("capture-")
+                && file("t-base").ends_with(".lock")
+                && !file("t-base").contains("t-base"),
+            "{}",
+            file("t-base")
+        );
+        assert_eq!(path("t-base"), path("t-base"));
+        // However many names come, the files stay within the buckets, and the names spread over most of them.
+        let files: std::collections::HashSet<PathBuf> =
+            (0..5000).map(|i| path(&format!("t-{i}"))).collect();
+        assert!(files.len() as u64 <= LOCK_BUCKETS, "{} files", files.len());
+        assert!(
+            files.len() as u64 > LOCK_BUCKETS / 2,
+            "{} files",
+            files.len()
+        );
+    }
+
+    #[test]
+    fn two_names_in_one_bucket_refuse_each_other_and_the_refusal_hides_the_home_directory() {
+        let (first, second) = two_names_in_one_bucket();
+        let home = std::env::temp_dir().join(format!(
+            "virtmanager-mcp-capture-bucket-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let path = |name: &str| lock_path(Some(home.clone().into()), name).unwrap();
+        let held = CaptureLock::take(&path(&first)).unwrap();
+        // A collision reads as a held lock, which fails closed: the second capture waits, and a delete of that name
+        // is refused, until the first capture ends.
+        let err = CaptureLock::take(&path(&second)).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("another capture holds"), "{text}");
+        assert!(
+            !text.contains(home.to_str().unwrap()) && !text.contains(".lock"),
+            "the refusal shows the lock path: {text}"
+        );
+        assert!(HostProbe.held(&path(&second)).unwrap());
+        drop(held);
+        drop(CaptureLock::take(&path(&second)).unwrap());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_refused_name_leaves_no_new_lock_file_beyond_the_buckets() {
+        let home = std::env::temp_dir().join(format!(
+            "virtmanager-mcp-capture-count-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let keeper =
+            CaptureLock::take(&lock_path(Some(home.clone().into()), "t-keeper").unwrap()).unwrap();
+        for i in 0..300 {
+            let path = lock_path(Some(home.clone().into()), &format!("t-loop-{i}")).unwrap();
+            // Either it takes the lock or the keeper's bucket refuses it; neither adds a file past the buckets.
+            drop(CaptureLock::take(&path));
+        }
+        let dir = home.join(".cache").join("virtmanager-mcp");
+        let files = std::fs::read_dir(&dir).unwrap().count() as u64;
+        assert!(files <= LOCK_BUCKETS, "{files} lock files");
+        drop(keeper);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

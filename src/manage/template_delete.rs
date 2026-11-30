@@ -163,9 +163,8 @@ fn check_not_building(
         match probe.held(&path) {
             Ok(false) => {}
             Ok(true) => bail!(
-                "template '{name}' is being captured: the capture lock {} is held; try again once the capture has \
-                 finished",
-                path.display()
+                "template '{name}' is being captured, or another capture whose name maps to the same capture lock is; \
+                 try again once the capture has finished"
             ),
             Err(e) => bail!(
                 "cannot tell whether a capture of template '{name}' is running, so it was not deleted: {e:#}"

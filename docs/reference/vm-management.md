@@ -311,15 +311,16 @@ The call refuses, with nothing changed, in these cases:
   the boot disk's allocated size with its backing chain;
 - libvirt is older than 10.10.
 
-Under the management lock the call takes the capture lock `~/.cache/virtmanager-mcp/capture-<name>.lock`, reads and
-checks the facts after a rescan of the pool, reserves the copy's space and the name, marks the VM with a `capturing`
-attribute on its owner element, and writes the record in state `building`. The copy then runs in the background on its
-own libvirt connection and holds the lock. It copies the boot disk and the variables, and confirms that the VM is
-still shut off and that the modification times of its disk and variables are those it read when it marked the VM. Only
-then does the record say `ready`. The mark goes, and the lock is let go. The call waits up to `limits.max_wait_secs`
-and replies with the template, or with a transfer ID that `wait_for`'s `transfer_done` reports; the ID is also the
-template's ID in `list_templates`. A capture takes one of `limits.max_transfers`, and a call that finds none free
-undoes the mark and the record before it refuses.
+Under the management lock the call takes the capture lock, one of 64 files `~/.cache/virtmanager-mcp/capture-NN.lock`
+that a hash of the template's name selects. Two names that share a file refuse each other, which is safe. The call then
+reads and checks the facts after a rescan of the pool, reserves the copy's space and the name, marks the VM with a
+`capturing` attribute on its owner element, and writes the record in state `building`. The copy then runs in the
+background on its own libvirt connection and holds the lock. It copies the boot disk and the variables, and confirms
+that the VM is still shut off and that the modification times of its disk and variables are those it read when it
+marked the VM. Only then does the record say `ready`. The mark goes, and the lock is let go. The call waits up to
+`limits.max_wait_secs` and replies with the template, or with a transfer ID that `wait_for`'s `transfer_done` reports;
+the ID is also the template's ID in `list_templates`. A capture takes one of `limits.max_transfers`, and a call that
+finds none free undoes the mark and the record before it refuses.
 
 While the mark is live, every call that changes the VM, including `start_vm` and `stop_vm`, and the expiry sweep,
 refuses and names the template. A mark whose capture lock is free, in a process of the same account, is stale, and the

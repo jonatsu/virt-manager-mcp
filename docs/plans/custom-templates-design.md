@@ -121,7 +121,9 @@ flowchart LR
   D -. failure .-> X
 ```
 
-1. Under the manage lock, the server takes an advisory lock on `~/.cache/virtmanager-mcp/capture-<name>.lock`, then
+1. Under the manage lock, the server takes an advisory lock on `~/.cache/virtmanager-mcp/capture-NN.lock`, the file of
+   one of 64 buckets that a hash of the name selects (two names in one bucket refuse each other, which fails closed),
+   then
    checks, marks and claims in one step. The checks refuse:
    - a VM whose owner element the server did not write, read with `owner_of` and not `can_manage`, so a VM in
      `manage_vms` is refused;

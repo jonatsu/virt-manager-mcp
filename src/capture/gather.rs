@@ -696,7 +696,7 @@ mod tests {
             capture_id: "0b9f6c2e".into(),
             started: 1_000_000,
             uid: 1000,
-            lock_path: "/home/me/.cache/virtmanager-mcp/capture-t-base.lock".into(),
+            lock_path: super::super::lock_path(Some("/home/me".into()), "t-base").unwrap(),
         }
         .encode()
     }

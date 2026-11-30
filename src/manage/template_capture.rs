@@ -929,7 +929,7 @@ mod tests {
                 capture_id: "cap1".into(),
                 started: 1_800_000_000,
                 uid: 1000,
-                lock_path: "/home/me/.cache/virtmanager-mcp/capture-t-new.lock".into(),
+                lock_path: "/home/me/.cache/virtmanager-mcp/capture-17.lock".into(),
             },
             record,
             left_out: Vec::new(),
