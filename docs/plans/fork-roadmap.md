@@ -36,18 +36,26 @@ Work runs in this order, top to bottom.
    `t-win11net`, count toward `max_vms` in the test configs, so capped cases fail while they fill it. The next
    template units add capped cases.
 2. **Keep UEFI variables outside the pool when a VM is deleted (fix 39).** It is small, so it lands beside fix 38.
-3. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
+3. **Give a Windows guest every vCPU (fix 42).** Every Windows VM the server creates runs on two CPUs today. The
+   change touches the XML of every new VM, so it needs a full test-bed run, Windows included.
+4. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
    tool names and documentation.
-4. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
+5. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
    [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
-5. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
+6. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
-The other open fixes wait on something. Host devices (fix 36) need a short design. Snapshots that protect any granted
-VM (fix 43) need a short design after outcome 5. The Windows agent restart (fix 16) waits on a newer `virtio-win`, and
-the `chrono` advisory (fix 27) on `rmcp` and `schemars`. The event worker's gaps (fix 32) land with its next change,
-and the ISO import (fix 37) waits until an agent without a shell needs it. Reloading the config without a restart
-(fix 41), using every vCPU in a Windows guest (fix 42) and the documentation the rewrite left (fix 46) are
-not scheduled yet.
+### Waiting
+
+Every other open item, grouped by what it waits on:
+
+- On a change outside the project: the Windows agent restart (fix 16) waits on a newer `virtio-win`, and the `chrono`
+  advisory (fix 27) on `rmcp` and `schemars`.
+- On a short design: host devices (fix 36), and snapshots that protect any granted VM (fix 43), after outcome 5.
+- On a trigger: the event worker's gaps (fix 32) land with its next change, and the ISO import (fix 37) when an agent
+  without a shell needs it.
+- On a decision to schedule them: reloading the config without a restart (fix 41) and the documentation the rewrite
+  left (fix 46).
+- On their turn: outcome 7, operator trust and control, after outcome 6.
 
 ## Outcomes
 
