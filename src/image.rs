@@ -357,24 +357,28 @@ pub const DENSE_PREFIX: u64 = 1 << 20;
 pub struct Plan {
     /// The image's length; `send_sparse` never reads a byte past it.
     pub len: u64,
-    /// The most bytes of data, not counting holes, that may be sent. The send fails at the first byte past it.
+    /// The most bytes of data, not counting holes, that may be sent, the dense start included. The send fails at the
+    /// first byte past it.
     pub budget: u64,
     /// The first bytes sent as data even where they are zeros.
     pub dense: u64,
 }
 
 impl Source {
-    /// The plan for sending this image with at most `budget` bytes of data. A qcow2 image sends its first
-    /// `DENSE_PREFIX` bytes as data, because a hole leaves what the fresh qcow2 volume holds there, which is the
-    /// volume's own metadata and not zeros.
+    /// The plan for sending this image with at most `budget` bytes of data, not counting the start that goes as data.
+    ///
+    /// A qcow2 image sends its first `DENSE_PREFIX` bytes as data, because a hole leaves what the fresh qcow2 volume
+    /// holds there, which is the volume's own metadata and not zeros. The check measured the file's data without those
+    /// bytes, since they may be holes in the file, so the plan adds them, up to the file's length, to the budget.
     pub fn plan(&self, budget: u64) -> Plan {
+        let dense = match self.checked.format {
+            Format::Qcow2 => DENSE_PREFIX,
+            Format::Raw => 0,
+        };
         Plan {
             len: self.file_len,
-            budget,
-            dense: match self.checked.format {
-                Format::Qcow2 => DENSE_PREFIX,
-                Format::Raw => 0,
-            },
+            budget: budget.saturating_add(dense.min(self.file_len)),
+            dense,
         }
     }
 }
@@ -1891,6 +1895,44 @@ mod tests {
                 format!("data {BLOCK}")
             ]
         );
+    }
+
+    #[test]
+    fn the_dense_start_of_a_qcow2_source_is_added_to_the_budget_and_capped_at_the_file() {
+        let tree = Tree::new("sparse-dense-budget");
+        // A qcow2 whose first MiB past the header is zeros and whose last block holds the only other data.
+        let bytes = qcow2_bytes(4 << 20);
+        let path = tree.share.join("budget.qcow2");
+        fs::write(&path, &bytes).unwrap();
+        let source = open_source(&tree.config, &tree.pools(), s(&path), false).unwrap();
+        let sent = |budget| {
+            send_sparse(
+                &mut Recorder::default(),
+                &source.head,
+                &source.file,
+                source.plan(budget),
+            )
+        };
+        // The data outside the first MiB is one block; the first MiB comes on top, so the budget the check works
+        // out from the file's data is enough.
+        sent(BLOCK as u64).unwrap();
+        let err = sent(BLOCK as u64 - 1).unwrap_err();
+        assert!(format!("{err:#}").contains("more than"), "{err:#}");
+        // A file shorter than the dense start adds only its own length.
+        let small = fs::File::create(tree.share.join("small.qcow2")).unwrap();
+        let mut head = header(3);
+        head.resize(DENSE_PREFIX as usize / 2, 0);
+        small.write_all_at(&head, 0).unwrap();
+        let source = open_source(
+            &tree.config,
+            &tree.pools(),
+            s(&tree.share.join("small.qcow2")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(source.plan(0).budget, DENSE_PREFIX / 2);
+        assert_eq!(source.plan(5).budget, DENSE_PREFIX / 2 + 5);
+        assert_eq!(source.plan(u64::MAX).budget, u64::MAX);
     }
 
     #[test]

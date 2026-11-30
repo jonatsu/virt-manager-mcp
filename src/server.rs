@@ -537,9 +537,9 @@ pub struct CreateVmParams {
     /// A disk image on the host, an absolute path inside the server's `host_share_dirs`, whose copy becomes the VM's
     /// system disk and goes with the VM. The file is raw or qcow2, read from its content: an image that names a backing
     /// file or an external data file, is encrypted or compressed, or is another format is refused. The copy is sparse,
-    /// runs inside the call and is limited to `limits.max_disk_image_gib` GiB of data; a larger image goes through a
-    /// template. Its virtual size, in place of `disk_gib`, must fit `manage.max_disk_gib`. Boot it with the
-    /// `firmware` the image was built for.
+    /// runs inside the call and is limited to `limits.max_disk_image_gib` GiB of data, and a larger image is refused.
+    /// A qcow2 file longer than its virtual size plus room for its tables is refused too. Its virtual size, in place
+    /// of `disk_gib`, must fit `manage.max_disk_gib`. Boot it with the `firmware` the image was built for.
     pub disk_image: Option<String>,
     /// With `disk_image`: `"raw"` treats the file as a raw image and refuses one that starts with the qcow2 magic.
     /// Leave it out to let the server read the format from the file.
@@ -3135,6 +3135,21 @@ mod tests {
             schema["properties"]["disk_image"]["type"],
             json!(["string", "null"])
         );
+    }
+
+    #[test]
+    fn the_disk_image_description_names_the_cap_and_advises_no_tool_that_does_not_exist() {
+        let schema = serde_json::to_value(schemars::schema_for!(CreateVmParams)).unwrap();
+        let text = schema["properties"]["disk_image"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("limits.max_disk_image_gib"), "{text}");
+        assert!(text.contains("larger image is refused"), "{text}");
+        assert!(
+            text.contains("qcow2 file longer than its virtual size"),
+            "{text}"
+        );
+        assert!(!text.contains("template"), "{text}");
     }
 
     #[test]

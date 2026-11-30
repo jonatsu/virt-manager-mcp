@@ -796,19 +796,15 @@ fn define_vm(
     let vol = boot.vol;
     let tpm_vol = match make_tpm_volume(conn, pool, &vm.name, tpm_state.as_ref()) {
         Ok(v) => v,
-        Err(e) => {
-            let _ = vol.delete(0);
-            return Err(e);
-        }
+        Err(e) => return Err(with_orphans(e, discard_volumes(&hv.config, &[vol]))),
     };
     let disk = match vol.get_path() {
         Ok(path) => path,
         Err(e) => {
-            let _ = vol.delete(0);
-            if let Some(tpm_vol) = &tpm_vol {
-                let _ = tpm_vol.delete(0);
-            }
-            return Err(e.into());
+            let mut volumes = vec![vol];
+            volumes.extend(tpm_vol.as_ref());
+            let notes = discard_volumes(&hv.config, &volumes);
+            return Err(with_orphans(e.into(), notes));
         }
     };
     let nvram = vm.uefi.then(|| vars_path(&disk, &vm.name));
@@ -847,6 +843,7 @@ fn define_vm(
     define_new_vm(
         &spec,
         &mut LibvirtDefiner {
+            config: &hv.config,
             conn,
             name: &vm.name,
             volumes,
@@ -1462,6 +1459,7 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         define_new_vm(
             &spec,
             &mut LibvirtDefiner {
+                config: &hv.config,
                 conn,
                 name: &vm.name,
                 volumes: Vec::new(),
@@ -3839,8 +3837,9 @@ trait VmDefiner {
     fn inactive_xml(&mut self) -> Result<String>;
     /// Undefines the VM, which an earlier `define` made.
     fn undefine(&mut self);
-    /// Deletes the volumes the VM was to use.
-    fn delete_disks(&mut self);
+    /// Deletes the volumes the VM was to use, and returns a note for each that could not be deleted, naming it and how
+    /// to remove it.
+    fn delete_disks(&mut self) -> Vec<String>;
 }
 
 /// Defines a new VM. A UEFI VM that hibernates is defined twice, because libvirt's firmware autoselection refuses
@@ -3851,16 +3850,19 @@ trait VmDefiner {
 fn define_new_vm(spec: &DomainSpec<'_>, definer: &mut impl VmDefiner) -> Result<()> {
     let name = spec.name;
     if let Err(e) = definer.define(&domain_xml(spec)) {
-        definer.delete_disks();
-        bail!("cannot define VM '{name}': {e:#}");
+        let notes = definer.delete_disks();
+        return Err(with_orphans(
+            anyhow!("cannot define VM '{name}': {e:#}"),
+            notes,
+        ));
     }
     if spec.uefi
         && spec.hibernate
         && let Err(e) = pin_firmware(spec, definer)
     {
         definer.undefine();
-        definer.delete_disks();
-        return Err(e);
+        let notes = definer.delete_disks();
+        return Err(with_orphans(e, notes));
     }
     Ok(())
 }
@@ -3884,8 +3886,32 @@ fn pin_firmware(spec: &DomainSpec<'_>, definer: &mut impl VmDefiner) -> Result<(
     })
 }
 
+/// `cause`, followed by the notes of the volumes a cleanup could not delete.
+fn with_orphans(cause: anyhow::Error, notes: Vec<String>) -> anyhow::Error {
+    if notes.is_empty() {
+        return cause;
+    }
+    anyhow!("{cause:#}; {}", notes.join("; "))
+}
+
+/// Deletes each of `vols` by its handle. A volume that stays is logged at `warn`, and a note for the error names it
+/// and the command that removes it.
+fn discard_volumes(config: &crate::config::Config, vols: &[&StorageVol]) -> Vec<String> {
+    vols.iter()
+        .filter_map(|vol| {
+            let cause = delete_by_handle(vol).err()?;
+            let name = vol
+                .get_name()
+                .unwrap_or_else(|_| "(a volume with no name)".to_string());
+            tracing::warn!("cannot delete volume '{name}' after the failed create: {cause}");
+            Some(orphan_note(config, &name, &cause))
+        })
+        .collect()
+}
+
 /// The libvirt calls of `define_new_vm`, on the volumes the new VM was to use.
 struct LibvirtDefiner<'a> {
+    config: &'a crate::config::Config,
     conn: &'a Connect,
     name: &'a str,
     volumes: Vec<&'a StorageVol>,
@@ -3916,15 +3942,8 @@ impl VmDefiner for LibvirtDefiner<'_> {
         }
     }
 
-    fn delete_disks(&mut self) {
-        for vol in &self.volumes {
-            if let Err(note) = delete_by_handle(vol) {
-                tracing::warn!(
-                    "cannot delete a volume of '{}' after a failed create: {note}",
-                    self.name
-                );
-            }
-        }
+    fn delete_disks(&mut self) -> Vec<String> {
+        discard_volumes(self.config, &self.volumes)
     }
 }
 
@@ -4876,6 +4895,8 @@ mod tests {
         fail_at: Option<usize>,
         /// What `inactive_xml` returns.
         inactive: String,
+        /// The notes `delete_disks` returns, for volumes it could not delete.
+        orphans: Vec<String>,
     }
 
     impl FakeLibvirt {
@@ -4904,8 +4925,9 @@ mod tests {
             self.calls.push("undefine".into());
         }
 
-        fn delete_disks(&mut self) {
+        fn delete_disks(&mut self) -> Vec<String> {
             self.calls.push("delete_disks".into());
+            self.orphans.clone()
         }
     }
 
@@ -5317,6 +5339,55 @@ mod tests {
             assert!(err.contains("failed in libvirt"), "{err}");
             assert_eq!(libvirt.calls, calls, "{err}");
         }
+    }
+
+    #[test]
+    fn a_failed_define_whose_cleanup_fails_too_names_the_volumes_that_stay() {
+        let orphans = vec![
+            "the volume 't.qcow2' could not be deleted (busy) and stays in the pool 'p'"
+                .to_string(),
+            "the volume 't.tpm' could not be deleted (busy) and stays in the pool 'p'".to_string(),
+        ];
+        for (fail_at, spec) in [
+            (1, spec(vec![Disk::Qcow2("/p/t.qcow2")])),
+            (3, hibernating(true)),
+        ] {
+            let mut libvirt = FakeLibvirt {
+                inactive: autoselected(SecureBoot::Off),
+                fail_at: Some(fail_at),
+                orphans: orphans.clone(),
+                ..Default::default()
+            };
+            let err = format!("{:#}", define_new_vm(&spec, &mut libvirt).unwrap_err());
+            assert!(err.contains("failed in libvirt"), "{err}");
+            for note in &orphans {
+                assert!(err.contains(note.as_str()), "failing at {fail_at}: {err}");
+            }
+        }
+        // With nothing left over the error is the cause alone.
+        let mut libvirt = FakeLibvirt {
+            fail_at: Some(1),
+            ..Default::default()
+        };
+        let err = format!(
+            "{:#}",
+            define_new_vm(&spec(vec![Disk::Qcow2("/p/t.qcow2")]), &mut libvirt).unwrap_err()
+        );
+        assert!(!err.contains("stays"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_cleanup_note_joins_the_cause_and_every_note() {
+        let cause = anyhow!("make_tpm failed");
+        assert_eq!(
+            with_orphans(cause, Vec::new()).to_string(),
+            "make_tpm failed"
+        );
+        let err = with_orphans(
+            anyhow!("make_tpm failed"),
+            vec!["note one".to_string(), "note two".to_string()],
+        );
+        assert_eq!(format!("{err:#}"), "make_tpm failed; note one; note two");
     }
 
     #[test]

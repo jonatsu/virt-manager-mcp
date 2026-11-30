@@ -287,7 +287,7 @@ pub struct Limits {
     /// Most events the server keeps for each VM; older ones are dropped and counted.
     pub max_events: usize,
     /// Most GiB of data a `create_vm` `disk_image` upload may carry. The upload runs inside the call, so the cap keeps
-    /// it inside a client's call timeout at disk speed; a larger image goes through a template.
+    /// it inside a client's call timeout at disk speed; a larger image is refused.
     pub max_disk_image_gib: u64,
 }
 
