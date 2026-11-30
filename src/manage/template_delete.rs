@@ -243,7 +243,7 @@ fn import_under_way(
     running: &dyn Fn(&str) -> bool,
     name: &str,
 ) -> bool {
-    running(name) || reservations.imports_template(name)
+    running(name) || reservations.holds_template(name)
 }
 
 /// Deletes template `name` from the pool behind `pool`.
@@ -1083,7 +1083,7 @@ mod tests {
             .record_reads("tpl@t-x.meta", vec![bytes(State::Building, "id-1")]);
         let reservations = Reservations::default();
         let hold = reservations
-            .reserve_import("t-x", 1 << 20, 1 << 30)
+            .reserve_template("t-x", 1 << 20, 1 << 30)
             .unwrap();
         // No transfer entry runs: only the hold stands for the import.
         let under_way = |n: &str| import_under_way(&reservations, &nothing_runs, n);
@@ -1095,7 +1095,7 @@ mod tests {
         assert!(fake.deleted().is_empty());
         // Another template's hold does not count, and the transfer's own entry still does.
         let other = Reservations::default();
-        let _other = other.reserve_import("t-y", 1 << 20, 1 << 30).unwrap();
+        let _other = other.reserve_template("t-y", 1 << 20, 1 << 30).unwrap();
         assert!(!import_under_way(&other, &nothing_runs, "t-x"));
         assert!(import_under_way(&other, &|n| n == "t-x", "t-x"));
         // Once the import ends and the hold drops, the same call deletes the template.

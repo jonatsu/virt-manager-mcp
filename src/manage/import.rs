@@ -288,7 +288,7 @@ struct ImportPlan {
 
 /// Checks an image against the caps and the free space. Imports count toward neither `manage.max_vms` nor
 /// `limits.max_disk_image_gib`, which belongs to the copy that runs inside a `create_vm` call. `in_flight` is the bytes
-/// that the imports running may still write, from `Reservations::import_bytes`, because their volumes show little
+/// that the imports running may still write, from `Reservations::template_bytes`, because their volumes show little
 /// allocation on disk yet.
 ///
 /// # Errors
@@ -800,11 +800,11 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
         &facts,
         size,
         &request.name,
-        hv.image_reservations.import_bytes(),
+        hv.image_reservations.template_bytes(),
     )?;
     let reservation = hv
         .image_reservations
-        .reserve_import(&request.name, reserve, facts.free)?;
+        .reserve_template(&request.name, reserve, facts.free)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let record = building_record(&request, &id, now_epoch());
     let written = hv.with_conn(|conn| {
@@ -1154,13 +1154,26 @@ mod tests {
         };
         let reservations = image::Reservations::default();
         // The first import passes and holds its reservation, which no allocation on disk shows yet.
-        plan_import(&config, &pool, big, "t-first", reservations.import_bytes()).unwrap();
+        plan_import(
+            &config,
+            &pool,
+            big,
+            "t-first",
+            reservations.template_bytes(),
+        )
+        .unwrap();
         let first = reservations
-            .reserve_import("t-first", 60 * GIB, 500 * GIB)
+            .reserve_template("t-first", 60 * GIB, 500 * GIB)
             .unwrap();
         // The second would take the templates to 120 GiB of the 100.
-        let err =
-            plan_import(&config, &pool, big, "t-second", reservations.import_bytes()).unwrap_err();
+        let err = plan_import(
+            &config,
+            &pool,
+            big,
+            "t-second",
+            reservations.template_bytes(),
+        )
+        .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("occupy 0.00 GiB")
@@ -1180,7 +1193,7 @@ mod tests {
             &pool,
             forty,
             "t-second",
-            reservations.import_bytes(),
+            reservations.template_bytes(),
         )
         .unwrap();
         let over = ImageSize {
@@ -1193,13 +1206,20 @@ mod tests {
                 &pool,
                 over,
                 "t-second",
-                reservations.import_bytes()
+                reservations.template_bytes()
             )
             .is_err()
         );
         // The reservation ends with the import, and then the second passes.
         drop(first);
-        plan_import(&config, &pool, big, "t-second", reservations.import_bytes()).unwrap();
+        plan_import(
+            &config,
+            &pool,
+            big,
+            "t-second",
+            reservations.template_bytes(),
+        )
+        .unwrap();
         // The volumes the first import left on disk count as allocated, as before.
         let on_disk = facts(
             vec![vol("tpl@t-first.img", 60), vol("tpl@t-first.meta", 0)],

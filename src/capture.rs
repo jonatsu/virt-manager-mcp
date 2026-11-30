@@ -278,10 +278,10 @@ pub struct CaptureFacts {
     pub boot: Option<BootDisk>,
     /// The template volumes in the pool and the free space, as the import reads them.
     pub pool: PoolFacts,
-    /// Whether an import in this process holds the name (`Reservations::imports_template`).
-    pub import_holds_name: bool,
-    /// The bytes the imports in flight may still write (`Reservations::import_bytes`).
-    pub import_bytes: u64,
+    /// Whether an import or another capture in this process holds the name (`Reservations::holds_template`).
+    pub name_held: bool,
+    /// The bytes the imports and captures in flight may still write (`Reservations::template_bytes`).
+    pub template_bytes: u64,
     /// `Connect::get_lib_version`.
     pub libvirt_version: u32,
 }
@@ -359,10 +359,10 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     let name = &facts.name;
     check_template_name(m, name)?;
     check_name_free(config, &facts.pool.template_volumes, name)?;
-    if facts.import_holds_name {
+    if facts.name_held {
         bail!(
-            "an import of a template named '{name}' is under way in this server; wait for it to finish, or choose \
-             another name"
+            "an import or a capture of a template named '{name}' is under way in this server; wait for it to finish, \
+             or choose another name"
         );
     }
     let used = usage_of(&facts.pool.template_volumes);
@@ -372,7 +372,7 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
         "the boot disk, with its backing chain, holds {} GiB",
         image::gib_text(boot.allocated)
     );
-    check_template_space(m, &used, facts.import_bytes, boot.allocated, &holds)?;
+    check_template_space(m, &used, facts.template_bytes, boot.allocated, &holds)?;
     check_pool_free(boot.allocated, facts.pool.free, &holds)?;
     Ok(Plan {
         boot_target: boot.target.clone(),
@@ -731,8 +731,8 @@ mod tests {
                 template_volumes: vec![],
                 free: 500 * GIB,
             },
-            import_holds_name: false,
-            import_bytes: 0,
+            name_held: false,
+            template_bytes: 0,
             libvirt_version: 12_000_000,
         }
     }
@@ -995,7 +995,7 @@ mod tests {
     #[test]
     fn a_name_that_an_import_in_flight_holds_is_refused() {
         let facts = CaptureFacts {
-            import_holds_name: true,
+            name_held: true,
             ..bios()
         };
         let msg = refusal(&facts, &config());
@@ -1028,7 +1028,7 @@ mod tests {
         config.manage.max_template_gib = 20;
         let mut facts = bios();
         facts.pool.template_volumes = vec![vol("tpl@a.qcow2", 6), vol("tpl@a.meta", 0)];
-        facts.import_bytes = 4 * GIB;
+        facts.template_bytes = 4 * GIB;
         // 6 on disk, 4 in flight and 10 for the copy make exactly the cap, which passes.
         check(&facts, &config).unwrap();
         facts.boot.as_mut().unwrap().allocated = 10 * GIB + 1;
