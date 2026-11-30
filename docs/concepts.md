@@ -51,5 +51,5 @@ The documentation uses these words in one sense each:
   Each VM gets a thin overlay on it, so the template itself never changes. An image becomes a template in one of two
   ways. The operator copies it into the pool and registers it with a `[manage.templates.<name>]` entry in the config.
   Or, with `manage.agent_templates` on, an agent imports it with `template_create`, and the server records the
-  template in the pool; a template captured from a VM is recorded the same way.
+  template in the pool.
 - **Screenshot:** a picture of a VM's screen. It is never called an image.
