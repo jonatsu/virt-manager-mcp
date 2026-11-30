@@ -1,0 +1,126 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tideb",
+      "image": "${share}/debian13.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "contains": [
+        "imported template 't-tideb'",
+        "3.00 GiB raw disk",
+        ", BIOS,",
+        "seed nocloud"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-tideb\"",
+        "\"origin\": \"imported\"",
+        "\"firmware\": \"bios\"",
+        "\"incomplete\": []"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tiv1",
+      "template": "t-tideb",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-tiv1' from template 't-tideb'",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-tiv1",
+      "command": "hostname; cloud-init status; true"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "t-tiv1\nstatus: done"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-tiv1",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-tiv1' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tiv1"
+    },
+    "expect": {
+      "contains": "t-tiv1"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tiv2",
+      "template": "t-tideb",
+      "wait_for_agent_secs": 120,
+      "firmware": "uefi",
+      "secure_boot": "off"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-tiv2' from template 't-tideb'",
+        "UEFI without Secure Boot",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-tiv2",
+      "command": "hostname; test -d /sys/firmware/efi && echo efi"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "t-tiv2\nefi"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-tiv2",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-tiv2' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tiv2"
+    },
+    "expect": {
+      "contains": "t-tiv2"
+    }
+  }
+]

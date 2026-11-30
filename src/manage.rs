@@ -36,6 +36,10 @@ use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
+mod import;
+
+pub use import::{NewTemplate, PreparedImport, prepare_import};
+
 /// XML namespace of the metadata element that marks VMs created by this server.
 const OWNER_NS: &str = "http://virtmanager-mcp/owner/1";
 
@@ -1074,7 +1078,7 @@ fn delete_by_handle(vol: &StorageVol) -> std::result::Result<(), String> {
 }
 
 /// What a failed create tells about a volume it could not delete, so the operator can.
-fn orphan_note(config: &crate::config::Config, volume: &str, cause: &str) -> String {
+pub(crate) fn orphan_note(config: &crate::config::Config, volume: &str, cause: &str) -> String {
     let (uri, pool) = (&config.uri, &config.manage.disk_pool);
     format!(
         "the volume '{volume}' could not be deleted ({cause}) and stays in the pool '{pool}'; remove it with: virsh -c \
@@ -1138,6 +1142,8 @@ struct LibvirtStage<'a> {
     name: &'a str,
     source: &'a Source,
     budget: u64,
+    /// Counts the image bytes sent, for a transfer's progress.
+    progress: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl StageSteps for LibvirtStage<'_> {
@@ -1154,7 +1160,7 @@ impl StageSteps for LibvirtStage<'_> {
     }
 
     fn upload(&mut self, vol: &StorageVol) -> Result<()> {
-        image::upload_sparse(self.conn, vol, self.source, self.budget)
+        image::upload_sparse(self.conn, vol, self.source, self.budget, self.progress)
     }
 
     fn verify(&mut self, _vol: &StorageVol) -> Result<()> {
@@ -1188,6 +1194,7 @@ fn stage_image(
             name,
             source,
             budget,
+            progress: None,
         },
         &hv.config,
         name,

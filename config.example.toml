@@ -66,6 +66,11 @@ on_crash = "preserve"       # or "destroy": what a crashed VM made by this serve
 # Shows the template tools and keeps the expiry sweep running when no template is configured below, for
 # templates agents make themselves. Needs create = true.
 agent_templates = false
+# What agent_templates allows: most templates the pool may hold, and most GiB they may occupy together (the space
+# allocated on disk, not the disks' virtual sizes). An import or a capture that would pass either is refused with the
+# numbers.
+max_templates = 4
+max_template_gib = 100
 
 # Templates disposable VMs are made from, one table each. Each VM gets a thin overlay on the template
 # volume and, by default, a seed disk with its hostname. Needs create = true. How to make one:

@@ -204,8 +204,52 @@ each value:
 `manage.agent_templates`, which needs `manage.create`, is the switch for templates that agents make. While it is on,
 the template tools are shown and expiry runs even when the config has no template, and the server reads the records of
 agent-made templates from `disk_pool`. A record is the volume `tpl@<name>.meta`, a 64 KiB JSON document with its own
-checksum, beside the template's disk `tpl@<name>.qcow2` or `tpl@<name>.img`. No tool makes a template yet, so the pool
-holds none unless someone writes one by hand.
+checksum, beside the template's disk `tpl@<name>.qcow2` or `tpl@<name>.img`. `template_create` writes them for an
+imported image, as the next section describes.
+
+### Import an image as a template
+
+`template_create` imports an image from `host_share_dirs` as a template that `create_vm_from_template` makes VMs from.
+It needs `manage.create` and `manage.agent_templates`, and read-only mode hides it. The call takes:
+
+- `name`, by the hostname rule that config templates follow, which no config template and no other template in the pool
+  may use;
+- `image` and the optional `format: "raw"`, with the rules and refusals of [`disk_image`](#boot-from-a-disk-image),
+  except that `limits.max_disk_image_gib` does not apply, because the copy runs in the background;
+- `os`, and the hardware the template records, with the values and limits `create_vm` has: `firmware` (default
+  `uefi`), `secure_boot`, `tpm`, `memory_mib`, `vcpus` and `hibernate`. `seed` is `"nocloud"` or `"none"`, and defaults
+  to `"nocloud"` for Linux and `"none"` for Windows. A VM made from the template takes these values as its defaults,
+  and the call that makes it may override them.
+
+The call checks the request and the image first. Under the management lock it then checks the name, the caps and the
+free space, and writes the template's record in state `building`, which claims the name. The copy runs in the
+background on its own libvirt connection, sparse as a `disk_image` copy is, and ends with the same check of the volume
+in libvirt. Only then does the record say `ready`. Until then `list_templates` lists the template under `incomplete`
+with the reason that the record says `building`. The call waits up to `limits.max_wait_secs`. It replies with the
+template when the copy finishes in time, and otherwise with a transfer ID. `wait_for` with a lone `transfer_done`
+condition reports how the copy ended, and its `vm` may name the template or be left out. The ID is also the template's
+ID in `list_templates`.
+
+Two caps keep imports from filling the pool, and both count every template in the pool, finished or not:
+
+- `manage.max_templates`, 4 by default, is how many templates the pool may hold;
+- `manage.max_template_gib`, 100 by default, is how much space their volumes may occupy together. It counts the space
+  allocated on disk, not the disks' virtual sizes, so a mostly empty 80 GiB disk costs what it holds.
+
+An import that would pass either is refused with the numbers, and so is one whose virtual size is above
+`manage.max_disk_gib` or whose data does not fit the pool's free space for an ordinary user. An import counts toward
+neither `manage.max_vms` nor `limits.max_disk_image_gib`, but it takes one of `limits.max_transfers`, and it shares
+the free space with `disk_image` copies: it reserves the data the image held when it was checked, and a copy that
+would pass the free space with the reservations running is refused, naming the figures. The upload stops with an
+error and deletes the volume when it sends more than the smaller of what `manage.max_template_gib` leaves and the free
+space, which happens when the file grows after the check. A call that finds every transfer slot taken deletes its
+record again and is refused.
+
+A failed copy deletes the volume and the record. When the server cannot delete one, the error names the volume and the
+`virsh vol-delete` command that removes it. A record that cannot be written as `ready`, because it does not read
+back after two more tries, stays with the volume as an incomplete template, and the error names both. The template has
+no firmware variables of its own: each VM made from it starts from the firmware's stock variables, and may choose
+firmware and Secure Boot. Its disk must boot on a virtio disk, as every template's does.
 
 `list_templates` returns an object with two lists. `templates` has each usable template's name, description, origin
 (`config`, `captured` or `imported`), ID, OS, firmware, Secure Boot mode, seed choice, TPM, hibernation, memory,

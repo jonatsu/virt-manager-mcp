@@ -119,6 +119,7 @@ tables.
 | -- | -- | -- | -- | -- |
 | `create_vm` | Creates a shut-off VM, with a new empty disk or a sparse copy of an image from the host, on the virtio, SATA or USB bus. | A `disk_pool`, and `host_share_dirs` for `disk_image` | `manage.create` | No |
 | `list_templates` | Lists the templates that `create_vm_from_template` can use, with their origin, ID, OS, firmware, Secure Boot mode, TPM, hibernation, memory, vCPUs, space on disk and the number of VMs made from them, and lists the agent-made templates that are incomplete, with the reason. | A template | `manage.create`, and a template or `manage.agent_templates` | No |
+| `template_create` | Imports a raw or qcow2 image from the host as a template, in the background, with the hardware a VM from it takes as its defaults. | `host_share_dirs` | `manage.create` and `manage.agent_templates` | No |
 | `create_vm_from_template` | Creates a disposable VM from a template, optionally with a lifetime. It takes the template's memory, vCPUs, TPM and hibernation unless the call overrides them, and may choose firmware and Secure Boot. | A template | `manage.create`, and a template or `manage.agent_templates` | No |
 | `reset_vm` | Returns a VM made from a template to the template's state. | A template | `manage.create`, `manage.delete`, and a template or `manage.agent_templates` | No |
 | `delete_vm` | Deletes a shut-off VM and its disks in `disk_pool`. | Nothing | `manage.delete` | No |

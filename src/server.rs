@@ -68,6 +68,8 @@ const MUTATING_TOOLS: &[&str] = &[
 const CREATE_TOOLS: &[&str] = &["create_vm"];
 /// Tools behind [manage] create with at least one template.
 const TEMPLATE_TOOLS: &[&str] = &["list_templates", "create_vm_from_template"];
+/// Behind [manage] create and `agent_templates`, whatever the config's templates are.
+const AGENT_TEMPLATE_CREATE_TOOLS: &[&str] = &["template_create"];
 /// Behind [manage] create and delete with at least one template, because a reset destroys disk state.
 const RESET_TOOLS: &[&str] = &["reset_vm"];
 const DELETE_TOOLS: &[&str] = &["delete_vm"];
@@ -523,7 +525,7 @@ pub enum OsKind {
     Windows,
 }
 
-#[derive(Deserialize, JsonSchema, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Deserialize, JsonSchema, Clone, Copy, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Firmware {
     #[default]
@@ -590,6 +592,47 @@ pub struct CreateVmParams {
     pub display: DisplayKind,
     /// libvirt network to connect to (default: the first allowed network; none if no network is allowed).
     pub network: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateCreateParams {
+    /// Name of the new template: lowercase letters, digits and hyphens, starting with a letter, not ending with a
+    /// hyphen, at most 63 characters. It must not name a template from the config or one that exists already.
+    pub name: String,
+    /// The image to import, an absolute path inside the server's `host_share_dirs`. The file is raw or qcow2, read from
+    /// its content: an image that names a backing file or an external data file, is encrypted or compressed, or is
+    /// another format is refused. The copy is sparse and runs in the background. The image's virtual size must fit
+    /// `manage.max_disk_gib`, and its data `manage.max_template_gib` together with the templates that exist.
+    pub image: String,
+    /// `"raw"` treats the file as a raw image and refuses one that starts with the qcow2 magic. Leave it out to let
+    /// the server read the format from the file.
+    pub format: Option<ForcedFormat>,
+    /// The guest's operating system, which sets the template's seed default and its VMs' hardware.
+    pub os: OsKind,
+    /// The firmware a VM from the template gets unless the call to create it says otherwise. Default uefi. The image
+    /// must boot under it.
+    #[serde(default)]
+    pub firmware: Firmware,
+    /// UEFI only. Default `true`, or `"on"`: Secure Boot with Microsoft's keys. `false` or `"off"` turns it off.
+    /// `"setup"` has Secure Boot firmware with no keys enrolled.
+    #[serde(default)]
+    pub secure_boot: SecureBoot,
+    /// Give VMs from the template an emulated TPM 2.0 (default `false`). The template holds no TPM state.
+    #[serde(default)]
+    pub tpm: bool,
+    /// Memory of a VM from the template, at least 256 and within `manage.max_memory_mib`. Without it, a VM gets the
+    /// default.
+    pub memory_mib: Option<u64>,
+    /// vCPUs of a VM from the template, within `manage.max_vcpus`. Without it, a VM gets the default.
+    pub vcpus: Option<u32>,
+    /// `"nocloud"` gives each VM a seed disk with its hostname, which needs cloud-init in the image. `"none"` gives
+    /// no seed disk, so a VM keeps the image's hostname and identity. Default: `"nocloud"` for Linux and `"none"` for
+    /// Windows.
+    pub seed: Option<crate::config::Seed>,
+    /// Let VMs from the template hibernate (default `false`).
+    #[serde(default)]
+    pub hibernate: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -740,6 +783,7 @@ pub fn hidden_tools(config: &Config) -> Vec<&'static str> {
     for tools in [
         off(m.create, CREATE_TOOLS),
         off(m.create && templates::has_source(m), TEMPLATE_TOOLS),
+        off(m.create && m.agent_templates, AGENT_TEMPLATE_CREATE_TOOLS),
         off(
             m.create && m.delete && templates::has_source(m),
             RESET_TOOLS,
@@ -775,7 +819,7 @@ impl VirtServer {
     /// Runs blocking libvirt work off the async runtime.
     async fn blocking<F>(&self, f: F) -> Result<CallToolResult, ErrorData>
     where
-        F: FnOnce(&State) -> Result<Vec<ContentBlock>> + Send + 'static,
+        F: FnOnce(&Arc<State>) -> Result<Vec<ContentBlock>> + Send + 'static,
     {
         let state = self.state.clone();
         match tokio::task::spawn_blocking(move || f(&state)).await {
@@ -2100,6 +2144,54 @@ impl VirtServer {
     #[tool(
         annotations(
             read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        ),
+        description = "Import a raw or qcow2 disk image from the host's share directories as a template that \
+        create_vm_from_template makes VMs from. The server checks the image as create_vm's disk_image does (no \
+        backing file, external data file, encryption or compression), copies it sparsely into the disk pool in the \
+        background, and records the hardware a VM from the template takes as its defaults: os, firmware, secure_boot, \
+        tpm, memory_mib, vcpus, seed and hibernate. A copy that finishes within limits.max_wait_secs replies with the \
+        template; a longer one replies with a `transfer` ID, and wait_for's `transfer_done` condition, with that \
+        condition alone and no vm, reports how it ended. list_templates shows the template as imported, with its ID, \
+        once it is ready, and as incomplete while it is not. Templates count toward manage.max_templates and \
+        manage.max_template_gib, and an import that would pass either is refused with the numbers."
+    )]
+    async fn template_create(
+        &self,
+        Parameters(p): Parameters<TemplateCreateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.blocking(move |s| {
+            let prepared = manage::prepare_import(
+                &s.hv,
+                manage::NewTemplate {
+                    name: p.name,
+                    image: p.image,
+                    forced_raw: p.format == Some(ForcedFormat::Raw),
+                    os: match p.os {
+                        OsKind::Linux => crate::config::GuestOs::Linux,
+                        OsKind::Windows => crate::config::GuestOs::Windows,
+                    },
+                    firmware: match p.firmware {
+                        Firmware::Uefi => crate::config::Firmware::Uefi,
+                        Firmware::Bios => crate::config::Firmware::Bios,
+                    },
+                    secure_boot: p.secure_boot,
+                    tpm: p.tpm,
+                    memory_mib: p.memory_mib,
+                    vcpus: p.vcpus,
+                    seed: p.seed,
+                    hibernate: p.hibernate,
+                },
+            )?;
+            s.import(prepared)
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false
         ),
@@ -2569,21 +2661,66 @@ impl State {
         dom: &virt::domain::Domain,
         work: impl FnOnce(&std::sync::atomic::AtomicU64) -> Result<String> + Send + 'static,
     ) -> Result<Vec<ContentBlock>> {
-        let limits = &self.hv.config.limits;
         let owner = transfer::Owner {
             vm: vm.to_string(),
             uuid: dom.get_uuid_string().unwrap_or_default(),
         };
-        let id = self.transfers.start(owner, limits.max_transfers, work)?;
-        let wait = Duration::from_secs(limits.max_wait_secs);
+        let id = self
+            .transfers
+            .start(owner, self.hv.config.limits.max_transfers, work)?;
+        self.await_transfer(&id, vm)
+    }
+
+    /// Runs a prepared template import as a transfer owned by the template, and waits for it up to
+    /// `limits.max_wait_secs`, as `copy` does. A transfer that cannot start, because `limits.max_transfers` run,
+    /// deletes the import's record first, so the name is free again.
+    fn import(self: &Arc<Self>, prepared: manage::PreparedImport) -> Result<Vec<ContentBlock>> {
+        let (id, name) = (prepared.id().to_string(), prepared.name().to_string());
+        let owner = transfer::Owner {
+            vm: name.clone(),
+            // A template has no UUID, so no name but the template's own finds the transfer.
+            uuid: String::new(),
+        };
+        let undone = Arc::new(Mutex::new(None));
+        let note = undone.clone();
+        let (running, cancelling) = (self.clone(), self.clone());
+        let started = self.transfers.start_owned(
+            id.clone(),
+            owner,
+            self.hv.config.limits.max_transfers,
+            prepared,
+            move |prepared, bytes| prepared.run(&running.hv, bytes),
+            move |prepared| {
+                if let Err(why) = prepared.cancel(&cancelling.hv) {
+                    *note.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+                }
+            },
+        );
+        if let Err(refusal) = started {
+            let why = undone.lock().unwrap_or_else(PoisonError::into_inner).take();
+            return Err(match why {
+                None => refusal,
+                Some(why) => {
+                    let meta = crate::volnames::template_meta_name(&name);
+                    refusal.context(manage::orphan_note(&self.hv.config, &meta, &why))
+                }
+            });
+        }
+        self.await_transfer(&id, &name)
+    }
+
+    /// Waits up to `limits.max_wait_secs` for transfer `id` of `owner`: the reply is the copy's own once it finished
+    /// in time, or the transfer's ID and progress while it still runs.
+    fn await_transfer(&self, id: &str, owner: &str) -> Result<Vec<ContentBlock>> {
+        let wait = Duration::from_secs(self.hv.config.limits.max_wait_secs);
         match self
             .transfers
-            .wait(&id, Some(vm), wait, &|| false, &|_| {})?
+            .wait(id, Some(owner), wait, &|| false, &|_| {})?
         {
             transfer::Status::Finished(Ok(reply)) => Ok(vec![ContentBlock::text(reply)]),
             transfer::Status::Finished(Err(error)) => Err(anyhow::anyhow!(error)),
             transfer::Status::Running { bytes } => Ok(vec![ContentBlock::text(
-                transfer::running_reply(&id, bytes).to_string(),
+                transfer::running_reply(id, bytes).to_string(),
             )]),
         }
     }
@@ -2691,6 +2828,14 @@ fn manage_instructions(m: &crate::config::Manage) -> String {
         if m.delete {
             out.push_str(" reset_vm returns such a VM to its template's state.");
         }
+    }
+    if m.create && m.agent_templates {
+        out.push_str(&format!(
+            " template_create imports an image from the share directories as a template, in the background; wait \
+             for it with wait_for and only a transfer_done condition. The server keeps at most {} templates, \
+             occupying at most {} GiB on disk together.",
+            m.max_templates, m.max_template_gib
+        ));
     }
     out
 }
@@ -2875,7 +3020,7 @@ mod tests {
     #[test]
     fn every_tool_states_its_hints() {
         let tools = VirtServer::tool_router().list_all();
-        assert_eq!(tools.len(), 47);
+        assert_eq!(tools.len(), 48);
         let read_only_mode = hidden_tools(
             &toml::from_str(
                 r#"
@@ -3171,6 +3316,113 @@ mod tests {
     }
 
     #[test]
+    fn template_create_takes_an_image_and_the_hardware_a_template_records() {
+        let base = |extra: Value| {
+            let mut params = json!({ "name": "t-img", "image": "/share/a.img", "os": "linux" });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<TemplateCreateParams>(params)
+        };
+        let plain = base(json!({})).unwrap();
+        assert_eq!(
+            (plain.name.as_str(), plain.image.as_str()),
+            ("t-img", "/share/a.img")
+        );
+        assert_eq!(plain.firmware, Firmware::Uefi);
+        assert_eq!(plain.secure_boot, SecureBoot::On);
+        assert!(!plain.tpm && !plain.hibernate);
+        assert!(plain.format.is_none() && plain.seed.is_none());
+        assert!(plain.memory_mib.is_none() && plain.vcpus.is_none());
+        let full = base(json!({
+            "format": "raw", "firmware": "bios", "secure_boot": "setup", "tpm": true, "memory_mib": 2048,
+            "vcpus": 2, "seed": "none", "hibernate": true, "os": "windows"
+        }))
+        .unwrap();
+        assert_eq!(full.format, Some(ForcedFormat::Raw));
+        assert_eq!(full.firmware, Firmware::Bios);
+        assert_eq!(full.secure_boot, SecureBoot::Setup);
+        assert_eq!(full.seed, Some(crate::config::Seed::None));
+        assert!(full.os == OsKind::Windows && full.tpm && full.hibernate);
+        for bad in [
+            json!({ "format": "qcow2" }),
+            json!({ "seed": "cloud" }),
+            json!({ "firmware": "efi" }),
+            json!({ "vm": "t-a" }),
+            json!({ "disk_bus": "sata" }),
+        ] {
+            assert!(base(bad.clone()).is_err(), "{bad} was accepted");
+        }
+        // The name, the image and the OS are the three things the call must say.
+        let schema = serde_json::to_value(schemars::schema_for!(TemplateCreateParams)).unwrap();
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["image", "name", "os"]);
+    }
+
+    #[test]
+    fn template_create_shows_only_with_the_agent_switch_and_create() {
+        let config = |create: bool, switch: bool, read_only: bool| -> Config {
+            let mut config: Config = toml::from_str(&format!(
+                "read_only = {read_only}\n[manage]\ncreate = {create}\nagent_templates = {switch}\n"
+            ))
+            .unwrap_or_default();
+            config.manage.create = create;
+            config.manage.agent_templates = switch;
+            config.manage.disk_pool = "pool".into();
+            config.read_only = read_only;
+            config
+        };
+        for (create, switch, read_only, shown) in [
+            (true, true, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, false, false),
+            (true, true, true, false),
+        ] {
+            let hidden = hidden_tools(&config(create, switch, read_only));
+            assert_eq!(
+                !hidden.contains(&"template_create"),
+                shown,
+                "create {create}, switch {switch}, read_only {read_only}"
+            );
+        }
+        // A config template alone does not offer it: only the switch lets agents make templates.
+        let mut table = config(true, false, false);
+        table.manage.templates.insert(
+            "debian".into(),
+            toml::from_str("volume = \"tpl.qcow2\"").unwrap(),
+        );
+        assert!(hidden_tools(&table).contains(&"template_create"));
+    }
+
+    #[test]
+    fn the_instructions_name_template_create_and_its_caps_with_the_switch() {
+        let mut m = crate::config::Manage {
+            create: true,
+            ..Default::default()
+        };
+        assert!(!manage_instructions(&m).contains("template_create"));
+        m.agent_templates = true;
+        m.max_templates = 3;
+        m.max_template_gib = 50;
+        let text = manage_instructions(&m);
+        assert!(
+            text.contains("template_create")
+                && text.contains("at most 3 templates")
+                && text.contains("50 GiB")
+                && text.contains("transfer_done"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn the_disk_image_description_names_the_cap_and_advises_no_tool_that_does_not_exist() {
         let schema = serde_json::to_value(schemars::schema_for!(CreateVmParams)).unwrap();
         let text = schema["properties"]["disk_image"]["description"]
@@ -3314,6 +3566,7 @@ mod tests {
                     "tpm".into(),
                     json!(["boolean", "null"])
                 ),
+                ("template_create".into(), "tpm".into(), json!("boolean")),
             ]
         );
     }

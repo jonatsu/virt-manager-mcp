@@ -484,7 +484,7 @@ impl<S: SparseSink> Feeder<'_, S> {
 /// metadata in its first 200 KiB or so, so the first `DENSE_PREFIX` bytes of a qcow2 source go as data, zeros
 /// included; elsewhere the fresh volume holds nothing, and a hole reads back as zeros. The upload is exactly
 /// `source.file_len` bytes, the checked start first, and it carries at most `budget` bytes of data: it fails at the
-/// first byte past that.
+/// first byte past that. With `progress`, the bytes the stream took, holes included, are added to it as they go.
 ///
 /// Every error path aborts the stream, because `virt`'s `Stream` panics on drop when freeing an unfinished stream
 /// fails.
@@ -493,7 +493,13 @@ impl<S: SparseSink> Feeder<'_, S> {
 ///
 /// Fails when libvirt refuses the upload, when the file changed while it was read, when its data passes `budget` or
 /// when the stream breaks. The volume is then in an undefined state, and the caller deletes it.
-pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source, budget: u64) -> Result<()> {
+pub fn upload_sparse(
+    conn: &Connect,
+    vol: &StorageVol,
+    source: &Source,
+    budget: u64,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<()> {
     let stream = Stream::new(conn, 0).map_err(|e| anyhow!("opening a stream: {}", e.message()))?;
     if let Err(e) = vol.upload(
         &stream,
@@ -504,12 +510,19 @@ pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source, budget: 
         let _ = stream.abort();
         bail!("starting the upload: {}", e.message());
     }
-    let sent = send_sparse(
-        &mut StreamSink(&stream),
-        &source.head,
-        &source.file,
-        source.plan(budget),
-    );
+    let plan = source.plan(budget);
+    let sent = match progress {
+        Some(count) => send_sparse(
+            &mut CountingSink {
+                inner: StreamSink(&stream),
+                count,
+            },
+            &source.head,
+            &source.file,
+            plan,
+        ),
+        None => send_sparse(&mut StreamSink(&stream), &source.head, &source.file, plan),
+    };
     match sent {
         Ok(()) => stream
             .finish()
@@ -518,6 +531,29 @@ pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source, budget: 
             let _ = stream.abort();
             Err(e)
         }
+    }
+}
+
+/// A sink that adds the bytes its inner sink took, data and holes alike, to a counter, so that a transfer reports how
+/// much of the image has gone. A call that fails adds nothing.
+pub struct CountingSink<'a, S> {
+    pub inner: S,
+    pub count: &'a std::sync::atomic::AtomicU64,
+}
+
+impl<S: SparseSink> SparseSink for CountingSink<'_, S> {
+    fn data(&mut self, bytes: &[u8]) -> Result<()> {
+        self.inner.data(bytes)?;
+        self.count
+            .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn hole(&mut self, len: u64) -> Result<()> {
+        self.inner.hole(len)?;
+        self.count
+            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -733,10 +769,6 @@ impl Reservations {
     /// # Errors
     ///
     /// Fails when the reservations in flight and `budget` together pass `free`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first caller: the template import")
-    )]
     pub fn reserve_space(&self, budget: u64, free: u64) -> Result<ImageReservation> {
         let id = self.lock().add(budget, free, false)?;
         Ok(self.guard(id))
@@ -1556,6 +1588,27 @@ mod tests {
             self.events.push(Event::Hole(len));
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_progress_counter_counts_what_the_stream_took_and_not_a_failed_call() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let count = AtomicU64::new(0);
+        let mut sink = CountingSink {
+            inner: Recorder {
+                fail_at: Some(3),
+                ..Recorder::default()
+            },
+            count: &count,
+        };
+        sink.data(&[1; 100]).unwrap();
+        sink.hole(4096).unwrap();
+        sink.data(&[2; 50]).unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 100 + 4096 + 50);
+        // The fourth call breaks, and what it carried is not counted.
+        assert!(sink.hole(8192).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 100 + 4096 + 50);
+        assert_eq!(sink.inner.events.len(), 3);
     }
 
     /// `n` bytes that are never zero and differ from block to block.

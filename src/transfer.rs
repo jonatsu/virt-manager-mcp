@@ -141,10 +141,6 @@ impl Transfers {
     /// # Errors
     ///
     /// Fails while `max_running` transfers run, after `cancel` has run.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first caller: the template import")
-    )]
     pub fn start_owned<T: Send + 'static>(
         &self,
         id: String,

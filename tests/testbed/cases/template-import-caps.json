@@ -1,0 +1,71 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-ticap",
+      "image": "${share}/sparse.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "manage.max_template_gib = 1",
+        "together above",
+        "occupy 0.00 GiB",
+        "1.02 GiB of data"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"templates\": []",
+        "\"incomplete\": []"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-ticap",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "matches": "imported template 't-ticap'|\"transfer\""
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-ticap",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "'t-ticap' exists already"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-ticap2",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "holds 1 agent-made templates",
+        "manage.max_templates = 1"
+      ]
+    }
+  }
+]

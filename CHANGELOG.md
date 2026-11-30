@@ -6,6 +6,21 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+### Added
+
+- `template_create` imports a raw or qcow2 image from `host_share_dirs` as a template, in the background. It is shown
+  while `manage.agent_templates` and `manage.create` are on, and takes `name`, `image`, `format`, `os` and the hardware
+  the template records: `firmware`, `secure_boot`, `tpm`, `memory_mib`, `vcpus`, `seed` and `hibernate`. The image gets
+  the checks of `create_vm`'s `disk_image`, and the copy is sparse. A copy that finishes within `limits.max_wait_secs`
+  replies with the template; a longer one replies with a transfer ID that `wait_for`'s `transfer_done` reports. Until
+  the copy ends, `list_templates` shows the template under `incomplete`; then it shows it as `imported`, with the
+  transfer ID as its ID. A failed copy deletes its volume and its record.
+
+- `manage.max_templates`, 4 by default, caps how many agent-made templates the pool holds, finished or not.
+  `manage.max_template_gib`, 100 by default, caps the space they occupy together, counted as allocated on disk. An
+  import that would pass either is refused with the numbers. An import counts toward neither `manage.max_vms` nor
+  `limits.max_disk_image_gib`, and it shares the pool's free space with `create_vm` copies of `disk_image`.
+
 ### Changed
 
 - `wait_for` takes no `vm` when `transfer_done` is its only condition: the transfer ID finds the copy. A `vm` that is

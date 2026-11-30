@@ -73,7 +73,7 @@ once, the lowest index wins.
 | `job_output` | A job's output from `since` matches a regular expression. | Works in read-only mode. |
 | `screen_settled` | The screen has stopped changing. | Not in read-only mode. See [Screen conditions](screen-and-input.md#screen-conditions). |
 | `screen_text` | OCR of the screen or a region matches a regular expression. | Not in read-only mode. Needs the OCR models. |
-| `transfer_done` | A background copy has ended. | Must be the only condition. Takes no screenshot. |
+| `transfer_done` | A background copy has ended. | Must be the only condition. Takes no screenshot, and needs no `vm`. |
 | `event` | A record of one of the given `kinds` lands in the VM's event log. | Works on a VM in any state. |
 
 A `command` condition runs again after a non-zero exit. It may also run again when a slow agent's reply to the start is
@@ -84,8 +84,9 @@ or when the last command is a failing native program or cmdlet, and 0 otherwise.
 `Test-Path` exits 0 either way. Write `exit [int](-not (Test-Path C:\ready))` instead.
 
 A `transfer_done` condition reports how a copy that replied with a transfer ID ended. The result carries the copy's own
-reply as `text`, or its failure as `error`. It answers even after the VM stopped. [File
-transfer](file-transfer.md#background-copies) describes background copies.
+reply as `text`, or its failure as `error`. It answers even after the VM stopped. The transfer ID finds the copy, so
+`vm` may be left out; a `vm` that is given must be the copy's VM, by name or UUID, or for a template import the
+template's name. [File transfer](file-transfer.md#background-copies) describes background copies.
 
 An `event` condition without `since` counts only records that arrive after the call began. Pass `next` from
 `vm_events` as `since` when an event could land between two calls. The server checks event conditions before it checks

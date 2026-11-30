@@ -88,6 +88,12 @@ pub struct Manage {
     /// Shows the template tools and runs the expiry sweep even when no template is configured, so agents can make
     /// and use templates of their own. Needs `create`.
     pub agent_templates: bool,
+    /// Most agent-made templates the disk pool may hold at once, finished or not, whether captured or imported.
+    /// Checked before a capture or an import, which a full pool refuses with the numbers. Needs `agent_templates`.
+    pub max_templates: u32,
+    /// Most GiB the agent-made templates may occupy together, counting the space allocated on disk, not the disks'
+    /// virtual sizes, so that a mostly empty 80 GiB disk costs what it holds. Checked before a capture or an import.
+    pub max_template_gib: u64,
     /// Crash action written into every VM the server creates.
     pub on_crash: OnCrash,
 }
@@ -138,7 +144,7 @@ impl Template {
 }
 
 /// Whether VMs made from a template get a NoCloud seed disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Seed {
     /// A seed disk gives the VM its own identity and the template's user data.
@@ -359,6 +365,8 @@ impl Default for Manage {
             max_lifetime_minutes: 1440,
             templates: BTreeMap::new(),
             agent_templates: false,
+            max_templates: 4,
+            max_template_gib: 100,
             on_crash: OnCrash::default(),
         }
     }
@@ -476,6 +484,12 @@ impl Config {
         }
         if m.max_lifetime_minutes == 0 {
             bail!("manage.max_lifetime_minutes must be positive");
+        }
+        if m.max_templates == 0 {
+            bail!("manage.max_templates must be positive");
+        }
+        if m.max_template_gib == 0 {
+            bail!("manage.max_template_gib must be positive");
         }
         if m.max_total_memory_mib.is_some_and(|mib| mib < 256) {
             bail!("manage.max_total_memory_mib must be at least 256, the smallest VM");
@@ -1072,6 +1086,31 @@ mod tests {
         assert!(!config.manage.agent_templates);
         assert_eq!(config.limits.max_disk_image_gib, 8);
         assert!(include_str!("../config.example.toml").contains("max_disk_image_gib = 8"));
+        // The example shows the template caps at their defaults, and the file parses to them.
+        let example = include_str!("../config.example.toml");
+        assert!(example.contains("max_templates = 4"), "{example}");
+        assert!(example.contains("max_template_gib = 100"), "{example}");
+        assert_eq!(config.manage.max_templates, 4);
+        assert_eq!(config.manage.max_template_gib, 100);
+    }
+
+    #[test]
+    fn template_caps_default_to_4_templates_and_100_gib_and_refuse_zero() {
+        let m = parse("").unwrap().manage;
+        assert_eq!((m.max_templates, m.max_template_gib), (4, 100));
+        let m = parse("[manage]\nmax_templates = 6\nmax_template_gib = 250\n")
+            .unwrap()
+            .manage;
+        assert_eq!((m.max_templates, m.max_template_gib), (6, 250));
+        for key in ["max_templates", "max_template_gib"] {
+            let err = parse(&format!("[manage]\n{key} = 0\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("manage.{key} must be positive")),
+                "{key}: {err}"
+            );
+        }
     }
 
     #[test]

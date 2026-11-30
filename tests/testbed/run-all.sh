@@ -44,7 +44,7 @@ readonly UNITS=(
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
   diag-hidden
-  agent-templates-gating image-disk
+  agent-templates-gating image-disk template-import
   screen-installer screen-windows win-exec win-screen win-network win-rdp
 )
 # Memory the host must have available before an OCR case starts its VM, in MiB: the VM's own plus 1 GiB.
@@ -57,6 +57,7 @@ declare -A MEMBERS=(
   ["display-password"]="display-password display-clipboard display-spicevmc display-saved display-vnc-managed display-vnc-unmanaged"
   ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
+  ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
@@ -1357,7 +1358,8 @@ readonly MIB=1048576
 
 # Builds the images the image cases use in ${SHARE}. debian13.qcow2 is a download of the template volume, which the
 # pool file's owner keeps the account from reading, and debian13.img is its raw conversion, which skips zero blocks.
-# sparse.img is a 4 GiB raw file with 1040 MiB of random data at its start and 1 MiB at 3 GiB. The large images stay
+# sparse.img is a 4 GiB raw file with 1040 MiB of random data at its start and 1 MiB at 3 GiB. random3g.img is 3 GiB of
+# random data, which takes a template import long enough to outlast a one-second call. The large images stay
 # when they exist; the small refusal images, cluster2m.qcow2 and cluster4k.qcow2 are made again each run.
 # cluster2m.qcow2 is a 1 GiB qcow2 with 2 MiB clusters, whose first mebibyte past the header is zeros.
 # cluster4k.qcow2 is an 8 MiB qcow2 with 4 KiB clusters whose first MiB of the disk is written zeros, which sit in the
@@ -1378,6 +1380,11 @@ build_share_images() {
       && dd if=/dev/urandom of="${SHARE}/sparse.part" bs=1M count=1040 conv=notrunc status=none \
       && dd if=/dev/urandom of="${SHARE}/sparse.part" bs=1M count=1 seek=3072 conv=notrunc status=none \
       && mv -- "${SHARE}/sparse.part" "${SHARE}/sparse.img" || return 1
+  fi
+  if [[ ! -s ${SHARE}/random3g.img ]]; then
+    rm -f -- "${SHARE:?}/random3g.part"
+    dd if=/dev/urandom of="${SHARE}/random3g.part" bs=1M count=3072 status=none \
+      && mv -- "${SHARE}/random3g.part" "${SHARE}/random3g.img" || return 1
   fi
   local small
   for small in backing.qcow2 datafile.qcow2 datafile.bin encrypted.qcow2 tiny.qcow2 big-virtual.qcow2 link-outside.img \
@@ -1504,6 +1511,63 @@ unit_image_disk() {
   rm -f -- "${WORK:?}/vars.json"
 }
 
+# Deletes the volumes of the test templates $@, which are named t-*, with virsh: no tool deletes a template yet, and the
+# cleanup at the end of the run would remove them anyway. Only the four volumes that a name derives, `tpl@<name>.<ext>`.
+delete_test_templates() {
+  local name ext vol
+  for name in "$@"; do
+    [[ ${name} == t-* ]] || continue
+    for ext in qcow2 img vars meta; do
+      vol=tpl@${name}.${ext}
+      has_vol "${vol}" || continue
+      vsh vol-delete --pool "${POOL}" "${vol}" > /dev/null || record template-import failed "could not delete ${vol}"
+    done
+  done
+}
+
+# template-import imports images from ${SHARE} with template_create, under config-agent-templates.toml with
+# host_share_dirs set to ${SHARE}. The refusals leave no volume in the pool. The caps case runs with max_templates and
+# max_template_gib at 1. The main case runs with max_wait_secs and max_transfers at 1, so that the import of random3g.img
+# replies with a transfer, which a lone transfer_done waits for and a second import finds no slot beside. The VM case
+# imports debian13.img within one call and makes a BIOS and a UEFI VM from it. The unit deletes the templates with virsh
+# afterwards, and the pool lists what it listed before.
+unit_template_import() {
+  local base=${WORK}/config-template-import.toml caps=${WORK}/config-template-import-caps.toml
+  local slow=${WORK}/config-template-import-slow.toml avail before after
+  avail=$(avail_mib)
+  if ((avail < 2048)); then
+    record template-import failed "needs 2048 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  if ! build_share_images; then
+    record template-import failed "could not build the images in ${SHARE}"
+    return
+  fi
+  if ! sed -e "s|^host_share_dirs = \\[\\]\$|host_share_dirs = [\"${SHARE}\"]|" -e 's/^max_vms = 3$/max_vms = 4/' \
+    "${TESTBED}/config-agent-templates.toml" > "${base}" \
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${base}" || ! grep -qxF 'max_vms = 4' "${base}"; then
+    record template-import failed "could not write ${base}"
+    return
+  fi
+  # The config ends with the [manage] table, so the keys appended to it land there.
+  { cat -- "${base}" && printf 'max_templates = 1\nmax_template_gib = 1\n'; } > "${caps}"
+  { cat -- "${base}" && printf '\n[limits]\nmax_wait_secs = 1\nmax_transfers = 1\n'; } > "${slow}"
+  printf '{"share": "%s"}\n' "${SHARE}" > "${WORK}/vars.json"
+  before=$(pool_volumes)
+  run_case template-import-refusals "${base}"
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] || record template-import-refusals failed "a refused import left a volume in ${POOL}"
+  run_case template-import-caps "${caps}"
+  run_case template-import "${slow}"
+  run_case template-import-vms "${base}"
+  delete_test_templates t-ticap t-tirand t-tirand2 t-tideb
+  vsh pool-refresh "${POOL}" > /dev/null || record template-import-vms failed "could not refresh the pool"
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] \
+    || record template-import-vms failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
+  rm -f -- "${WORK:?}/vars.json"
+}
+
 # trial-deb13 is outside config-templates.toml's allowed_vms. It starts from virsh while the case's server runs and
 # creates t-dh, whose start is the positive control: the worker records events in that run, and no reply names
 # trial-deb13.
@@ -1581,6 +1645,7 @@ run_unit() {
     diag-hidden) unit_diag_hidden ;;
     agent-templates-gating) unit_agent_templates_gating ;;
     image-disk) unit_image_disk ;;
+    template-import) unit_template_import ;;
     transfer-* | addresses) unit_transfer "$1" ;;
     manage-lock) unit_manage_lock ;;
     memory-cap) unit_memory_cap ;;

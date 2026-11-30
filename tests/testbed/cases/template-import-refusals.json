@@ -1,0 +1,207 @@
+[
+  {
+    "tool": "__list__",
+    "expect": {
+      "contains": [
+        "- template_create(",
+        "- wait_for(",
+        "- list_templates("
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "T_bad",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "lowercase letters"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "/etc/hostname",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "host_share_dirs"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/link-outside.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "host_share_dirs"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/backing.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "backing file"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/datafile.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "external data file"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/encrypted.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "encrypted"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios",
+      "format": "raw"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "declared raw",
+        "qcow2 magic"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/debian13.img.zst",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "decompress"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/no-such-file.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "No such file"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/big-virtual.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "manage.max_disk_gib",
+        "11."
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios",
+      "memory_mib": 4096
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "manage.max_memory_mib"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios",
+      "vcpus": 8
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "manage.max_vcpus"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tir",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios",
+      "secure_boot": "off"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "need firmware"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"templates\": []",
+        "\"incomplete\": []"
+      ]
+    }
+  }
+]

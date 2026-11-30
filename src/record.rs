@@ -188,7 +188,6 @@ pub trait RecordStore {
 /// # Errors
 ///
 /// Fails when the record does not fit or no try reads back what it wrote.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 16"))]
 pub fn write(store: &dyn RecordStore, template: &str, record: &Record) -> Result<()> {
     let volume = volnames::template_meta_name(template);
     let bytes = encode(record)?;

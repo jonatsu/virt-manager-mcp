@@ -1,0 +1,202 @@
+[
+  {
+    "tool": "__list__",
+    "expect": {
+      "contains": [
+        "- template_create(",
+        "- wait_for("
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tirand",
+      "image": "${share}/random3g.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tirand2",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "max_transfers"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"timed_out\"",
+        "\"transfer\":\""
+      ],
+      "matches": "\"bytes\":[1-9][0-9]*"
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 8
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "\"kind\":\"transfer_done\"",
+        "imported template 't-tirand'",
+        "raw disk"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "vm": "t-tirand",
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 5
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "imported template 't-tirand'"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "vm": "t-other",
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 5
+    },
+    "expect": {
+      "error": true,
+      "contains": "belongs to another VM"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "vm": "",
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 5
+    },
+    "expect": {
+      "error": true,
+      "contains": "belongs to another VM"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "00000000000000000000000000000000"
+        }
+      ],
+      "timeout_secs": 5
+    },
+    "expect": {
+      "error": true,
+      "contains": "unknown transfer"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "agent"
+        }
+      ],
+      "timeout_secs": 5
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "vm is required",
+        "transfer_done"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-tirand\"",
+        "\"origin\": \"imported\"",
+        "\"incomplete\": []",
+        "\"seed\": \"nocloud\"",
+        "\"space_bytes\": "
+      ],
+      "absent": "t-tirand2",
+      "matches": "\"id\": \"[0-9a-f]{32}\""
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tirand",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "'t-tirand' exists already"
+    }
+  }
+]
