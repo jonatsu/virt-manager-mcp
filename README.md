@@ -36,6 +36,31 @@ It is not for you if:
 
 The [tools reference](docs/reference/tools.md) lists every tool.
 
+### What it looks like
+
+This session ran on the test bed: an agent makes a disposable Debian VM from a template, runs a command in it, and
+deletes it. Each `###` line is a tool call with its arguments, followed by the server's reply. The create call
+returns once the guest agent answers, which took 13 seconds in a timed run on the same host.
+
+```text
+### create_vm_from_template {"name": "t-demo", "template": "debian13", "lifetime_minutes": 30}
+created VM 't-demo' from template 'debian13' (2 vCPUs, 1024 MiB, 3 GiB disk agent-vms/t-demo-g1.qcow2); network 'default'; it expires at 1796060943 (Unix time, in 30 minutes) and is then deleted; started; console captured from boot (generation 1796059143001); guest agent is responding
+
+### exec {"vm": "t-demo", "command": "uname -sr; . /etc/os-release; echo $PRETTY_NAME"}
+{"pid":840,"exit_code":0,"signal":null,"timed_out":false,"kill_attempted":false,"stdout_truncated":false,"stderr_truncated":false}
+--- stdout ---
+Linux 6.12.115+deb13.1-cloud-amd64
+Debian GNU/Linux 13 (trixie)
+
+--- stderr ---
+
+### stop_vm {"vm": "t-demo", "force": true}
+VM 't-demo' is shut off
+
+### delete_vm {"vm": "t-demo"}
+deleted VM 't-demo'; deleted disk /var/lib/libvirt/images/agent-vms/t-demo-g1.qcow2; deleted disk /var/lib/libvirt/images/agent-vms/t-demo-g1-seed.img
+```
+
 ## Before you start
 
 You need:
