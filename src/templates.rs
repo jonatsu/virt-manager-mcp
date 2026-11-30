@@ -1,8 +1,9 @@
 //! Finding templates: the one place that answers which templates exist and whether one is usable.
 //!
 //! Every template question goes through here: the tool gates, the startup log of template problems, the lookup when a
-//! VM is created or reset, and the expiry sweep's gate. Today the only templates are the config's `manage.templates`.
-//! This module is the only code outside `config.rs` that reads them, so a second source joins here.
+//! VM is created or reset, and the expiry sweep's gate. Templates come from two sources: the config's
+//! `manage.templates`, and, with `manage.agent_templates` on, the records agents leave in the pool (`record.rs`).
+//! This module is the only code outside `config.rs` and `record.rs` that reads either, so a further source joins here.
 
 use std::collections::BTreeSet;
 
@@ -334,15 +335,18 @@ pub struct Assessed {
     pub incomplete: Vec<Incomplete>,
 }
 
-/// The template names that have a record volume among `volumes`, in order. A record volume whose name is no valid
+/// The template names that have a record volume among `volumes`, sorted by template name. A record volume whose name is no valid
 /// template name is left out, because no call can name it.
 fn record_names(volumes: &BTreeSet<String>) -> Vec<String> {
-    volumes
+    let mut names: Vec<String> = volumes
         .iter()
         .filter_map(|v| v.strip_prefix("tpl@")?.strip_suffix(".meta"))
         .filter(|name| is_hostname(name))
         .map(str::to_string)
-        .collect()
+        .collect();
+    // The volumes sort by volume name, where `-` comes before `.`: `tpl@a-b.meta` before `tpl@a.meta`.
+    names.sort();
+    names
 }
 
 /// Checks the record and the volumes of agent-made template `name` against the design's usability rule: the record
@@ -1154,7 +1158,7 @@ mod tests {
     #[test]
     fn what_a_record_says_about_volumes_is_data_and_never_a_name_to_open() {
         let sly = Record {
-            capture_id: "tpl@other.qcow2".into(),
+            capture_id: "tpl-other-qcow2".into(),
             machine: "/etc/shadow".into(),
             firmware_code: Some("tpl@other.vars".into()),
             vm_uuid: Some("tpl@other.meta".into()),
@@ -1201,6 +1205,23 @@ mod tests {
         assert_eq!(usable, ["alpha", "zeta"]);
         let incomplete: Vec<&str> = all.incomplete.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(incomplete, ["busy", "junk", "nodisk"]);
+    }
+
+    #[test]
+    fn templates_sort_by_template_name_not_by_volume_name() {
+        // `-` sorts before `.`, so the volume `tpl@a-b.meta` would come before `tpl@a.meta`.
+        let pool = Pool::default()
+            .record("a-b", &rec())
+            .with(&["tpl@a-b.qcow2"])
+            .record("a", &rec())
+            .with(&["tpl@a.qcow2"])
+            .raw("c-d", vec![0; 3])
+            .raw("c", vec![0; 3]);
+        let all = assess_all(&pool, &pool.volumes, |_| false);
+        let usable: Vec<&str> = all.found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(usable, ["a", "a-b"]);
+        let incomplete: Vec<&str> = all.incomplete.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(incomplete, ["c", "c-d"]);
     }
 
     #[test]

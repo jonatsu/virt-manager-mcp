@@ -4,7 +4,7 @@
 //! found when it is read. The checksum does not authenticate the record: anyone who can write the pool can forge one,
 //! so the resolver takes volume names from the template name and never from a record.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use virt::connect::Connect;
 use virt::storage_pool::StoragePool;
@@ -116,20 +116,62 @@ pub fn encode(record: &Record) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The most characters of a parse error that `decode` keeps. An unknown field's name is in the error and has no bound.
+const PARSE_ERROR_CHARS: usize = 200;
+
+/// The longest `capture_id` a record may hold.
+const CAPTURE_ID_MAX: usize = 64;
+
+/// The smallest memory a record may ask for, as in the config's templates.
+const MEMORY_MIB_MIN: u64 = 256;
+
 /// Reads a record back from the bytes `encode` made.
 ///
 /// # Errors
 ///
-/// Fails when the length is not `RECORD_LEN`, the JSON does not parse, or the checksum does not match the content.
+/// Fails when the length is not `RECORD_LEN`, the JSON does not parse, the checksum does not match the content, or a
+/// value is out of bounds: `vcpus` of 0, `memory_mib` under 256, or a `capture_id` over 64 characters or with any
+/// character but ASCII letters, digits, `-` and `_`.
 pub fn decode(bytes: &[u8]) -> Result<Record> {
     if bytes.len() != RECORD_LEN {
         bail!("the record is {} bytes, not {RECORD_LEN}", bytes.len());
     }
-    let envelope: Envelope = serde_json::from_slice(bytes).context("the record does not parse")?;
+    let envelope: Envelope = serde_json::from_slice(bytes)
+        .map_err(|e| anyhow!("the record does not parse: {}", clip(&e.to_string())))?;
     if checksum(&envelope.record)? != envelope.sha256 {
         bail!("the record fails its checksum");
     }
+    check_bounds(&envelope.record)?;
     Ok(envelope.record)
+}
+
+/// `text` cut to `PARSE_ERROR_CHARS` characters, with `...` where it was cut.
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(PARSE_ERROR_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// Refuses the values a record may not hold, because agents see them and the server uses them to build VMs.
+fn check_bounds(record: &Record) -> Result<()> {
+    if record.vcpus == Some(0) {
+        bail!("the record's vcpus is 0");
+    }
+    if record.memory_mib.is_some_and(|mib| mib < MEMORY_MIB_MIN) {
+        bail!("the record's memory_mib is under {MEMORY_MIB_MIN}, the smallest VM");
+    }
+    let id = &record.capture_id;
+    if id.len() > CAPTURE_ID_MAX
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!(
+            "the record's capture_id is over {CAPTURE_ID_MAX} characters or has a character but ASCII letters, digits, '-' and '_'"
+        );
+    }
+    Ok(())
 }
 
 /// A place that keeps record volumes, which the real pool and a test fake both are.
@@ -329,6 +371,87 @@ mod tests {
         let mut text = br#"{"sha256":"00","record":{"origin":"captured"}}"#.to_vec();
         text.resize(RECORD_LEN, b' ');
         assert!(decode(&text).is_err());
+    }
+
+    #[test]
+    fn a_record_with_bounds_broken_is_refused_whatever_its_checksum() {
+        let cases = [
+            (
+                "vcpus",
+                Record {
+                    vcpus: Some(0),
+                    ..sample()
+                },
+            ),
+            (
+                "memory_mib",
+                Record {
+                    memory_mib: Some(255),
+                    ..sample()
+                },
+            ),
+            (
+                "capture_id",
+                Record {
+                    capture_id: "a".repeat(65),
+                    ..sample()
+                },
+            ),
+            (
+                "capture_id",
+                Record {
+                    capture_id: "a b".into(),
+                    ..sample()
+                },
+            ),
+            (
+                "capture_id",
+                Record {
+                    capture_id: "tpl@x.qcow2".into(),
+                    ..sample()
+                },
+            ),
+            (
+                "capture_id",
+                Record {
+                    capture_id: "caf\u{e9}".into(),
+                    ..sample()
+                },
+            ),
+        ];
+        for (field, record) in cases {
+            // `encode` seals the checksum, so only the bounds can refuse the record.
+            let err = decode(&encode(&record).unwrap()).unwrap_err().to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_record_at_the_edge_of_each_bound_is_accepted() {
+        let record = Record {
+            vcpus: Some(1),
+            memory_mib: Some(256),
+            capture_id: format!("{}-_9", "A".repeat(60)),
+            ..sample()
+        };
+        assert_eq!(decode(&encode(&record).unwrap()).unwrap(), record);
+        let none = Record {
+            vcpus: None,
+            memory_mib: None,
+            ..sample()
+        };
+        assert_eq!(decode(&encode(&none).unwrap()).unwrap(), none);
+    }
+
+    #[test]
+    fn an_unknown_field_name_is_clipped_in_the_parse_error() {
+        let name = "x".repeat(10_000);
+        let mut text = format!(r#"{{"sha256":"00","{name}":1}}"#).into_bytes();
+        text.resize(RECORD_LEN, b' ');
+        let err = format!("{:#}", decode(&text).unwrap_err());
+        assert!(err.starts_with("the record does not parse: "), "{err}");
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.len() < 300, "{} bytes", err.len());
     }
 
     #[test]

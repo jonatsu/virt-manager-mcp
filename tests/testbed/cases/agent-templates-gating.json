@@ -32,5 +32,16 @@
       "error": true,
       "contains": "no template named 'debian13'"
     }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-at2",
+      "template": "t-broken"
+    },
+    "expect": {
+      "error": true,
+      "contains": "template 't-broken' is not usable"
+    }
   }
 ]
