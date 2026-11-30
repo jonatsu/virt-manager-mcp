@@ -32,13 +32,11 @@ flowchart LR
 
 Work runs in this order, top to bottom.
 
-1. **Give a Windows guest every vCPU (fix 42).** Every Windows VM the server creates runs on two CPUs today. The
-   change touches the XML of every new VM, so it needs a full test-bed run, Windows included.
-2. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
+1. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
    tool names and documentation.
-3. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
+2. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
    [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
-4. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
+3. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
 ### Waiting
 
@@ -190,14 +188,6 @@ cannot join a GPL-2.0-only build; its own crates are MIT OR Apache-2.0, so the M
   2026-11-30 while the dotfiles repository added its Windows test-bed template. Let the server pick up a config
   change without a restart, such as on `SIGHUP` or a changed modification time, at least for templates and limits,
   and name in the log what it applied and what still needs a restart.
-- **42: A Windows guest uses only two of its vCPUs.** The domain XML in `src/manage.rs` writes `<vcpu>N</vcpu>` and
-  `<cpu mode='host-passthrough'/>` with no `<topology>`, so QEMU presents N sockets of one core each. Windows 11 Pro
-  uses at most two sockets, so a VM with 6 vCPUs reported `NumberOfProcessors: 2` and `NumberOfLogicalProcessors: 2`,
-  and `nproc` in its WSL said 2. This happened on 2026-11-30 in the dotfiles repository's Windows test-bed copies and
-  their build VM, where Windows Update and the first install's builds ran on two CPUs. Write
-  `<topology sockets='1' cores='N' threads='1'/>` inside `<cpu>`, at least for `os = "windows"`, so a VM made by
-  `create_vm`, `create_vm_from_template`, or `reset_vm` gets every vCPU. Done when such a Windows guest reports
-  `NumberOfLogicalProcessors` equal to its vCPU count.
 - **43: Snapshots that protect any granted VM.** The goals prefer recovery, such as snapshots, over refusal, but the
   snapshot tools fall short of that in four ways. A running UEFI VM cannot be snapshotted on this host, because its
   OVMF has no qcow2 variables variant. Only internal qcow2 snapshots exist, so an existing VM with a raw disk has
@@ -375,6 +365,12 @@ cannot join a GPL-2.0-only build; its own crates are MIT OR Apache-2.0, so the M
   `VIR_DOMAIN_UNDEFINE_KEEP_NVRAM` when a VM's `<nvram>` names a file outside the pool directory, or no file, and the
   reply names it, as TPM state already worked. `uefi-vars-outside.json` deletes a UEFI VM whose variables file is in
   libvirt's own nvram directory.
+- **42: A Windows guest uses every vCPU.** QEMU's default gave one socket per vCPU, and Windows client editions use at
+  most two sockets. VMs the server creates now have `<topology sockets='1' cores='N' threads='1'/>` in `<cpu>`, and
+  `configure_vm` rewrites a topology to match a new count, because libvirt refuses a maximum the topology does not
+  multiply out to. A Windows 11 VM from a template with 4 vCPUs reported `NumberOfProcessors` 1 and
+  `NumberOfLogicalProcessors` 4, and `cpu-topology.json` checks a Linux guest and `configure_vm`. VMs created before
+  keep their definition, `reset_vm` included, until they are created again.
 - **45: The documentation is rewritten for a newcomer.** The audit in
   [`2026-11-30-docs-audit.md`](../research/2026-11-30-docs-audit.md) found the docs accurate but hard for a newcomer
   to use. The goals, layout, README, landing files, changelog, example config and every user page are rewritten;

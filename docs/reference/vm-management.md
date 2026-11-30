@@ -34,7 +34,7 @@ VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VM
 install ISO and a network. It also takes a second driver ISO, such as `virtio-win.iso` for Windows, and up to four
 `extra_isos`, such as an answer-file ISO. The VM is created shut off.
 
-Every VM gets a q35 machine and these devices:
+Every VM gets a q35 machine with the host's CPU model, its vCPUs as the cores of one socket, and these devices:
 
 - a virtio disk, which is a new qcow2 volume `<name>.qcow2` in `disk_pool`;
 - a SATA CD-ROM that the VM boots from after the disk;
@@ -181,7 +181,7 @@ address, hardware and expiry. A VM made by `create_vm` cannot be reset. `reset_v
 ## Change a VM
 
 `configure_vm` changes vCPUs and memory in the persistent configuration. A running VM picks the change up at its next
-boot.
+boot. When the definition has a CPU topology, the change makes it one socket of that many cores.
 
 `attach_disk` creates a new volume in `disk_pool` and attaches it, also while the VM is running.
 

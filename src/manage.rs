@@ -1621,19 +1621,30 @@ pub fn set_resources(
     let mut done = Vec::new();
     if let Some(n) = vcpus {
         check_vcpus(m, n)?;
-        let max: u32 = child(doc.root_element(), "vcpu")
-            .and_then(|v| v.text())
-            .and_then(|t| t.trim().parse().ok())
-            .context("cannot read the VM's vcpu count")?;
-        // The current count may never exceed the maximum, so order the two calls.
-        let steps = if n >= max {
-            [cfg | sys::VIR_DOMAIN_VCPU_MAXIMUM, cfg]
-        } else {
-            [cfg, cfg | sys::VIR_DOMAIN_VCPU_MAXIMUM]
-        };
-        for flags in steps {
-            dom.set_vcpus_flags(n, flags)
-                .map_err(|e| anyhow!("cannot set vCPUs: {}", e.message()))?;
+        // The secure definition keeps a display password through the rewrite, as set_display reads it.
+        let secure = dom.get_xml_desc(SET_DISPLAY_XML_FLAGS)?;
+        match with_vcpus(&secure, n)? {
+            Some(rewritten) => hv.with_conn(|conn| {
+                Domain::define_xml(conn, &rewritten)
+                    .map_err(|e| anyhow!("cannot set vCPUs: {}", e.message()))?;
+                Ok(())
+            })?,
+            None => {
+                let max: u32 = child(doc.root_element(), "vcpu")
+                    .and_then(|v| v.text())
+                    .and_then(|t| t.trim().parse().ok())
+                    .context("cannot read the VM's vcpu count")?;
+                // The current count may never exceed the maximum, so order the two calls.
+                let steps = if n >= max {
+                    [cfg | sys::VIR_DOMAIN_VCPU_MAXIMUM, cfg]
+                } else {
+                    [cfg, cfg | sys::VIR_DOMAIN_VCPU_MAXIMUM]
+                };
+                for flags in steps {
+                    dom.set_vcpus_flags(n, flags)
+                        .map_err(|e| anyhow!("cannot set vCPUs: {}", e.message()))?;
+                }
+            }
         }
         done.push(format!("{n} vCPUs"));
     }
@@ -2760,6 +2771,44 @@ fn inactive_xml(dom: &Domain) -> Result<String> {
     Ok(dom.get_xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)?)
 }
 
+/// The `<cpu>` element of a VM this server defines: the host's CPU, with every vCPU a core of one socket. Without a
+/// topology QEMU presents one socket per vCPU, and Windows client editions use at most two sockets.
+fn cpu_xml(vcpus: u32) -> String {
+    format!("<cpu mode='host-passthrough'>{}</cpu>", topology_xml(vcpus))
+}
+
+fn topology_xml(vcpus: u32) -> String {
+    format!("<topology sockets='1' cores='{vcpus}' threads='1'/>")
+}
+
+/// `xml` with `vcpus` as both the maximum and the current vCPU count, and its CPU topology, when it has one, made one
+/// socket of `vcpus` cores. libvirt refuses a new maximum that its topology does not multiply out to, so a VM with a
+/// topology changes its count through this rewrite. `None` when the definition has no `<cpu><topology>`.
+fn with_vcpus(xml: &str, vcpus: u32) -> Result<Option<String>> {
+    let doc = roxmltree::Document::parse(xml).context("reading the definition")?;
+    let root = doc.root_element();
+    let Some(topology) = child(root, "cpu").and_then(|cpu| child(cpu, "topology")) else {
+        return Ok(None);
+    };
+    let vcpu = child(root, "vcpu").context("the definition has no <vcpu>")?;
+    // The other attributes, such as placement, stay; `current` goes, so every vCPU is online.
+    let attrs: String = vcpu
+        .attributes()
+        .filter(|a| a.name() != "current")
+        .map(|a| format!(" {}='{}'", a.name(), esc(a.value())))
+        .collect();
+    let mut edits = [
+        (vcpu.range(), format!("<vcpu{attrs}>{vcpus}</vcpu>")),
+        (topology.range(), topology_xml(vcpus)),
+    ];
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = xml.to_owned();
+    for (range, text) in edits {
+        out.replace_range(range, &text);
+    }
+    Ok(Some(out))
+}
+
 fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
     node.children().find(|n| n.has_tag_name(tag))
 }
@@ -3345,7 +3394,7 @@ fn domain_xml(spec: &DomainSpec<'_>) -> String {
          <vcpu>{vcpus}</vcpu>\
          {os}\
          <features>{features}{smm}</features>\
-         <cpu mode='host-passthrough'/>\
+         {cpu}\
          {clock}\
          <on_crash>{on_crash}</on_crash>\
          {pm}\
@@ -3359,6 +3408,7 @@ fn domain_xml(spec: &DomainSpec<'_>) -> String {
         owner = spec.owner.element(),
         mem = spec.memory_mib,
         vcpus = spec.vcpus,
+        cpu = cpu_xml(spec.vcpus),
         on_crash = spec.on_crash.as_xml(),
         os = match spec.pinned.filter(|_| spec.uefi) {
             Some(pinned) => pinned.os_xml(),
@@ -4269,6 +4319,56 @@ mod tests {
             assert_eq!(secure_boot_state(os, None), Some(mode), "{mode:?}");
             assert_eq!(firmware_features(&xml).len(), 2, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn every_vcpu_is_a_core_of_one_socket() {
+        let s = DomainSpec {
+            vcpus: 6,
+            ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+        };
+        let xml = domain_xml(&s);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let topology = doc
+            .descendants()
+            .find(|n| n.has_tag_name("topology"))
+            .expect("a topology");
+        assert!(topology.parent().unwrap().has_tag_name("cpu"));
+        assert_eq!(
+            topology.parent().unwrap().attribute("mode"),
+            Some("host-passthrough")
+        );
+        let attr = |name| topology.attribute(name).unwrap();
+        assert_eq!(
+            (attr("sockets"), attr("cores"), attr("threads")),
+            ("1", "6", "1")
+        );
+        assert!(xml.contains("<vcpu>6</vcpu>"), "{xml}");
+    }
+
+    #[test]
+    fn a_vcpu_change_rewrites_a_topology_and_leaves_a_definition_without_one() {
+        let with = "<domain><name>v</name><vcpu placement='static' current='2'>4</vcpu>\
+                    <cpu mode='host-passthrough'><topology sockets='4' cores='1' threads='1'/></cpu>\
+                    <devices><graphics type='vnc' passwd='s&amp;cret'/></devices></domain>";
+        let out = with_vcpus(with, 6).unwrap().expect("a rewrite");
+        assert!(out.contains("<vcpu placement='static'>6</vcpu>"), "{out}");
+        assert!(
+            out.contains("<topology sockets='1' cores='6' threads='1'/>"),
+            "{out}"
+        );
+        // Everything else stays as it was, the display password included.
+        assert!(
+            out.contains("<graphics type='vnc' passwd='s&amp;cret'/>"),
+            "{out}"
+        );
+        assert!(roxmltree::Document::parse(&out).is_ok());
+        let without = "<domain><name>v</name><vcpu>4</vcpu><cpu mode='host-passthrough'/></domain>";
+        assert_eq!(with_vcpus(without, 6).unwrap(), None);
+        assert_eq!(
+            with_vcpus("<domain><vcpu>4</vcpu></domain>", 6).unwrap(),
+            None
+        );
     }
 
     #[test]

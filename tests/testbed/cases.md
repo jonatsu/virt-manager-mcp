@@ -38,6 +38,7 @@ The template cases run with `config-templates.toml`. They need the template volu
 | Case | What it exercises |
 | -- | -- |
 | `templates-create.json` | `list_templates` hides a missing volume. Three VMs come from templates, one of them UEFI, each timed to a responding agent. Hostname, size and lifetime refusals and `max_vms` follow, then deletion of overlays, seeds and attached disks. |
+| `cpu-topology.json` | `t-cpu` from `debian13` with 2 vCPUs shows `nproc` 2 as 2 cores of 1 socket in `lscpu`. After `configure_vm` sets 1 vCPU on the shut-off VM and it starts again, it shows 1 core of 1 socket. The VM is then deleted. |
 | `templates-reset.json` | Resets a VM that holds a marker file, a snapshot and an attached disk. Refuses the unowned `t-listed`, a `create_vm` VM and `trial-deb13`. Leaves `t-s` running on the `scratch` template. |
 | `templates-reset-missing.json` | Run it after `virsh vol-delete --pool agent-vms tpl-scratch.qcow2`. The reset of `t-s` fails with its disks in place, then the case deletes its VMs. |
 | `firmware-secure-boot.json` | `create_vm` refuses `secure_boot: false` and `"setup"` with BIOS, and creates, describes and starts `t-sb` under UEFI without Secure Boot, where `describe_vm` reports `secure_boot_mode` `off`. `t-sbt`, from `debian13-uefi-nosb`, boots under UEFI with no Secure Boot; `t-sbu`, from `debian13-uefi`, reports mode `on` and `SecureBoot` 1; `t-sbs`, from `debian13-uefi-setup`, reports mode `setup`, `secure_boot` false, and `SetupMode` 1 with `SecureBoot` 0 in the guest's `efivars`. All four are deleted. |

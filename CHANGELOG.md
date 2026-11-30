@@ -8,6 +8,9 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Fixed
 
+- A Windows VM the server creates uses every vCPU it is given. New VMs present their vCPUs as the cores of one
+  socket, where QEMU's default gave one socket per vCPU and Windows client editions use at most two sockets.
+  `configure_vm` keeps a VM's CPU topology matching its new vCPU count. VMs created before keep their definition.
 - `delete_vm` and expiry keep a UEFI variables file outside `disk_pool`, such as the one virt-manager gives a VM in
   libvirt's own directory, and the reply names it. Before, libvirt deleted it wherever it was, although deletion
   removes only what lies in the pool.

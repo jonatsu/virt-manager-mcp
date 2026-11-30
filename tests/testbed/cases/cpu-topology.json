@@ -1,0 +1,95 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cpu",
+      "template": "debian13",
+      "vcpus": 2
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-cpu' from template 'debian13' (2 vCPUs",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-cpu",
+      "command": "nproc; lscpu | grep -E '^(Socket|Core)'"
+    },
+    "expect": {
+      "contains": "\"exit_code\":0",
+      "matches": "--- stdout ---\\n2\\nCore\\(s\\) per socket:\\s+2\\nSocket\\(s\\):\\s+1\\n"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cpu",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-cpu' is shut off"
+    }
+  },
+  {
+    "tool": "configure_vm",
+    "args": {
+      "vm": "t-cpu",
+      "vcpus": 1
+    },
+    "expect": {
+      "contains": "VM 't-cpu' configured with 1 vCPUs"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-cpu"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "vm": "t-cpu",
+      "conditions": [
+        {
+          "kind": "agent"
+        }
+      ],
+      "timeout_secs": 50
+    },
+    "expect": {
+      "contains": "\"result\":\"matched\""
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-cpu",
+      "command": "nproc; lscpu | grep -E '^(Socket|Core)'"
+    },
+    "expect": {
+      "contains": "\"exit_code\":0",
+      "matches": "--- stdout ---\\n1\\nCore\\(s\\) per socket:\\s+1\\nSocket\\(s\\):\\s+1\\n"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cpu",
+      "force": true
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cpu"
+    },
+    "expect": {
+      "contains": "deleted VM 't-cpu'"
+    }
+  }
+]
