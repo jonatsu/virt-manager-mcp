@@ -107,7 +107,8 @@ max_pull_entries = 100000           # most entries one directory pull may hold
 max_transfers = 4                   # copies running in the background at once
 max_events = 256                    # events kept per VM; older ones are dropped and counted
 max_disk_image_gib = 8              # most GiB of data a create_vm disk_image may upload; the upload runs
-                                    # inside the call, so a larger image is refused
+                                    # inside the call, so a larger image is refused. With agent_templates on,
+                                    # the refusal advises importing it with template_create instead
 
 # Screen text recognition for wait_for's screen_text condition. Unset (the default) turns it off;
 # screen_settled, screenshots and the mouse work without it. Set it to the absolute directory that

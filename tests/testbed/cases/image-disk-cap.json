@@ -13,7 +13,9 @@
       "error": true,
       "contains": [
         "limits.max_disk_image_gib = 1",
-        "GiB of data"
+        "GiB of data",
+        "template_create",
+        "create_vm_from_template"
       ]
     }
   },

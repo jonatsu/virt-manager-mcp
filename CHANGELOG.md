@@ -23,6 +23,10 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Changed
 
+- A `create_vm` `disk_image` with more data than `limits.max_disk_image_gib` is refused as before. With
+  `manage.agent_templates` on, the refusal now advises importing the image with `template_create` and making the VM from
+  the template.
+
 - `wait_for` takes no `vm` when `transfer_done` is its only condition: the transfer ID finds the copy. A `vm` that is
   given must still be the copy's VM, by name or UUID.
 

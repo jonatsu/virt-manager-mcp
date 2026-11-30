@@ -637,7 +637,8 @@ pub fn verify_volume(pool: &impl VolumeXml, name: &str, expected: Format) -> Res
 }
 
 /// Refuses an image whose virtual size is above `max_disk_gib`, whose data is above `max_image_gib` or does not fit
-/// into `free` bytes.
+/// into `free` bytes. With `import_advice`, the refusal for data above `max_image_gib` also says to import the image
+/// with `template_create`, which a server where agents may make templates offers.
 ///
 /// # Errors
 ///
@@ -648,6 +649,7 @@ pub fn check_size_limits(
     virtual_size: u64,
     data_len: u64,
     free: u64,
+    import_advice: bool,
 ) -> Result<()> {
     const GIB: u64 = 1 << 30;
     if virtual_size > max_disk_gib.saturating_mul(GIB) {
@@ -657,8 +659,14 @@ pub fn check_size_limits(
         );
     }
     if data_len > max_image_gib.saturating_mul(GIB) {
+        let advice = if import_advice {
+            "; import it with template_create, which runs in the background and has its own caps, and make the VM \
+             with create_vm_from_template"
+        } else {
+            ""
+        };
         bail!(
-            "the image holds {} GiB of data, above limits.max_disk_image_gib = {max_image_gib}",
+            "the image holds {} GiB of data, above limits.max_disk_image_gib = {max_image_gib}{advice}",
             gib_text(data_len)
         );
     }
@@ -2281,34 +2289,52 @@ mod tests {
     fn the_size_limits_hold_at_their_edges_and_the_refusals_carry_the_numbers() {
         let gib = 1u64 << 30;
         // Virtual size.
-        check_size_limits(32, 8, 32 * gib, gib, 10 * gib).unwrap();
+        check_size_limits(32, 8, 32 * gib, gib, 10 * gib, false).unwrap();
         let msg = format!(
             "{:#}",
-            check_size_limits(32, 8, 32 * gib + 1, gib, 10 * gib).unwrap_err()
+            check_size_limits(32, 8, 32 * gib + 1, gib, 10 * gib, false).unwrap_err()
         );
         assert!(
             msg.contains("manage.max_disk_gib") && msg.contains("32"),
             "{msg}"
         );
         // Data size, with the way out for an image above the cap.
-        check_size_limits(32, 8, 32 * gib, 8 * gib, 10 * gib).unwrap();
+        check_size_limits(32, 8, 32 * gib, 8 * gib, 10 * gib, false).unwrap();
         let msg = format!(
             "{:#}",
-            check_size_limits(32, 8, 32 * gib, 8 * gib + 1, 10 * gib).unwrap_err()
+            check_size_limits(32, 8, 32 * gib, 8 * gib + 1, 10 * gib, false).unwrap_err()
         );
         assert!(
             msg.contains("limits.max_disk_image_gib") && msg.contains("8"),
             "{msg}"
         );
+        // Where agents may import, the refusal says how: template_create, then a VM from the template.
         assert!(!msg.contains("template_create"), "{msg}");
-        // Free space.
-        check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib).unwrap();
         let msg = format!(
             "{:#}",
-            check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib - 1).unwrap_err()
+            check_size_limits(32, 8, 32 * gib, 8 * gib + 1, 10 * gib, true).unwrap_err()
+        );
+        assert!(
+            msg.contains("limits.max_disk_image_gib")
+                && msg.contains("template_create")
+                && msg.contains("create_vm_from_template"),
+            "{msg}"
+        );
+        // The advice belongs to that refusal only: a virtual size or free space refusal gives none.
+        for refusal in [
+            check_size_limits(32, 8, 32 * gib + 1, gib, 10 * gib, true).unwrap_err(),
+            check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib - 1, true).unwrap_err(),
+        ] {
+            assert!(!format!("{refusal:#}").contains("template_create"));
+        }
+        // Free space.
+        check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib, false).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib - 1, false).unwrap_err()
         );
         assert!(msg.contains("free"), "{msg}");
         // A cap near the top of the range does not overflow.
-        check_size_limits(u64::MAX, u64::MAX, 1, 1, 1).unwrap();
+        check_size_limits(u64::MAX, u64::MAX, 1, 1, 1, false).unwrap();
     }
 }

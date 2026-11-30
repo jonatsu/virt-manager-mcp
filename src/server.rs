@@ -547,7 +547,8 @@ pub struct CreateVmParams {
     /// A disk image on the host, an absolute path inside the server's `host_share_dirs`, whose copy becomes the VM's
     /// system disk and goes with the VM. The file is raw or qcow2, read from its content: an image that names a backing
     /// file or an external data file, is encrypted or compressed, or is another format is refused. The copy is sparse,
-    /// runs inside the call and is limited to `limits.max_disk_image_gib` GiB of data, and a larger image is refused.
+    /// runs inside the call and is limited to `limits.max_disk_image_gib` GiB of data, and a larger image is refused:
+    /// where `template_create` is shown, import it with that tool and make the VM with `create_vm_from_template`.
     /// A qcow2 file longer than its virtual size plus room for its tables is refused too. Its virtual size, in place
     /// of `disk_gib`, must fit `manage.max_disk_gib`. Boot it with the `firmware` the image was built for.
     pub disk_image: Option<String>,
@@ -3423,7 +3424,7 @@ mod tests {
     }
 
     #[test]
-    fn the_disk_image_description_names_the_cap_and_advises_no_tool_that_does_not_exist() {
+    fn the_disk_image_description_names_the_cap_and_points_to_template_create() {
         let schema = serde_json::to_value(schemars::schema_for!(CreateVmParams)).unwrap();
         let text = schema["properties"]["disk_image"]["description"]
             .as_str()
@@ -3434,7 +3435,11 @@ mod tests {
             text.contains("qcow2 file longer than its virtual size"),
             "{text}"
         );
-        assert!(!text.contains("template"), "{text}");
+        // template_create is shown only with the agent switch, so the text says where it applies.
+        assert!(
+            text.contains("template_create") && text.contains("create_vm_from_template"),
+            "{text}"
+        );
     }
 
     #[test]

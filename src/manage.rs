@@ -901,6 +901,7 @@ fn create_from_image(
         source.checked.virtual_size,
         source.data_len,
         free,
+        m.agent_templates,
     )?;
     // The check above read the file's size once; the upload stops at this much data, whatever the file holds by then.
     let budget = image::upload_budget(hv.config.limits.max_disk_image_gib, free);

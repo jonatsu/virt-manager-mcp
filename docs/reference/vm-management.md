@@ -90,10 +90,12 @@ backing file or another format. A failure at any step deletes the volume, and on
 and the `virsh vol-delete` command that removes it.
 
 `limits.max_disk_image_gib`, 8 by default, caps the data in the image, which keeps the copy within a client's call
-timeout. A larger image is refused. The copy counts the data it sends, and stops with an error and deletes the volume
-when that passes the smaller of the cap and the pool's free space, which happens when the file grows after the check.
-`disk_bus` puts the system disk, imported or new, on `virtio` (the default), `sata` or `usb`. SATA suits an installer
-or an image whose guest has no virtio driver. A USB disk is attached as removable, as a flashed stick is.
+timeout. A larger image is refused. With `manage.agent_templates` on, the refusal advises importing it with
+[`template_create`](#import-an-image-as-a-template) and making the VM from the template. The copy counts the data it
+sends, and stops with an error and deletes the volume when that passes the smaller of the cap and the pool's free
+space, which happens when the file grows after the check. `disk_bus` puts the system disk, imported or new, on `virtio`
+(the default), `sata` or `usb`. SATA suits an installer or an image whose guest has no virtio driver. A USB disk is
+attached as removable, as a flashed stick is.
 
 ### Firmware and Secure Boot
 
