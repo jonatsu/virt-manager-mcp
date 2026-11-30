@@ -916,6 +916,9 @@ fn create_from_image(
         source,
         budget,
         _reservation: reservation,
+        tpm_state: None,
+        conn: None,
+        vol: None,
         guard: None,
     })
 }
@@ -930,6 +933,13 @@ struct LibvirtImageCreate<'a> {
     budget: u64,
     /// The space and the VM slot this create holds until it ends.
     _reservation: image::ImageReservation<'a>,
+    /// The TPM state `preflight` made, for the VM's `<name>.tpm`.
+    tpm_state: Option<(SwtpmIds, Vec<u8>)>,
+    /// The private connection the upload ran on, which the volume handle keeps using.
+    conn: Option<Connect>,
+    /// The volume this create made. Whoever deletes it takes the handle out first, so the volume is deleted once and
+    /// only through the handle this create got when it made it, never by looking the name up again.
+    vol: Option<StorageVol>,
     /// The manage lock, once taken.
     guard: Option<Held>,
 }
@@ -944,9 +954,31 @@ impl LibvirtImageCreate<'_> {
     }
 }
 
+impl Drop for LibvirtImageCreate<'_> {
+    fn drop(&mut self) {
+        // The volume handle goes before the connection it lives on.
+        self.vol = None;
+        if let Some(mut conn) = self.conn.take() {
+            let _ = conn.close();
+        }
+    }
+}
+
 impl ImageCreate for LibvirtImageCreate<'_> {
+    fn preflight(&mut self) -> Result<()> {
+        let (hv, vm) = (self.hv, self.vm);
+        self.tpm_state = hv.with_conn(|conn| {
+            let pool = disk_pool(conn, &hv.config.manage)?;
+            if vm.uefi {
+                check_no_leftover_vars(hv, &pool, &vm.name)?;
+            }
+            prepare_tpm(hv, conn, &pool, vm)
+        })?;
+        Ok(())
+    }
+
     fn upload(&mut self) -> Result<()> {
-        let mut conn = self.hv.open_private()?;
+        let conn = self.hv.open_private()?;
         let staged = stage_image(
             self.hv,
             &conn,
@@ -955,8 +987,18 @@ impl ImageCreate for LibvirtImageCreate<'_> {
             &self.source,
             self.budget,
         );
-        let _ = conn.close();
-        staged
+        match staged {
+            Ok(vol) => {
+                self.vol = Some(vol);
+                self.conn = Some(conn);
+                Ok(())
+            }
+            Err(e) => {
+                let mut conn = conn;
+                let _ = conn.close();
+                Err(e)
+            }
+        }
     }
 
     fn lock(&mut self) -> Result<()> {
@@ -965,22 +1007,33 @@ impl ImageCreate for LibvirtImageCreate<'_> {
     }
 
     fn recheck(&mut self) -> Result<()> {
-        self.hv
-            .with_conn(|conn| check_create_room(self.hv, conn, self.vm, self.paths, 0).map(drop))
+        let (hv, vm) = (self.hv, self.vm);
+        hv.with_conn(|conn| {
+            let pool = check_create_room(hv, conn, vm, self.paths, 0)?;
+            if vm.uefi {
+                check_no_leftover_vars(hv, &pool, &vm.name)?;
+            }
+            if vm.tpm {
+                check_no_leftover_tpm(hv, &pool, &vm.name)?;
+            }
+            Ok(())
+        })
     }
 
     fn define(&mut self) -> Result<String> {
         let (hv, vm) = (self.hv, self.vm);
         let m = &hv.config.manage;
         let name = self.volume_name();
-        hv.with_conn(|conn| {
+        let vol = self
+            .vol
+            .take()
+            .context("the uploaded volume's handle is missing")?;
+        let tpm_state = self.tpm_state.take();
+        // `define_vm` deletes the volume when it fails. A failure before it, such as a pool that is gone, deletes here.
+        let mut reached_define = false;
+        let defined = hv.with_conn(|conn| {
             let pool = disk_pool(conn, m)?;
-            if vm.uefi {
-                check_no_leftover_vars(hv, &pool, &vm.name)?;
-            }
-            let tpm_state = prepare_tpm(hv, conn, &pool, vm)?;
-            let vol = StorageVol::lookup_by_name(&pool, &name)
-                .map_err(|e| anyhow!("the uploaded volume '{name}': {}", e.message()))?;
+            reached_define = true;
             let description = format!(
                 "{} GiB {} disk {}/{name} copied from {} ({} GiB of data)",
                 image::gib_text(self.source.checked.virtual_size),
@@ -995,27 +1048,129 @@ impl ImageCreate for LibvirtImageCreate<'_> {
                 description: &description,
             };
             define_vm(hv, conn, &pool, vm, self.paths, &boot, tpm_state)
-        })
+        });
+        if defined.is_err()
+            && !reached_define
+            && let Err(note) = delete_by_handle(&vol)
+        {
+            tracing::warn!("cannot delete volume '{name}' after the failed create: {note}");
+            return defined.map_err(|e| e.context(orphan_note(&hv.config, &name, &note)));
+        }
+        defined
     }
 
-    fn delete_volume(&mut self) {
+    fn delete_volume(&mut self) -> Result<()> {
+        let Some(vol) = self.vol.take() else {
+            return Ok(());
+        };
         let name = self.volume_name();
-        let m = &self.hv.config.manage;
-        let deleted = self.hv.with_conn(|conn| {
-            let pool = disk_pool(conn, m)?;
-            let vol =
-                StorageVol::lookup_by_name(&pool, &name).map_err(|e| anyhow!("{}", e.message()))?;
-            vol.delete(0).map_err(|e| anyhow!("{}", e.message()))
-        });
-        if let Err(e) = deleted {
-            // A failed define has usually deleted it already.
-            tracing::debug!("volume '{name}' was not deleted after the failed create: {e:#}");
+        delete_by_handle(&vol).map_err(|note| {
+            tracing::warn!("cannot delete volume '{name}' after the failed create: {note}");
+            anyhow!("{}", orphan_note(&self.hv.config, &name, &note))
+        })
+    }
+}
+
+/// Deletes the volume `vol` points at. The error is libvirt's message.
+fn delete_by_handle(vol: &StorageVol) -> std::result::Result<(), String> {
+    vol.delete(0).map_err(|e| e.message().to_string())
+}
+
+/// What a failed create tells about a volume it could not delete, so the operator can.
+fn orphan_note(config: &crate::config::Config, volume: &str, cause: &str) -> String {
+    let (uri, pool) = (&config.uri, &config.manage.disk_pool);
+    format!(
+        "the volume '{volume}' could not be deleted ({cause}) and stays in the pool '{pool}'; remove it with: virsh -c \
+         {uri} vol-delete --pool {pool} {volume}"
+    )
+}
+
+/// The libvirt calls of `stage_volume`, apart so that a test can fail each of them.
+trait StageSteps {
+    type Vol;
+    /// Makes the empty volume.
+    fn create(&mut self) -> Result<Self::Vol>;
+    /// Copies the image into it.
+    fn upload(&mut self, vol: &Self::Vol) -> Result<()>;
+    /// Reads libvirt's view of the volume and refuses it when it is not what the upload was to make.
+    fn verify(&mut self, vol: &Self::Vol) -> Result<()>;
+    /// Deletes the volume by its handle. The error is libvirt's message.
+    fn delete(&mut self, vol: &Self::Vol) -> std::result::Result<(), String>;
+}
+
+/// Makes the volume `name`, uploads into it and verifies it, and hands the volume's handle back. A failed upload, a
+/// failed verification or a failed finish of the stream deletes the volume by its handle, once. When that delete
+/// fails too, the log has a warning and the error names the volume that stays, and how to remove it.
+fn stage_volume<S: StageSteps>(
+    steps: &mut S,
+    config: &crate::config::Config,
+    name: &str,
+) -> Result<S::Vol> {
+    let vol = steps.create()?;
+    let (cause, kept, deleted) = match steps.upload(&vol) {
+        Err(e) => (
+            e,
+            format!("cannot upload volume '{name}'"),
+            format!("cannot upload volume '{name}'"),
+        ),
+        Ok(()) => match steps.verify(&vol) {
+            Ok(()) => return Ok(vol),
+            Err(e) => (
+                e,
+                format!("the uploaded volume '{name}' failed its check"),
+                format!("the uploaded volume '{name}' was deleted"),
+            ),
+        },
+    };
+    match steps.delete(&vol) {
+        Ok(()) => Err(anyhow!("{deleted}: {cause:#}")),
+        Err(note) => {
+            tracing::warn!("cannot delete volume '{name}' after the failed image copy: {note}");
+            Err(anyhow!(
+                "{kept}: {cause:#}; {}",
+                orphan_note(config, name, &note)
+            ))
         }
     }
 }
 
+/// The libvirt side of `StageSteps`: a volume of an image's format and size in `pool`, filled over `conn`.
+struct LibvirtStage<'a> {
+    conn: &'a Connect,
+    pool: &'a StoragePool,
+    name: &'a str,
+    source: &'a Source,
+    budget: u64,
+}
+
+impl StageSteps for LibvirtStage<'_> {
+    type Vol = StorageVol;
+
+    fn create(&mut self) -> Result<StorageVol> {
+        let xml = image_volume_xml(
+            self.name,
+            self.source.checked.format,
+            self.source.checked.virtual_size,
+        );
+        StorageVol::create_xml(self.pool, &xml, 0)
+            .map_err(|e| anyhow!("cannot create volume '{}': {}", self.name, e.message()))
+    }
+
+    fn upload(&mut self, vol: &StorageVol) -> Result<()> {
+        image::upload_sparse(self.conn, vol, self.source, self.budget)
+    }
+
+    fn verify(&mut self, _vol: &StorageVol) -> Result<()> {
+        image::verify_volume(self.pool, self.name, self.source.checked.format)
+    }
+
+    fn delete(&mut self, vol: &StorageVol) -> std::result::Result<(), String> {
+        delete_by_handle(vol)
+    }
+}
+
 /// Makes the volume `name` over `conn`, uploads the image into it sparsely and checks libvirt's view of the result.
-/// A failure leaves no volume.
+/// A failure deletes the volume by the handle this call made. Success returns that handle.
 fn stage_image(
     hv: &Hypervisor,
     conn: &Connect,
@@ -1023,23 +1178,23 @@ fn stage_image(
     name: &str,
     source: &Source,
     budget: u64,
-) -> Result<()> {
+) -> Result<StorageVol> {
     let m = &hv.config.manage;
     let pool = disk_pool(conn, m)?;
     check_no_leftover(&pool, name, || {
         leftover_disk_error(&hv.config.uri, &m.disk_pool, vm, name)
     })?;
-    let format = source.checked.format;
-    let xml = image_volume_xml(name, format, source.checked.virtual_size);
-    let vol = StorageVol::create_xml(&pool, &xml, 0)
-        .map_err(|e| anyhow!("cannot create volume '{name}': {}", e.message()))?;
-    let uploaded = image::upload_sparse(conn, &vol, source, budget);
-    if let Err(e) = uploaded {
-        let _ = vol.delete(0);
-        return Err(e.context(format!("cannot upload volume '{name}'")));
-    }
-    image::verify_volume(&vol, format)
-        .with_context(|| format!("the uploaded volume '{name}' was deleted"))
+    stage_volume(
+        &mut LibvirtStage {
+            conn,
+            pool: &pool,
+            name,
+            source,
+            budget,
+        },
+        &hv.config,
+        name,
+    )
 }
 
 /// Makes the volume `<vm>.tpm` from `state`, the swtpm user and the state `create` made, or nothing for a VM without
@@ -3507,33 +3662,39 @@ fn open_checked(
     image::open_source(config, &dirs, path, forced_raw)
 }
 
-/// The steps of a `create_vm` with a `disk_image`, apart so that a test can drive their order. The upload runs
-/// first, with no lock held; only the definition runs under the manage lock.
+/// The steps of a `create_vm` with a `disk_image`, apart so that a test can drive their order. The checks and the
+/// upload run first, with no lock held; only the rechecks and the definition run under the manage lock.
 trait ImageCreate {
-    /// Makes the volume and uploads the image into it. A failure leaves no volume.
+    /// Checks what the create needs from the pool and the host before it makes anything, as `create_empty` does:
+    /// leftover firmware variables and TPM state, the libvirt version and the swtpm user.
+    fn preflight(&mut self) -> Result<()>;
+    /// Makes the volume and uploads the image into it. A failure has deleted the volume, or says why it could not.
     fn upload(&mut self) -> Result<()>;
     /// Takes the manage lock.
     fn lock(&mut self) -> Result<()>;
-    /// Under the lock, checks again that the name is free and `max_vms` is not reached.
+    /// Under the lock, checks again that the name is free, that `max_vms` is not reached and that no leftover file
+    /// has appeared.
     fn recheck(&mut self) -> Result<()>;
-    /// Under the lock, defines the VM and returns the reply.
+    /// Under the lock, defines the VM and returns the reply. A failure has deleted the volume, so the caller does
+    /// not delete it again.
     fn define(&mut self) -> Result<String>;
-    /// Deletes the uploaded volume.
-    fn delete_volume(&mut self);
+    /// Deletes the uploaded volume by the handle `upload` got, once, and fails when it cannot, naming the volume.
+    fn delete_volume(&mut self) -> Result<()>;
 }
 
-/// Runs the steps in order. The upload deletes its own volume when it fails, so a failure there takes no lock and
-/// deletes nothing more; a failure after it deletes the volume, whatever step failed.
+/// Runs the steps in order. A failure of `preflight` or `upload` leaves nothing to delete. A failure of the lock or
+/// the recheck deletes the volume. A failure of `define` has already deleted it, and deleting it again could remove a
+/// volume that a parallel call made under the same name since.
 fn run_image_create(steps: &mut impl ImageCreate) -> Result<String> {
+    steps.preflight()?;
     steps.upload()?;
-    let defined = steps
-        .lock()
-        .and_then(|()| steps.recheck())
-        .and_then(|()| steps.define());
-    if defined.is_err() {
-        steps.delete_volume();
+    if let Err(e) = steps.lock().and_then(|()| steps.recheck()) {
+        return Err(match steps.delete_volume() {
+            Ok(()) => e,
+            Err(orphan) => anyhow!("{e:#}; {orphan:#}"),
+        });
     }
-    defined
+    steps.define()
 }
 
 /// What `set_cdrom` does with a drive.
@@ -3757,7 +3918,12 @@ impl VmDefiner for LibvirtDefiner<'_> {
 
     fn delete_disks(&mut self) {
         for vol in &self.volumes {
-            let _ = vol.delete(0);
+            if let Err(note) = delete_by_handle(vol) {
+                tracing::warn!(
+                    "cannot delete a volume of '{}' after a failed create: {note}",
+                    self.name
+                );
+            }
         }
     }
 }
@@ -7131,17 +7297,33 @@ mod tests {
         );
     }
 
-    /// Records the steps of an image create, and fails at the one named.
+    /// Records the steps of an image create, and fails at the one named. It also models a pool, where a volume is
+    /// found by its name: libvirt resolves a volume handle by name, so a delete through a stale handle removes a
+    /// volume that another call has since made under that name.
     struct FakeImageCreate {
         log: Vec<&'static str>,
         fail: Option<&'static str>,
+        /// The volumes in the pool, by name, with the number of the call that made each.
+        pool: std::collections::BTreeMap<&'static str, u32>,
+        /// Whether the volume this create made is still its own to delete.
+        holds_handle: bool,
+        /// Makes the cleanup fail.
+        delete_fails: bool,
+        /// A parallel call makes a volume of the same name right after `define` deleted its own.
+        swap_after_define: bool,
     }
+
+    const VOLUME_NAME: &str = "t-img.qcow2";
 
     impl FakeImageCreate {
         fn new(fail: Option<&'static str>) -> Self {
             Self {
                 log: Vec::new(),
                 fail,
+                pool: Default::default(),
+                holds_handle: false,
+                delete_fails: false,
+                swap_after_define: false,
             }
         }
 
@@ -7155,8 +7337,14 @@ mod tests {
     }
 
     impl ImageCreate for FakeImageCreate {
+        fn preflight(&mut self) -> Result<()> {
+            self.step("preflight")
+        }
         fn upload(&mut self) -> Result<()> {
-            self.step("upload")
+            self.step("upload")?;
+            self.pool.insert(VOLUME_NAME, 1);
+            self.holds_handle = true;
+            Ok(())
         }
         fn lock(&mut self) -> Result<()> {
             self.step("lock")
@@ -7165,45 +7353,181 @@ mod tests {
             self.step("recheck")
         }
         fn define(&mut self) -> Result<String> {
-            self.step("define").map(|()| "defined".to_string())
+            // Like the real step, it takes the handle, and deletes the volume when it fails.
+            self.holds_handle = false;
+            let result = self.step("define").map(|()| "defined".to_string());
+            if result.is_err() {
+                self.pool.remove(VOLUME_NAME);
+                if self.swap_after_define {
+                    self.pool.insert(VOLUME_NAME, 2);
+                }
+            }
+            result
         }
-        fn delete_volume(&mut self) {
+        fn delete_volume(&mut self) -> Result<()> {
             self.log.push("delete_volume");
+            if !self.holds_handle {
+                return Ok(());
+            }
+            self.holds_handle = false;
+            if self.delete_fails {
+                bail!("the volume '{VOLUME_NAME}' stays in the pool");
+            }
+            self.pool.remove(VOLUME_NAME);
+            Ok(())
         }
     }
 
     #[test]
-    fn the_upload_comes_first_and_the_lock_only_after_it() {
+    fn the_checks_and_the_upload_come_first_and_the_lock_only_after_them() {
         let mut steps = FakeImageCreate::new(None);
         assert_eq!(run_image_create(&mut steps).unwrap(), "defined");
-        assert_eq!(steps.log, ["upload", "lock", "recheck", "define"]);
+        assert_eq!(
+            steps.log,
+            ["preflight", "upload", "lock", "recheck", "define"]
+        );
     }
 
     #[test]
-    fn a_failed_upload_takes_no_lock_and_leaves_the_cleanup_to_the_upload() {
-        let mut steps = FakeImageCreate::new(Some("upload"));
-        let err = run_image_create(&mut steps).unwrap_err().to_string();
-        assert!(err.contains("upload failed"), "{err}");
-        assert_eq!(steps.log, ["upload"]);
-    }
-
-    #[test]
-    fn a_failure_after_the_upload_deletes_the_volume_and_reports_the_cause() {
+    fn a_failed_check_or_upload_makes_and_deletes_nothing_and_takes_no_lock() {
         for (fail, log) in [
-            ("lock", vec!["upload", "lock", "delete_volume"]),
-            (
-                "recheck",
-                vec!["upload", "lock", "recheck", "delete_volume"],
-            ),
-            (
-                "define",
-                vec!["upload", "lock", "recheck", "define", "delete_volume"],
-            ),
+            ("preflight", vec!["preflight"]),
+            ("upload", vec!["preflight", "upload"]),
         ] {
             let mut steps = FakeImageCreate::new(Some(fail));
             let err = run_image_create(&mut steps).unwrap_err().to_string();
             assert!(err.contains(&format!("{fail} failed")), "{err}");
             assert_eq!(steps.log, log, "failing at {fail}");
         }
+    }
+
+    #[test]
+    fn a_failure_at_the_lock_or_the_recheck_deletes_the_volume_once_by_its_handle() {
+        for (fail, log) in [
+            ("lock", vec!["preflight", "upload", "lock", "delete_volume"]),
+            (
+                "recheck",
+                vec!["preflight", "upload", "lock", "recheck", "delete_volume"],
+            ),
+        ] {
+            let mut steps = FakeImageCreate::new(Some(fail));
+            let err = run_image_create(&mut steps).unwrap_err().to_string();
+            assert!(err.contains(&format!("{fail} failed")), "{err}");
+            assert_eq!(steps.log, log, "failing at {fail}");
+            assert!(steps.pool.is_empty(), "failing at {fail}");
+        }
+    }
+
+    #[test]
+    fn a_failed_define_leaves_the_cleanup_to_define_and_never_touches_a_volume_made_since() {
+        let mut steps = FakeImageCreate::new(Some("define"));
+        steps.swap_after_define = true;
+        let err = run_image_create(&mut steps).unwrap_err().to_string();
+        assert!(err.contains("define failed"), "{err}");
+        assert!(
+            !steps.log.contains(&"delete_volume"),
+            "the volume was deleted a second time: {:?}",
+            steps.log
+        );
+        assert_eq!(
+            steps.pool.get(VOLUME_NAME),
+            Some(&2),
+            "the volume of the parallel call is gone"
+        );
+    }
+
+    #[test]
+    fn a_cleanup_that_fails_is_named_in_the_error_beside_the_cause() {
+        let mut steps = FakeImageCreate::new(Some("recheck"));
+        steps.delete_fails = true;
+        let err = format!("{:#}", run_image_create(&mut steps).unwrap_err());
+        assert!(
+            err.contains("recheck failed") && err.contains(&format!("'{VOLUME_NAME}' stays")),
+            "{err}"
+        );
+    }
+
+    /// The steps of `stage_volume`, which fail at the one named and record what was done.
+    struct FakeStage {
+        log: Vec<&'static str>,
+        fail: Option<&'static str>,
+        delete_error: Option<&'static str>,
+    }
+
+    impl FakeStage {
+        fn step(&mut self, name: &'static str) -> Result<()> {
+            self.log.push(name);
+            if self.fail == Some(name) {
+                bail!("{name} failed");
+            }
+            Ok(())
+        }
+    }
+
+    impl StageSteps for FakeStage {
+        type Vol = ();
+        fn create(&mut self) -> Result<()> {
+            self.step("create")
+        }
+        fn upload(&mut self, _: &()) -> Result<()> {
+            self.step("upload")
+        }
+        fn verify(&mut self, _: &()) -> Result<()> {
+            self.step("verify")
+        }
+        fn delete(&mut self, _: &()) -> std::result::Result<(), String> {
+            self.log.push("delete");
+            self.delete_error.map_or(Ok(()), |m| Err(m.to_string()))
+        }
+    }
+
+    fn stage(
+        fail: Option<&'static str>,
+        delete_error: Option<&'static str>,
+    ) -> (FakeStage, Result<()>) {
+        let mut steps = FakeStage {
+            log: Vec::new(),
+            fail,
+            delete_error,
+        };
+        let config = crate::config::Config::default();
+        let result = stage_volume(&mut steps, &config, "t-img.qcow2");
+        (steps, result)
+    }
+
+    #[test]
+    fn a_staged_volume_is_deleted_once_after_a_failed_upload_or_check_and_never_after_a_failed_create()
+     {
+        let (steps, result) = stage(None, None);
+        result.unwrap();
+        assert_eq!(steps.log, ["create", "upload", "verify"]);
+        // `upload` covers a stream whose finish failed, because `upload_sparse` returns that failure.
+        for (fail, log) in [
+            ("create", vec!["create"]),
+            ("upload", vec!["create", "upload", "delete"]),
+            ("verify", vec!["create", "upload", "verify", "delete"]),
+        ] {
+            let (steps, result) = stage(Some(fail), None);
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains(&format!("{fail} failed")), "{err}");
+            assert_eq!(steps.log, log, "failing at {fail}");
+        }
+    }
+
+    #[test]
+    fn a_volume_that_cannot_be_deleted_is_named_in_the_error_with_the_command_that_removes_it() {
+        for fail in ["upload", "verify"] {
+            let (_, result) = stage(Some(fail), Some("the pool is busy"));
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.contains(&format!("{fail} failed"))
+                    && err.contains("'t-img.qcow2' could not be deleted")
+                    && err.contains("the pool is busy")
+                    && err.contains("vol-delete --pool"),
+                "{err}"
+            );
+        }
+        let (_, result) = stage(Some("upload"), None);
+        assert!(!format!("{:#}", result.unwrap_err()).contains("could not be deleted"));
     }
 }

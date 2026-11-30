@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Mode, OFlags};
 use virt::connect::Connect;
+use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 use virt::stream::Stream;
 
@@ -551,21 +552,49 @@ fn send_hole(stream: &Stream, len: u64) -> Result<()> {
     Ok(())
 }
 
-/// Reads the XML of the uploaded volume `vol` and deletes the volume when it shows a backing file or a format other
+/// A storage pool's volumes as `verify_volume` reads them, apart so that a test can stand in for the pool.
+pub trait VolumeXml {
+    /// Rescans the pool, so that its records match the files.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pool refuses the scan.
+    fn refresh(&self) -> Result<()>;
+    /// Looks the volume `name` up and returns its XML.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the volume is missing or its XML cannot be read.
+    fn volume_xml(&self, name: &str) -> Result<String>;
+}
+
+impl VolumeXml for StoragePool {
+    fn refresh(&self) -> Result<()> {
+        StoragePool::refresh(self, 0)
+            .map(drop)
+            .map_err(|e| anyhow!("refreshing the storage pool: {}", e.message()))
+    }
+
+    fn volume_xml(&self, name: &str) -> Result<String> {
+        StorageVol::lookup_by_name(self, name)
+            .and_then(|vol| vol.get_xml_desc(0))
+            .map_err(|e| anyhow!("reading the uploaded volume: {}", e.message()))
+    }
+}
+
+/// Reads the XML of the uploaded volume `name` in `pool` and refuses it when it shows a backing file or a format other
 /// than `expected`.
+///
+/// libvirt keeps a volume's record until the pool is rescanned, and `vol-dumpxml` can show a backing file that the file
+/// no longer has (`docs/research/2026-11-24-custom-templates-build-probes.md`, probe 4), so this rescans the pool and
+/// looks the volume up again before it reads the XML. The caller deletes the volume when this fails.
 ///
 /// # Errors
 ///
-/// Fails when the XML cannot be read or shows either, and then the volume is gone.
-pub fn verify_volume(vol: &StorageVol, expected: Format) -> Result<()> {
-    let checked = vol
-        .get_xml_desc(0)
-        .map_err(|e| anyhow!("reading the uploaded volume: {}", e.message()))
-        .and_then(|xml| check_volume_xml(&xml, expected));
-    if checked.is_err() {
-        let _ = vol.delete(0);
-    }
-    checked
+/// Fails when the rescan or the read fails, and when the XML shows a backing file or another format.
+pub fn verify_volume(pool: &impl VolumeXml, name: &str, expected: Format) -> Result<()> {
+    pool.refresh()?;
+    check_volume_xml(&pool.volume_xml(name)?, expected)
 }
 
 /// Refuses an image whose virtual size is above `max_disk_gib`, whose data is above `max_image_gib` or does not fit
@@ -2018,6 +2047,49 @@ mod tests {
         assert!(msg.contains("vmdk"), "{msg}");
         assert!(check_volume_xml("<volume><target/></volume>", Format::Raw).is_err());
         assert!(check_volume_xml("not xml", Format::Raw).is_err());
+    }
+
+    /// A pool whose XML for the volume is stale until the pool is rescanned, as libvirt's is after a clone.
+    struct StalePool {
+        refreshed: std::cell::Cell<bool>,
+        refresh_fails: bool,
+    }
+
+    impl VolumeXml for StalePool {
+        fn refresh(&self) -> Result<()> {
+            if self.refresh_fails {
+                bail!("the pool is busy");
+            }
+            self.refreshed.set(true);
+            Ok(())
+        }
+
+        fn volume_xml(&self, _name: &str) -> Result<String> {
+            Ok(if self.refreshed.get() {
+                VOLUME.to_string()
+            } else {
+                VOLUME.replace(
+                    "</volume>",
+                    "<backingStore><path>/pool/stale.qcow2</path></backingStore></volume>",
+                )
+            })
+        }
+    }
+
+    #[test]
+    fn verify_volume_rescans_the_pool_before_it_reads_a_stale_record() {
+        let pool = StalePool {
+            refreshed: false.into(),
+            refresh_fails: false,
+        };
+        verify_volume(&pool, "vm.img", Format::Raw).unwrap();
+        // A rescan that fails gives no answer: the stale record must not be read instead.
+        let pool = StalePool {
+            refreshed: false.into(),
+            refresh_fails: true,
+        };
+        let err = verify_volume(&pool, "vm.img", Format::Raw).unwrap_err();
+        assert!(format!("{err:#}").contains("busy"), "{err:#}");
     }
 
     #[test]
