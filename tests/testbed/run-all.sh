@@ -44,6 +44,7 @@ readonly UNITS=(
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
   diag-hidden
+  agent-templates-gating
   screen-installer screen-windows win-exec win-screen win-network win-rdp
 )
 # Memory the host must have available before an OCR case starts its VM, in MiB: the VM's own plus 1 GiB.
@@ -54,6 +55,7 @@ declare -A MEMBERS=(
   ["templates-outside-disk"]="templates-outside-disk-setup templates-outside-disk"
   ["display"]="display display-after"
   ["display-password"]="display-password display-clipboard display-spicevmc display-saved display-vnc-managed display-vnc-unmanaged"
+  ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
@@ -1288,6 +1290,13 @@ unit_diag_stats() {
   run_case diag-stats-after config-templates.toml
 }
 
+# The template tools are advertised under config-agent-templates.toml, which has no template, and under
+# config-templates.toml, which has some. Only the first lists no template.
+unit_agent_templates_gating() {
+  run_case agent-templates-gating config-agent-templates.toml
+  run_case agent-templates-gating-config config-templates.toml
+}
+
 # trial-deb13 is outside config-templates.toml's allowed_vms. It starts from virsh while the case's server runs and
 # creates t-dh, whose start is the positive control: the worker records events in that run, and no reply names
 # trial-deb13.
@@ -1362,6 +1371,7 @@ run_unit() {
     diag-crash-destroy) unit_diag_crash_destroy ;;
     diag-stats) unit_diag_stats ;;
     diag-hidden) unit_diag_hidden ;;
+    agent-templates-gating) unit_agent_templates_gating ;;
     transfer-* | addresses) unit_transfer "$1" ;;
     manage-lock) unit_manage_lock ;;
     memory-cap) unit_memory_cap ;;

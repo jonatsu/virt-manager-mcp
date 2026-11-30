@@ -6,6 +6,13 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+### Added
+
+- `manage.agent_templates`, off by default and refused unless `manage.create` is on, is the switch for templates that
+  agents make. While it is on, `list_templates`, `create_vm_from_template` and `reset_vm` are shown, with the same
+  `manage.create` and `manage.delete` rules as before, and the expiry sweep runs although the config has no template.
+  No tool makes a template yet, so `list_templates` returns an empty list when the config has none.
+
 ### Fixed
 
 - A Windows VM the server creates uses every vCPU it is given. New VMs present their vCPUs as the cores of one

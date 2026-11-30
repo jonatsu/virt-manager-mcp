@@ -83,8 +83,11 @@ pub struct Manage {
     pub max_disk_gib: u64,
     /// Longest lifetime an agent may give a VM made from a template.
     pub max_lifetime_minutes: u32,
-    /// Templates VMs can be made from, by name. Empty hides the template tools.
+    /// Templates VMs can be made from, by name. Empty hides the template tools, unless `agent_templates` is on.
     pub templates: BTreeMap<String, Template>,
+    /// Shows the template tools and runs the expiry sweep even when no template is configured, so agents can make
+    /// and use templates of their own. Needs `create`.
+    pub agent_templates: bool,
     /// Crash action written into every VM the server creates.
     pub on_crash: OnCrash,
 }
@@ -301,6 +304,7 @@ impl Default for Manage {
             max_disk_gib: 32,
             max_lifetime_minutes: 1440,
             templates: BTreeMap::new(),
+            agent_templates: false,
             on_crash: OnCrash::default(),
         }
     }
@@ -405,6 +409,9 @@ impl Config {
         let m = &self.manage;
         if m.create && m.disk_pool.is_empty() {
             bail!("manage.create needs manage.disk_pool");
+        }
+        if m.agent_templates && !m.create {
+            bail!("manage.agent_templates needs manage.create");
         }
         if m.max_vcpus == 0 || m.max_memory_mib == 0 || m.max_disk_gib == 0 {
             bail!("manage.max_vcpus, max_memory_mib and max_disk_gib must be positive");
@@ -865,6 +872,23 @@ mod tests {
     fn example_config_parses() {
         let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         assert!(config.manage.templates.is_empty());
+        assert!(!config.manage.agent_templates);
+    }
+
+    #[test]
+    fn agent_templates_is_off_by_default_and_needs_create() {
+        assert!(!parse("").unwrap().manage.agent_templates);
+        let with = |create: bool| {
+            parse(&format!(
+                "[manage]\ncreate = {create}\ndisk_pool = \"p\"\nagent_templates = true\n"
+            ))
+        };
+        assert!(with(true).unwrap().manage.agent_templates);
+        let err = with(false).unwrap_err().to_string();
+        assert!(
+            err.contains("manage.agent_templates needs manage.create"),
+            "{err}"
+        );
     }
 
     #[test]

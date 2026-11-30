@@ -1,0 +1,25 @@
+# Test-bed config for templates that agents make: config-templates.toml with agent_templates on and no
+# [manage.templates] table. trial-deb13 is deliberately absent, so the cases cannot touch it. t-listed is an unowned
+# throwaway VM, defined with virsh, for refusal checks.
+uri = "qemu:///system"
+allowed_vms = ["t-listed"]
+power_vms = ["t-listed"]
+share_project_dir = false
+read_only = false
+
+[manage]
+create = true
+delete = true
+reconfigure = true
+snapshots = true
+agent_templates = true
+manage_vms = ["t-listed"]
+disk_pool = "agent-vms"
+iso_dirs = []
+networks = ["default"]
+# The host shares its memory with the user's work: at most three 1 GiB test VMs.
+max_vms = 3
+max_vcpus = 2
+max_memory_mib = 1024
+max_disk_gib = 10
+max_lifetime_minutes = 60

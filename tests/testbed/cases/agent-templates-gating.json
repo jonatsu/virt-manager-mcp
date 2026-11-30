@@ -1,0 +1,31 @@
+[
+  {
+    "tool": "__list__",
+    "expect": {
+      "contains": [
+        "- create_vm_from_template(",
+        "- reset_vm(",
+        "- list_templates("
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": "[]",
+      "absent": "\"name\""
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-at1",
+      "template": "debian13"
+    },
+    "expect": {
+      "error": true,
+      "contains": "no template named 'debian13'"
+    }
+  }
+]

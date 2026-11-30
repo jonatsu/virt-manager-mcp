@@ -148,6 +148,10 @@ A template is a qcow2 volume in `disk_pool` that you register under a name, as [
 `reset_vm` raises. cloud-init reads the seed disk for the VM's identity, and the VM's name is also its hostname. By
 default the call starts the VM and waits for the guest agent.
 
+`manage.agent_templates`, which needs `manage.create`, is the switch for templates that agents make. While it is on,
+the template tools are shown and expiry runs even when the config has no template. No tool makes a template yet, so
+`list_templates` returns an empty list when the config has none.
+
 `list_templates` shows the usable templates. It hides a template in these cases, and the server log says why:
 
 - its volume is missing, is not qcow2, or is attached to any VM;
@@ -162,7 +166,8 @@ your policy. It touches only VMs the server created that have an expiry.
 Every running server checks for expired VMs once a minute. `virtmanager-mcp sweep` does one check and exits, for a
 systemd timer when no server runs. The command:
 
-- needs `manage.create` and a template, and refuses to run in read-only mode;
+- needs `manage.create` and a template source, which is a template in the config or `manage.agent_templates`, and
+  refuses to run in read-only mode;
 - exits 1 when any expired VM could not be deleted, so a timer records the failure.
 
 A VM whose disk cannot be deleted stays, and the next sweep retries it. A running server's `vm_events` records its own

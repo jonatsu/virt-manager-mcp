@@ -12,19 +12,21 @@ use crate::config::Config;
 use crate::events::{Cause, Kind};
 use crate::manage::{self, Owner};
 use crate::server::State;
+use crate::templates;
 
 /// Time between two sweeps of a running server.
 const INTERVAL: Duration = Duration::from_secs(60);
 
 /// Why the sweep may not run with `config`, or `None` when it may. It runs only when VMs can be made from templates
-/// at all: `manage.create` on, a template configured, and not read-only.
+/// at all: `manage.create` on, a template source (a configured template or `manage.agent_templates`), and not
+/// read-only.
 pub fn refusal(config: &Config) -> Option<&'static str> {
     if config.read_only {
         Some("the server is read-only")
     } else if !config.manage.create {
         Some("manage.create is off")
-    } else if config.manage.templates.is_empty() {
-        Some("no template is configured")
+    } else if !templates::has_source(&config.manage) {
+        Some("no template is configured and manage.agent_templates is off")
     } else {
         None
     }
@@ -165,7 +167,10 @@ mod tests {
         let mut config = Config::default();
         assert!(refusal(&config).is_some());
         config.manage.create = true;
-        assert_eq!(refusal(&config), Some("no template is configured"));
+        assert_eq!(
+            refusal(&config),
+            Some("no template is configured and manage.agent_templates is off")
+        );
         config.manage.templates.insert(
             "debian13".into(),
             toml::from_str::<Template>("volume = 'tpl.qcow2'").unwrap(),
@@ -173,5 +178,16 @@ mod tests {
         assert_eq!(refusal(&config), None);
         config.read_only = true;
         assert_eq!(refusal(&config), Some("the server is read-only"));
+    }
+
+    #[test]
+    fn sweep_runs_with_the_agent_templates_switch_and_no_config_template() {
+        let mut config = Config::default();
+        config.manage.create = true;
+        config.manage.agent_templates = true;
+        assert!(config.manage.templates.is_empty());
+        assert_eq!(refusal(&config), None);
+        config.manage.create = false;
+        assert_eq!(refusal(&config), Some("manage.create is off"));
     }
 }

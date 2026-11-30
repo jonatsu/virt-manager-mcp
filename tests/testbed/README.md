@@ -19,6 +19,7 @@ other guests. [cases.md](cases.md) lists the cases, and the sections below say h
 | `mcp_call.py` | MCP stdio client using only the standard library. It runs a JSON list of tool calls and prints each reply. |
 | `run-all.sh` | Runs every case with `--check`, with the `virsh` steps between them. See [Check a run](#check-a-run). |
 | `config.toml` | Server config that allows only `trial-deb13`, caps created VMs at one, and uses `agent-vms`. |
+| `config-agent-templates.toml` | Server config for templates that agents make: `config-templates.toml` with `manage.agent_templates` on and no template of its own. |
 | `config-templates.toml` | Server config for VMs made from templates: no `trial-deb13`, at most three 1 GiB VMs, and its template definitions. |
 | `preseed.cfg` | Unattended Debian 13 install with `qemu-guest-agent` and a serial getty on `ttyS0`. |
 | `t-inst.xml`, `t-win.xml` | Installer guests for the screen cases. See [The installer guests](guests.md#the-installer-guests). |

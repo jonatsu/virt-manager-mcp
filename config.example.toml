@@ -63,6 +63,9 @@ max_disk_gib = 32     # per disk
 max_lifetime_minutes = 1440 # longest lifetime an agent may give a VM made from a template
 on_crash = "preserve"       # or "destroy": what a crashed VM made by this server does; preserve keeps
                             # it stopped in place, holding its memory, until stopped with force
+# Shows the template tools and keeps the expiry sweep running when no template is configured below, for
+# templates agents make themselves. Needs create = true.
+agent_templates = false
 
 # Templates disposable VMs are made from, one table each. Each VM gets a thin overlay on the template
 # volume and a seed disk with its hostname. Needs create = true. How to make one:

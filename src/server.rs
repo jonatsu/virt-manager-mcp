@@ -29,6 +29,7 @@ use crate::graphics::DisplayKind;
 use crate::guestpath::GuestPath;
 use crate::hypervisor::{self, Hypervisor};
 use crate::start::Starting;
+use crate::templates;
 use crate::{
     addresses, ansi, dirpull, display, fsops, jobs, manage, mouse, ocrfetch, pull, push, stats,
     transfer, wait,
@@ -702,8 +703,11 @@ pub fn hidden_tools(config: &Config) -> Vec<&'static str> {
     };
     for tools in [
         off(m.create, CREATE_TOOLS),
-        off(m.create && !m.templates.is_empty(), TEMPLATE_TOOLS),
-        off(m.create && m.delete && !m.templates.is_empty(), RESET_TOOLS),
+        off(m.create && templates::has_source(m), TEMPLATE_TOOLS),
+        off(
+            m.create && m.delete && templates::has_source(m),
+            RESET_TOOLS,
+        ),
         off(m.delete, DELETE_TOOLS),
         off(m.reconfigure, RECONFIGURE_TOOLS),
         off(m.snapshots, SNAPSHOT_TOOLS),
@@ -2620,10 +2624,10 @@ fn manage_instructions(m: &crate::config::Manage) -> String {
             out.push_str(" Use list_isos to find install/driver ISOs.");
         }
     }
-    if m.create && !m.templates.is_empty() {
+    if m.create && templates::has_source(m) {
         out.push_str(&format!(
-            " For a fresh VM in seconds, use list_templates and create_vm_from_template instead of create_vm; such a \
-             VM may be given a lifetime of at most {} minutes, after which the server deletes it.",
+            " If list_templates shows a template, use create_vm_from_template for a fresh VM in seconds instead of \
+             create_vm; such a VM may be given a lifetime of at most {} minutes, after which the server deletes it.",
             m.max_lifetime_minutes
         ));
         if m.delete {
@@ -3258,6 +3262,61 @@ mod tests {
         for tool in managed {
             assert!(hidden.contains(&tool), "{tool} stays visible");
         }
+    }
+
+    #[test]
+    fn template_tools_follow_a_template_source_create_and_delete() {
+        const TEMPLATE_TOOLS: [&str; 2] = ["list_templates", "create_vm_from_template"];
+        let config = |create: bool, delete: bool, source: &str, read_only: bool| -> Config {
+            let mut config: Config = toml::from_str(&format!(
+                "read_only = {read_only}\n[manage]\ncreate = {create}\ndelete = {delete}\n{source}"
+            ))
+            .unwrap();
+            config.manage.disk_pool = "pool".into();
+            config
+        };
+        let table = "[manage.templates.debian]\nvolume = \"tpl.qcow2\"\n";
+        let switch = "agent_templates = true\n";
+        // (create, delete, source, tools of the template group shown, reset_vm shown)
+        for (create, delete, source, templates, reset) in [
+            (true, true, table, true, true),
+            (true, false, table, true, false),
+            (true, true, switch, true, true),
+            (true, false, switch, true, false),
+            (true, true, "", false, false),
+            (false, true, table, false, false),
+            (false, false, table, false, false),
+        ] {
+            let hidden = hidden_tools(&config(create, delete, source, false));
+            let case = format!("create {create}, delete {delete}, source {source:?}");
+            for tool in TEMPLATE_TOOLS {
+                assert_eq!(!hidden.contains(&tool), templates, "{tool}: {case}");
+            }
+            assert_eq!(!hidden.contains(&"reset_vm"), reset, "reset_vm: {case}");
+            if !source.is_empty() {
+                // Read-only mode hides every tool a source shows.
+                let hidden = hidden_tools(&config(create, delete, source, true));
+                for tool in TEMPLATE_TOOLS.into_iter().chain(["reset_vm"]) {
+                    assert!(hidden.contains(&tool), "{tool} read-only: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn instructions_offer_templates_when_a_source_exists() {
+        let mut m = crate::config::Manage {
+            create: true,
+            delete: true,
+            ..Default::default()
+        };
+        assert!(!manage_instructions(&m).contains("list_templates"));
+        m.agent_templates = true;
+        let text = manage_instructions(&m);
+        assert!(
+            text.contains("list_templates") && text.contains("reset_vm"),
+            "{text}"
+        );
     }
 
     #[test]

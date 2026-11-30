@@ -16,6 +16,7 @@ The server refuses a file with an unknown key.
 - top-level keys: `uri`, `allowed_vms`, `power_vms`, `host_share_dirs`, `share_project_dir`, `host_pull_dirs` and
   `read_only`;
 - `[manage]`: VM management, which is off by default, and `[manage.templates.<name>]` for VMs made from templates;
+  `manage.agent_templates` is the switch for templates that agents make, and it needs `manage.create`;
 - `[limits]`: timeouts and size caps, such as `exec_timeout_secs`, `max_output_bytes`, `max_wait_secs` and
   `max_pull_bytes`, and `console_log_bytes` for the console logs written to the first pull directory;
 - `[display]`: `ocr_models`, the directory of text recognition models for the `screen_text` wait condition;
@@ -39,8 +40,8 @@ Only `qemu:///system` is tested as the `uri`.
   Each repeats.
 - `--share-project-dir` and `--read-only` switch their setting on. No flag switches either one off when the file
   turns it on.
-- The `sweep` command deletes expired VMs made from templates once, then exits. It needs `manage.create` and a
-  template in the config.
+- The `sweep` command deletes expired VMs made from templates once, then exits. It needs `manage.create` and either a
+  template in the config or `manage.agent_templates`.
 - `-V, --version` prints the version.
 
 ## The HTTP transport has no TLS

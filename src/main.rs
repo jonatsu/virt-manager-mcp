@@ -25,6 +25,7 @@ mod server;
 mod start;
 mod stats;
 mod sweep;
+mod templates;
 mod tpm;
 mod transfer;
 mod volnames;

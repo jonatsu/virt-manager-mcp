@@ -30,6 +30,7 @@ use crate::firmware;
 use crate::graphics::{self, DisplayKind};
 use crate::hypervisor::{self, Hypervisor};
 use crate::seed;
+use crate::templates;
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
@@ -782,13 +783,6 @@ pub struct NewTemplateVm {
     pub lifetime_minutes: Option<u32>,
 }
 
-/// A template that passed its checks.
-struct UsableTemplate {
-    path: String,
-    capacity: u64,
-    user_data: String,
-}
-
 /// Default vCPUs and memory of a VM made from a template, within the configured limits.
 const TEMPLATE_VCPUS: u32 = 2;
 const TEMPLATE_MEMORY_MIB: u64 = 1024;
@@ -804,14 +798,17 @@ pub fn list_templates(hv: &Hypervisor) -> Result<Vec<Value>> {
             .filter_map(owner_of)
             .collect();
         let mut out = Vec::new();
-        for (name, t) in &m.templates {
-            if let Err(e) = check_template(conn, m, name) {
-                tracing::warn!("template '{name}' is hidden: {e:#}");
-                continue;
-            }
+        for name in templates::names(m) {
+            let t = match templates::resolve(conn, m, name) {
+                Ok(resolved) => resolved.spec,
+                Err(e) => {
+                    tracing::warn!("template '{name}' is hidden: {e:#}");
+                    continue;
+                }
+            };
             let used_by = owners
                 .iter()
-                .filter(|o| o.template.as_deref() == Some(name.as_str()))
+                .filter(|o| o.template.as_deref() == Some(name))
                 .count();
             out.push(json!({
                 "name": name,
@@ -830,12 +827,12 @@ pub fn list_templates(hv: &Hypervisor) -> Result<Vec<Value>> {
 /// Logs every configured template that fails its checks, so the operator sees it at startup.
 pub fn log_template_problems(hv: &Hypervisor) {
     let m = &hv.config.manage;
-    if !m.create || m.templates.is_empty() {
+    if !m.create || templates::names(m).next().is_none() {
         return;
     }
     let _ = hv.with_conn(|conn| {
-        for name in m.templates.keys() {
-            if let Err(e) = check_template(conn, m, name) {
+        for name in templates::names(m) {
+            if let Err(e) = templates::resolve(conn, m, name) {
                 tracing::warn!("template '{name}' is unusable and hidden: {e:#}");
             }
         }
@@ -843,73 +840,9 @@ pub fn log_template_problems(hv: &Hypervisor) {
     });
 }
 
-/// Checks a template as the design requires on every use: its volume is a qcow2 in the disk pool that no domain
-/// uses as a disk, and its user data, if any, is readable cloud-config that fits the seed.
-fn check_template(conn: &Connect, m: &Manage, name: &str) -> Result<UsableTemplate> {
-    let t = m
-        .templates
-        .get(name)
-        .ok_or_else(|| anyhow!("no template named '{name}'; list_templates shows them"))?;
-    let pool = disk_pool(conn, m)?;
-    let vol = StorageVol::lookup_by_name(&pool, &t.volume).map_err(|e| {
-        anyhow!(
-            "template volume '{}' is not in pool '{}': {}",
-            t.volume,
-            m.disk_pool,
-            e.message()
-        )
-    })?;
-    let format = volume_format(&vol.get_xml_desc(0)?)?;
-    if format != "qcow2" {
-        bail!("template volume '{}' is {format}, not qcow2", t.volume);
-    }
-    let path = vol.get_path()?;
-    for dom in conn.list_all_domains(0)? {
-        // The live XML too, for a disk hot-plugged into a running VM only. A domain that went away after the
-        // listing has no disks left; its error would name it to the agent, so it is logged and skipped.
-        let mut disks = Vec::new();
-        let mut views = vec![sys::VIR_DOMAIN_XML_INACTIVE];
-        if dom.is_active().unwrap_or(false) {
-            views.push(0);
-        }
-        for flags in views {
-            match dom.get_xml_desc(flags) {
-                Ok(xml) => disks.extend(parse_disks(&xml)?),
-                Err(e) => tracing::warn!("template check skipped a VM: {}", e.message()),
-            }
-        }
-        if uses_volume(&disks, &path, &m.disk_pool, &t.volume) {
-            // The VM may be one the agent cannot see, so its name goes to the log only.
-            tracing::warn!(
-                "template '{name}': volume '{}' is a disk of VM '{}'",
-                t.volume,
-                dom.get_name().unwrap_or_default()
-            );
-            bail!(
-                "template volume '{}' is attached to a VM as a disk, and a template must never be; the server log \
-                 names the VM",
-                t.volume
-            );
-        }
-    }
-    let user_data = match &t.user_data {
-        Some(file) => std::fs::read_to_string(file).map_err(|e| {
-            tracing::warn!("template '{name}': cannot read user data {}: {e}", file.display());
-            anyhow!("the user data file of template '{name}' cannot be read; the server log has the reason")
-        })?,
-        None => format!("{}\n", seed::CLOUD_CONFIG_HEADER),
-    };
-    seed::check_user_data(&user_data).with_context(|| format!("user data of template '{name}'"))?;
-    Ok(UsableTemplate {
-        path,
-        capacity: vol.get_info()?.capacity,
-        user_data,
-    })
-}
-
 /// Whether any of `disks` is the volume `volume` of pool `pool_name` at `path`, given either by file path or as a
 /// pool-volume reference. A `<backingStore>` inside a disk does not count: `parse_disks` reads only direct sources.
-fn uses_volume(disks: &[DiskInfo], path: &str, pool_name: &str, volume: &str) -> bool {
+pub(crate) fn uses_volume(disks: &[DiskInfo], path: &str, pool_name: &str, volume: &str) -> bool {
     disks.iter().any(|d| {
         d.file.as_deref() == Some(path)
             || (d.pool.as_deref() == Some(pool_name) && d.volume.as_deref() == Some(volume))
@@ -917,7 +850,7 @@ fn uses_volume(disks: &[DiskInfo], path: &str, pool_name: &str, volume: &str) ->
 }
 
 /// The `<target><format type=…>` of a volume's XML.
-fn volume_format(xml: &str) -> Result<String> {
+pub(crate) fn volume_format(xml: &str) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)?;
     Ok(child(doc.root_element(), "target")
         .and_then(|t| child(t, "format"))
@@ -966,12 +899,6 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         );
     }
     check_vm_name(&vm.name, "VM name")?;
-    let t = m.templates.get(&vm.template).ok_or_else(|| {
-        anyhow!(
-            "no template named '{}'; list_templates shows them",
-            vm.template
-        )
-    })?;
     let vcpus = vm.vcpus.unwrap_or(TEMPLATE_VCPUS.min(m.max_vcpus));
     let memory_mib = vm.memory_mib.unwrap_or(
         TEMPLATE_MEMORY_MIB
@@ -998,7 +925,8 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         if owned >= m.max_vms as usize {
             bail!("this server already has {owned} VMs (manage.max_vms = {}); delete one first", m.max_vms);
         }
-        let template = check_template(conn, m, &vm.template)?;
+        let template = templates::resolve(conn, m, &vm.template)?;
+        let t = &template.spec;
         let capacity = vm
             .disk_gib
             .map_or(0, |gib| gib << 30)
@@ -1111,7 +1039,7 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
     };
     hv.with_conn(|conn| {
         // 1. Everything that can fail without changing anything.
-        let template = check_template(conn, m, &template_name)?;
+        let template = templates::resolve(conn, m, &template_name)?;
         let pool = disk_pool(conn, m)?;
         let (old_overlay_name, _) = generation_volumes(name, generation);
         let old_overlay = StorageVol::lookup_by_name(&pool, &old_overlay_name).map_err(|e| {
@@ -2631,7 +2559,7 @@ fn check_network(conn: &Connect, m: &Manage, network: &str) -> Result<()> {
     Ok(())
 }
 
-fn disk_pool(conn: &Connect, m: &Manage) -> Result<StoragePool> {
+pub(crate) fn disk_pool(conn: &Connect, m: &Manage) -> Result<StoragePool> {
     if m.disk_pool.is_empty() {
         bail!("manage.disk_pool is not set");
     }
@@ -2832,7 +2760,7 @@ fn kib_text(xml: &str, tag: &str) -> Option<u64> {
     Some(v * factor)
 }
 
-struct DiskInfo {
+pub(crate) struct DiskInfo {
     device: String,
     target: String,
     bus: String,
@@ -2853,7 +2781,7 @@ impl DiskInfo {
     }
 }
 
-fn parse_disks(xml: &str) -> Result<Vec<DiskInfo>> {
+pub(crate) fn parse_disks(xml: &str) -> Result<Vec<DiskInfo>> {
     let doc = roxmltree::Document::parse(xml)?;
     let Some(devices) = child(doc.root_element(), "devices") else {
         return Ok(Vec::new());

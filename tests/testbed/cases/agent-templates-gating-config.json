@@ -1,0 +1,19 @@
+[
+  {
+    "tool": "__list__",
+    "expect": {
+      "contains": [
+        "- create_vm_from_template(",
+        "- reset_vm(",
+        "- list_templates("
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": "\"name\": \"debian13\""
+    }
+  }
+]

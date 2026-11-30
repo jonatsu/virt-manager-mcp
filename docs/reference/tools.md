@@ -118,9 +118,9 @@ tables.
 | Tool | What it does | Needs | Enabled by | Available in read-only mode |
 | -- | -- | -- | -- | -- |
 | `create_vm` | Creates a shut-off VM. | A `disk_pool` | `manage.create` | No |
-| `list_templates` | Lists the templates that `create_vm_from_template` can use. | A template | `manage.create` and a template | No |
-| `create_vm_from_template` | Creates a disposable VM from a template, optionally with a lifetime. | A template | `manage.create` and a template | No |
-| `reset_vm` | Returns a VM made from a template to the template's state. | A template | `manage.create`, `manage.delete` and a template | No |
+| `list_templates` | Lists the templates that `create_vm_from_template` can use. | A template | `manage.create`, and a template or `manage.agent_templates` | No |
+| `create_vm_from_template` | Creates a disposable VM from a template, optionally with a lifetime. | A template | `manage.create`, and a template or `manage.agent_templates` | No |
+| `reset_vm` | Returns a VM made from a template to the template's state. | A template | `manage.create`, `manage.delete`, and a template or `manage.agent_templates` | No |
 | `delete_vm` | Deletes a shut-off VM and its disks in `disk_pool`. | Nothing | `manage.delete` | No |
 | `describe_vm` | Shows a VM's configuration. | Nothing | Any `manage` operation | No |
 | `list_isos` | Lists the ISO files that `create_vm` and `set_cdrom` may use. | `iso_dirs` | `manage.create` or `manage.reconfigure`, and `iso_dirs` | No |
