@@ -45,8 +45,8 @@ Every other open item, grouped by what it waits on:
 - On a short design: host devices (fix 36), and snapshots that protect any granted VM (fix 43), after outcome 5.
 - On a trigger: the event worker's gaps (fix 32) land with its next change, and the ISO import (fix 37) when an agent
   without a shell needs it.
-- On a decision to schedule them: reloading the config without a restart (fix 41) and the documentation the rewrite
-  left (fix 46).
+- On a decision to schedule them: reloading the config without a restart (fix 41), the documentation the rewrite
+  left (fix 46) and the two test-bed cases that fail now and then (fix 47).
 - On their turn: outcome 7, operator trust and control, after outcome 6.
 
 ## Outcomes
@@ -203,6 +203,12 @@ cannot join a GPL-2.0-only build; its own crates are MIT OR Apache-2.0, so the M
   should point at `tests/testbed/guests.md`, which lists the guests kept between runs, rather than the test-bed
   README. Last, the reader test runs again on the fixed text, and a person tries it. Done when each item is done or
   recorded as declined.
+- **47: Two test-bed cases fail now and then.** In one full run, `diag-crash-preserve` read the console before the
+  `Kernel panic - not syncing` line reached it, and `win-transfer`'s copy into a path held by a file failed with
+  `unpacking the archive in the guest failed: exit status 1` instead of the reply that names the file. Both passed on
+  the rerun. The first is likely a race between the crash event and the console capture; the second is a reply that
+  depends on timing, which an agent would see too. Done when each cause is found and fixed, or the case waits for the
+  text it needs, and five full runs pass both.
 
 ### Done fixes
 
