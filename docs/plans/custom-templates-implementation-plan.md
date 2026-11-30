@@ -1140,6 +1140,9 @@ Judgement calls and parked questions:
 - Unit 11: a guard, `Made<T>` in `src/templates.rs`, deletes the volumes of a create that fails, and the create defines
   the VM through `define_new_vm`. The create reply appends `; UEFI…`, `; TPM` and `; hibernation on`. A recorded
   memory or vCPU value over the limit is refused after the template resolves, under the lock. Undo: revert `ba8723e`.
+- Unit 12: the `user_data` refusal also covers the Windows default of `seed = "none"`, so a Windows template with
+  `user_data` and no `seed` stops the server at start instead of dropping the data. The CHANGELOG marks the Windows
+  default as breaking. Undo: refuse only an explicit `seed = "none"`.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1154,7 +1157,7 @@ Judgement calls and parked questions:
 | 9 Capture mark, capture lock and refusals | `498fb23`, `bb793d8`, `91c91d7`, `68fc45f`, `2d6bd46` | Gate green, 576 tests; a hand-written live mark refused every changing call and the expiry sweep and left the definition unchanged, a stale mark was cleared, an unreadable one refused; `manage-lock` passes, and the capped cases pass with `max_vms` raised in scratch copies, because the kept owned VMs `t-win11net` and `cachyos-gnome` fill the cap (follow-up 38) | `code-reviewer` (Sonnet, not Opus, under the safeguard rule): no deadlock or coverage hole; its should-fix findings (start and stop of unowned VMs took the lock, expiry counted a deleted VM as failed) and two nits fixed in `bb793d8`, `91c91d7`, `68fc45f` |
 | 10 Resolver and `agent_templates` | `3b91929` | Gate green, 592 tests, also on Rust 1.94; `templates-create`, `templates-reset`, `templates-reset-missing`, `agent-templates-gating` and `agent-templates-gating-config` pass | Self-review by the main session; the worker wrote the tests first |
 | 11 Config templates: hardware | `ba8723e`, `b754312` | Gate green, 604 tests, also on Rust 1.94; `templates-hardware`, `hibernate` with its template part, `tpm`, `templates-tpm`, `templates-create`, `templates-reset` and `uefi-vars` pass; `tpm-refused` skips because the gate passes | Self-review by the main session; tests were written beside the code, not first |
-| 12 Config templates: seed and raw disks |  |  |  |
+| 12 Config templates: seed and raw disks | `3ca964d`, `c75e468` | Gate green, 610 tests, also on Rust 1.94; tests written first; `templates-seed-raw` (a raw template and one without a seed disk, each reset), `templates-create`, `templates-hardware` and the reset cases pass | Self-review by the main session |
 | 13 Template records and the pool resolver |  |  |  |
 | 14 Image source checks |  |  |  |
 | 15 Sparse upload, `disk_image`, `disk_bus` |  |  |  |

@@ -37,7 +37,7 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Changed
 
-- A Windows config template now has `seed = "none"` by default, so a VM made from it gets no seed disk. Set
+- Breaking: a Windows config template now has `seed = "none"` by default, so a VM made from it gets no seed disk. Set
   `seed = "nocloud"` to keep the old behaviour, which is the cloudbase-init opt-in. A template with `user_data` and
   `seed = "none"`, set or by default, is refused when the server starts.
 - Making a template from a VM is now called capturing it. The mark a capture leaves in a VM's owner element is the
