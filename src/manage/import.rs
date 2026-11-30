@@ -232,11 +232,12 @@ fn plan_import(
     // What the upload may send: the data the check found, and the start of a qcow2 image that goes as data whatever
     // it holds.
     let send = size.data_len.saturating_add(size.dense);
-    // The imports in flight have written little of what they may, so the cap counts their reservations too: two
-    // imports that start together cannot each pass it on what is on disk.
+    // The cap counts the reservations of the imports in flight too, so two imports that start together cannot each
+    // pass it on what is on disk. An import that has written some of its data is counted twice, once in `used` and
+    // once in `in_flight`, which errs on the safe side.
     if used.bytes.saturating_add(in_flight).saturating_add(send) > cap {
         bail!(
-            "the agent-made templates occupy {} GiB, {} GiB may still be written by imports running, and the image \
+            "the agent-made templates occupy {} GiB, imports that are running have reserved {} GiB, and the image \
              holds {} GiB of data, together above manage.max_template_gib = {}",
             image::gib_text(used.bytes),
             image::gib_text(in_flight),
@@ -1078,7 +1079,8 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("occupy 0.00 GiB")
-                && msg.contains("60.00 GiB may still be written by imports running")
+                && msg.contains("imports that are running have reserved 60.00 GiB")
+                && !msg.contains("may still be written")
                 && msg.contains("60.00 GiB of data")
                 && msg.contains("manage.max_template_gib = 100"),
             "{msg}"

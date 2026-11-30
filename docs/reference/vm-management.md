@@ -237,8 +237,9 @@ Two caps limit the templates in the pool, and both count every template there, f
 - `manage.max_templates`, 4 by default, is how many templates the pool may hold;
 - `manage.max_template_gib`, 100 by default, is how much space their volumes may occupy together. It counts the space
   allocated on disk, not the disks' virtual sizes, so a mostly empty 80 GiB disk costs what it holds. It also counts
-  what the imports running may still write, which their reservations hold, so that imports that start together cannot
-  each pass it on what is on disk.
+  the space that imports running have reserved, so that imports that start together cannot each pass it on what is on
+  disk. An import that has already written some of its data counts twice, once as what it wrote and once as its
+  reservation.
 
 An import that would pass either is refused with the numbers, and so is one whose virtual size is above
 `manage.max_disk_gib` or whose data does not fit the pool's free space for an ordinary user. An import counts toward
