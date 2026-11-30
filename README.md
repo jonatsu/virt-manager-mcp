@@ -1,27 +1,50 @@
 # virtmanager-mcp
 
-virtmanager-mcp gives AI agents the tools to manage and control VMs on a libvirt/QEMU host. An agent can create,
-configure, run, snapshot and delete VMs, and work inside them: run commands, move files, read the console, see the
-screen and type, and find out what happened. The operator grants which VMs and which operations an agent may use, and
-nothing outside that grant is reachable. The host is Linux, and the guests are Linux and Windows.
+virtmanager-mcp lets AI agents create, run and work inside VMs on a Linux host that runs QEMU/KVM through libvirt.
+You grant the agent the VMs and operations it may use, and nothing else on the host is reachable. An agent given
+`virsh` instead could reach every VM and storage pool, because libvirt's system connection is effectively root.
 
-It is a server for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), which lets AI agents call
-tools. The project's goals, constraints and scope are on the [project goals](docs/goals.md) page. It began as a GPL-2.0
-fork of [KubeRl/MCP-Server-For-VirtManager-AI](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI) and has
-diverged from it.
+It is a server for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), the standard way AI agents
+such as Claude Code call tools. Agents can make VMs from templates, installer ISOs or built disk images, snapshot and
+delete them, and also work in VMs you already have. Inside a VM they run commands, read the serial console, see the
+screen and type, and find out why something failed, even in a guest with no network. They copy files between host and
+guest without passing them through their own context. Guests can be Linux or Windows.
+
+## Is it for you?
+
+It fits if you run libvirt on a Linux host and want agents to do real work in VMs: test software or configurations on
+other operating systems, install an OS from an ISO, or use a VM you already have, without handing the agent the whole
+host.
+
+It is not for you if:
+
+- your VMs run on another hypervisor, such as VirtualBox, VMware, Hyper-V or Proxmox's own API, or in a cloud;
+- the libvirt host is a different machine from the one that runs the server: remote hosts are not supported yet;
+- you want a graphical VM manager: use [virt-manager](https://virt-manager.org);
+- people who don't trust each other share the host.
 
 ## What agents can do
 
-| Task | Tools | Needs |
+| Task | Main tools | Needs |
 | -- | -- | -- |
-| Run commands, read and write files in a guest | `exec`, `read_file`, `write_file`, `list_dir`, `stat_path`, `guest_info`, `job_start` | the QEMU guest agent in the guest |
-| Move files between host and guest | `copy_to_vm`, `copy_dir_to_vm`, `copy_from_vm`, `copy_dir_from_vm` | host directories in the config |
-| Watch and drive a guest that has no agent | `console_open`, `console_read`, `console_write`, `screenshot`, `send_keys`, `type_text`, `mouse`, `wait_for` | a serial console or a graphics device |
-| Inspect a VM | `list_vms`, `vm_addresses`, `vm_events`, `vm_stats` | none |
+| Run commands and work with files in a guest | `exec`, `job_start`, `read_file`, `write_file`, `list_dir` | the QEMU guest agent in the guest |
+| Move files and directories between host and guest | `copy_to_vm`, `copy_dir_to_vm`, `copy_from_vm`, `copy_dir_from_vm` | host directories in the config |
+| Watch and drive a guest without a guest agent | `console_read`, `console_write`, `screenshot`, `type_text`, `mouse`, `wait_for` | a serial console or a display |
+| See what is happening | `list_vms`, `vm_addresses`, `vm_events`, `vm_stats` | nothing |
 | Start and stop VMs | `start_vm`, `stop_vm` | the VM in `power_vms` |
-| Create, snapshot and delete VMs | `create_vm`, `create_vm_from_template`, `reset_vm`, `snapshot_create`, `delete_vm`, `configure_vm`, `set_display` | `[manage]` enabled in the config |
+| Create, change, snapshot and delete VMs | `create_vm`, `create_vm_from_template`, `configure_vm`, `snapshot_create`, `delete_vm` | `[manage]` switched on in the config |
 
-The [tools reference](docs/reference/tools.md) lists every tool, the mechanism behind it, and what read-only mode hides.
+The [tools reference](docs/reference/tools.md) lists every tool.
+
+## Before you start
+
+You need:
+
+- a Linux x86_64 host with libvirt and QEMU/KVM, using the `qemu:///system` connection, which is the only one tested;
+- your user in the `libvirt` group. **Membership of the `libvirt` group is effectively root on the host**, so grant it
+  only to a user you would trust with root;
+- the QEMU guest agent in each guest where agents should run commands or copy files. [Set up a
+  guest](docs/how-to/set-up-a-guest.md) shows how for Linux and Windows.
 
 ## Install
 
@@ -29,7 +52,7 @@ Install a release build, or build from source. Either way, the host needs the li
 
 ### From a release
 
-Each `v*` tag publishes an x86_64 Linux tarball and its SHA-256 checksum on the
+Each release publishes an x86_64 Linux tarball and its SHA-256 checksum on the
 [releases page](https://github.com/jonatsu/virt-manager-mcp/releases). The binary links dynamically against the libvirt
 and glibc of GitHub's `ubuntu-latest` runner. Download both files, check the checksum, and unpack the tarball:
 
@@ -42,8 +65,8 @@ sha256sum -c $name.tar.gz.sha256
 tar -xzf $name.tar.gz
 ```
 
-The unpacked directory holds the `virtmanager-mcp` binary, `config.example.toml`, `scripts/`, `LICENSE`, `README.md`
-and `CHANGELOG.md`. Copy the binary to a directory on your `PATH`.
+Copy the `virtmanager-mcp` binary from the unpacked directory to a directory on your `PATH`. The directory also holds
+`config.example.toml` and the helper scripts.
 
 ### From source
 
@@ -54,105 +77,62 @@ Fedora, or `libvirt` on Arch. Then build the binary:
 cargo build --release --locked   # binary: target/release/virtmanager-mcp
 ```
 
-## Quick start
+## Quick start: let an agent use a VM you have
 
-These steps take a VM you already have to an agent that can use it. They assume Claude Code and a local
-`qemu:///system` libvirt.
+These steps assume Claude Code. [Connect an MCP client](docs/how-to/connect-an-mcp-client.md) covers other clients and
+the HTTP transport.
 
-1. Give your user access to libvirt, then log in again. Membership of the `libvirt` group is effectively root on the
-   host.
+1. Add your user to the `libvirt` group, then log in again:
 
    ```sh
    sudo usermod -aG libvirt $USER
    ```
 
-2. Install and start the QEMU guest agent in the VM. [Guest setup](docs/how-to/set-up-a-guest.md) shows how for Linux
-   and Windows.
+2. Install and start the QEMU guest agent in the VM, as [Set up a guest](docs/how-to/set-up-a-guest.md) shows.
 
-3. Write a config file that lists the VM. No VM is accessible until it is listed.
+3. Grant the VM in a new config file. No VM is reachable until the config lists it. If you already have a config
+   file, add the two lines to it instead, because this command refuses to overwrite it:
 
    ```sh
    mkdir -p ~/.config/virtmanager-mcp
-   printf 'allowed_vms = ["my-vm"]\npower_vms = ["my-vm"]\n' > ~/.config/virtmanager-mcp/config.toml
+   f=~/.config/virtmanager-mcp/config.toml
+   [ -e "$f" ] || printf 'allowed_vms = ["my-vm"]\npower_vms = ["my-vm"]\n' > "$f"
    ```
 
-4. Register the server with your MCP client. It talks to the client over stdio.
+4. Register the server with Claude Code. It talks to the client over stdio:
 
    ```sh
-   claude mcp add virtmanager -- /path/to/virtmanager-mcp
+   claude mcp add virtmanager -- virtmanager-mcp
    ```
 
-5. Ask the agent to list your VMs. The server answers with its `list_vms` tool.
+5. Ask the agent to list your VMs. It answers with the `list_vms` tool, and shows `my-vm`.
 
-[MCP clients](docs/how-to/connect-an-mcp-client.md) covers other clients and the HTTP transport.
+To let agents create VMs of their own, from templates or installer ISOs, follow
+[Let agents run their own test VMs](docs/how-to/agent-test-vms.md).
 
-## Configuration
+## Learn more
 
-The server reads one TOML file. With `--config <file>`, that file must exist. Without it, the server reads
-`$XDG_CONFIG_HOME/virtmanager-mcp/config.toml`, or `~/.config/virtmanager-mcp/config.toml` when `XDG_CONFIG_HOME` is
-unset. If the default file is missing, the server logs a warning and runs with defaults, which make no VM accessible.
-Every key is optional, and the server refuses a file with an unknown key.
+- [Documentation index](docs/README.md): every page, by task.
+- [How the server decides what an agent can reach](docs/concepts.md): the grant, the VMs the server owns, and the
+  terms image, volume and template.
+- [Configuration](docs/reference/configuration.md): where the config file lives, command-line flags and environment
+  variables. [`config.example.toml`](config.example.toml) documents every key with its default.
 
-[`config.example.toml`](config.example.toml) documents every key with its default. The main parts are:
+## Getting help
 
-- top-level keys: `uri`, `allowed_vms`, `power_vms`, `host_share_dirs`, `share_project_dir`, `host_pull_dirs` and
-  `read_only`;
-- `[manage]`: VM management, which is off by default, and `[manage.templates.<name>]` for disposable VMs;
-- `[limits]`: timeouts and size caps, such as `exec_timeout_secs`, `max_output_bytes`, `max_wait_secs` and
-  `max_pull_bytes`, and `console_log_bytes` for the console logs written to the first pull directory;
-- `[display]`: `ocr_models`, the directory of text recognition models for the `screen_text` wait condition;
-- `[http]`: `bind`, which defaults to `127.0.0.1:8765`, and `token`, which the HTTP transport requires.
+Search the [issues](https://github.com/jonatsu/virt-manager-mcp/issues) first, then open one with your host's
+distribution, libvirt version and the server's log. Report a vulnerability privately, as [SECURITY.md](SECURITY.md)
+describes.
 
-The server reads these environment variables:
+## Upgrading
 
-- `VIRTMANAGER_MCP_TOKEN`: the HTTP bearer token. It replaces `http.token` from the file.
-- `VIRTMANAGER_OCR_DOWNLOAD=1`: downloads the OCR models in the background, unless `display.ocr_models` is set.
-- `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `HOME`: the locations of the config file and the downloaded OCR models.
-  `HOME` also places the lock file `~/.cache/virtmanager-mcp/manage.lock`.
-- `RUST_LOG`: the log verbosity, `info` by default. Logs go to stderr.
-
-Command-line flags:
-
-- `-c, --config <file>` and `-t, --transport <stdio|http>` choose the file and the transport. Stdio is the default.
-- `--uri <uri>` and `--bind <address>` replace `uri` and `http.bind` from the file.
-- `--allow <vm>`, `--allow-power <vm>` and `--share <dir>` add to `allowed_vms`, `power_vms` and `host_share_dirs`.
-  Each repeats.
-- `--share-project-dir` and `--read-only` switch their setting on. No flag switches either one off when the file
-  turns it on.
-- The `sweep` command deletes expired VMs made from templates once, then exits. It needs `manage.create` and a
-  template in the config.
-- `-V, --version` prints the version.
-
-## Safety model
-
-The config decides what an agent can reach, and every default denies.
-
-- `allowed_vms` hides every VM it does not list, unless the list holds `"*"`.
-- `power_vms` limits `start_vm` and `stop_vm` to the VMs it lists, which must also be in `allowed_vms`.
-- VM management is off until the config enables each operation. Its tools act only on VMs the server created and on
-  those in `manage_vms`.
-- A VM carries the server's ownership marker only when a create tool made it. No tool adds the marker to an existing
-  VM.
-- Deletion removes only volumes in the configured `disk_pool`.
-- Copies read only from `host_share_dirs` or the shared project directory, and write only into `host_pull_dirs`.
-- `read_only` hides every tool that changes a VM or the host.
-
-The HTTP transport sends its bearer token over plain `http://`, because the server has no TLS of its own. Keep the
-default `127.0.0.1` bind, or put the server behind a TLS proxy. Requests without the matching token get `401`.
-
-Only `qemu:///system` is tested.
-
-## Documentation
-
-The [documentation index](docs/README.md) lists every page by task. Start with
-[how the server decides what an agent can reach](docs/concepts.md), which also defines the terms image, volume and
-template.
+Until 1.0, a release that raises the minor version, such as 0.4 to 0.5, can break your config or the tools.
+Read [CHANGELOG.md](CHANGELOG.md) before you upgrade.
 
 ## Project
 
-- [LICENSE](LICENSE): GPL-2.0.
-- [CHANGELOG.md](CHANGELOG.md): what changed in each release.
-- [CONTRIBUTING.md](CONTRIBUTING.md): how to send a change, the version rules and the release steps.
-- [SECURITY.md](SECURITY.md): how to report a vulnerability.
-- [docs/goals.md](docs/goals.md): the purpose, goals, constraints, success signals and scope.
-- [docs/plans/fork-roadmap.md](docs/plans/fork-roadmap.md): planned work.
+- [LICENSE](LICENSE): GPL-2.0. The project began as a fork of
+  [KubeRl/MCP-Server-For-VirtManager-AI](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI).
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to send a change.
+- [Project goals](docs/goals.md): what the project is for, its constraints and scope.
+- [Roadmap](docs/plans/fork-roadmap.md): planned work.

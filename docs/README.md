@@ -28,6 +28,8 @@ with the [README](../README.md) to install the server and connect a first VM.
 - [Screen and input](reference/screen-and-input.md): screenshots, keyboard and mouse input, and screen text
   recognition.
 - [Notes and limitations](limitations.md): behaviour to know about, such as consoles, waits and jobs.
+- [Configuration](reference/configuration.md): where the config file lives, command-line flags and environment
+  variables.
 - [`config.example.toml`](../config.example.toml): every configuration key with its default.
 
 ## Work on the project

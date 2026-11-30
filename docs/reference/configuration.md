@@ -1,0 +1,49 @@
+# Configuration
+
+The server reads one TOML file, a few environment variables and its command-line flags. Every setting is optional,
+and every default grants nothing. [`config.example.toml`](../../config.example.toml) documents every key in the file
+with its default.
+
+## Where the config file lives
+
+With `--config <file>`, that file must exist. Without it, the server reads
+`$XDG_CONFIG_HOME/virtmanager-mcp/config.toml`, or `~/.config/virtmanager-mcp/config.toml` when `XDG_CONFIG_HOME` is
+unset. If the default file is missing, the server logs a warning and runs with defaults, which make no VM accessible.
+The server refuses a file with an unknown key.
+
+## What the file holds
+
+- top-level keys: `uri`, `allowed_vms`, `power_vms`, `host_share_dirs`, `share_project_dir`, `host_pull_dirs` and
+  `read_only`;
+- `[manage]`: VM management, which is off by default, and `[manage.templates.<name>]` for VMs made from templates;
+- `[limits]`: timeouts and size caps, such as `exec_timeout_secs`, `max_output_bytes`, `max_wait_secs` and
+  `max_pull_bytes`, and `console_log_bytes` for the console logs written to the first pull directory;
+- `[display]`: `ocr_models`, the directory of text recognition models for the `screen_text` wait condition;
+- `[http]`: `bind`, which defaults to `127.0.0.1:8765`, and `token`, which the HTTP transport requires.
+
+Only `qemu:///system` is tested as the `uri`.
+
+## Environment variables
+
+- `VIRTMANAGER_MCP_TOKEN`: the HTTP bearer token. It replaces `http.token` from the file.
+- `VIRTMANAGER_OCR_DOWNLOAD=1`: downloads the OCR models in the background, unless `display.ocr_models` is set.
+- `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `HOME`: the locations of the config file and the downloaded OCR models.
+  `HOME` also places the lock file `~/.cache/virtmanager-mcp/manage.lock`.
+- `RUST_LOG`: the log verbosity, `info` by default. Logs go to stderr.
+
+## Command-line flags
+
+- `-c, --config <file>` and `-t, --transport <stdio|http>` choose the file and the transport. Stdio is the default.
+- `--uri <uri>` and `--bind <address>` replace `uri` and `http.bind` from the file.
+- `--allow <vm>`, `--allow-power <vm>` and `--share <dir>` add to `allowed_vms`, `power_vms` and `host_share_dirs`.
+  Each repeats.
+- `--share-project-dir` and `--read-only` switch their setting on. No flag switches either one off when the file
+  turns it on.
+- The `sweep` command deletes expired VMs made from templates once, then exits. It needs `manage.create` and a
+  template in the config.
+- `-V, --version` prints the version.
+
+## The HTTP transport has no TLS
+
+The HTTP transport sends its bearer token over plain `http://`, because the server has no TLS of its own. Keep the
+default `127.0.0.1` bind, or put the server behind a TLS proxy. Requests without the matching token get `401`.
