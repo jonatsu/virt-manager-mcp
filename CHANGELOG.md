@@ -6,6 +6,11 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+### Changed
+
+- `wait_for` takes no `vm` when `transfer_done` is its only condition: the transfer ID finds the copy. A `vm` that is
+  given must still be the copy's VM, by name or UUID.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

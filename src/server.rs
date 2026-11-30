@@ -432,7 +432,9 @@ pub struct JobStopParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitForParams {
-    pub vm: String,
+    /// Name of the VM. Required, except when `transfer_done` is the only condition: then it may name the VM, its UUID or
+    /// the template the copy belongs to, and without it the transfer ID alone finds the copy.
+    pub vm: Option<String>,
     /// Seconds to wait, at most limits.max_wait_secs (default 50), which is also the default. 0 checks console conditions once and is refused with agent, command, job and screen conditions.
     pub timeout_secs: Option<u64>,
     /// What to wait for, at most 16; the call returns on the first that holds.
@@ -440,6 +442,12 @@ pub struct WaitForParams {
     /// On a match, attach a PNG screenshot, downscaled to 1280 pixels wide, of the matched screen condition's display
     /// head, or of head 0 for other kinds; the result gives its size. Refused in read-only mode.
     pub screenshot: Option<bool>,
+}
+
+/// The VM a `wait_for` call names. Only a lone `transfer_done` may leave it out, and the handler answers that case
+/// before it asks for the VM.
+fn required_vm(vm: Option<&str>) -> Result<&str> {
+    vm.context("vm is required, unless transfer_done is the only condition")
 }
 
 /// Whether a `wait_for` call attaches a screenshot to a match. Read-only mode refuses the attachment, which
@@ -1616,8 +1624,10 @@ impl VirtServer {
         captured from boot it starts at offset 0 until the first write, so it also sees a prompt printed before the \
         call. A wait never changes what \
         console_read returns. `transfer_done` (a copy that replied with a `transfer` ID has ended) must be the only \
-        condition of its wait and takes no screenshot; it matches with the copy's own reply as `text`, or its \
-        failure as `error`, and times out with the bytes moved so far. It answers even after the VM stopped. \
+        condition of its wait and takes no screenshot. Its `vm` is optional, because the transfer ID finds the copy; \
+        a `vm` you give must be the copy's VM name or UUID, or the template that a template_create import belongs \
+        to. It matches with the copy's own reply as `text`, or its failure as `error`, and times out with the \
+        bytes moved so far. It answers even after the VM stopped. \
         `event` (a record of one of `kinds`, such as `crashed` or `stopped`, lands in the VM's event log) matches \
         with the record as `record` and its `seq` as `next`; without `since` only records after the call began \
         count, so pass `next` from vm_events when an event could land between two calls. Event conditions are \
@@ -1658,7 +1668,7 @@ impl VirtServer {
                 }
                 let result = transfer::transfer_done(
                     &s.transfers,
-                    &p.vm,
+                    p.vm.as_deref(),
                     transfer,
                     timeout,
                     &|| ct.is_cancelled(),
@@ -1666,6 +1676,7 @@ impl VirtServer {
                 )?;
                 return Ok(vec![ContentBlock::text(result.to_string())]);
             }
+            let vm = required_vm(p.vm.as_deref())?;
             let checks = wait::validate_conditions(&s.hv.config, timeout, &p.conditions)?;
             let attach = attachment_wanted(&s.hv.config, p.screenshot)?;
             // A wait on events alone answers for a VM in any state, so it looks the VM up without requiring it to run.
@@ -1673,9 +1684,9 @@ impl VirtServer {
                 .iter()
                 .all(|c| matches!(c, wait::Check::Event { .. }))
             {
-                s.hv.lookup(&p.vm)?
+                s.hv.lookup(vm)?
             } else {
-                s.hv.domain(&p.vm)?
+                s.hv.domain(vm)?
             };
             let recogniser = if checks.iter().any(wait::Check::reads_text) {
                 Some(s.recogniser()?)
@@ -1686,7 +1697,7 @@ impl VirtServer {
             let env = wait::LiveEnv {
                 consoles: &s.consoles,
                 uuid: &uuid,
-                vm: &p.vm,
+                vm,
                 cancelled: Box::new(|| ct.is_cancelled()),
                 progress: Box::new(notify),
                 recogniser,
@@ -2565,7 +2576,10 @@ impl State {
         };
         let id = self.transfers.start(owner, limits.max_transfers, work)?;
         let wait = Duration::from_secs(limits.max_wait_secs);
-        match self.transfers.wait(&id, vm, wait, &|| false, &|_| {})? {
+        match self
+            .transfers
+            .wait(&id, Some(vm), wait, &|| false, &|_| {})?
+        {
             transfer::Status::Finished(Ok(reply)) => Ok(vec![ContentBlock::text(reply)]),
             transfer::Status::Finished(Err(error)) => Err(anyhow::anyhow!(error)),
             transfer::Status::Running { bytes } => Ok(vec![ContentBlock::text(
@@ -2994,6 +3008,25 @@ mod tests {
         assert!(!attachment_wanted(&read_only, None).unwrap());
         assert!(attachment_wanted(&Config::default(), Some(true)).unwrap());
         assert!(!attachment_wanted(&Config::default(), None).unwrap());
+    }
+
+    #[test]
+    fn wait_for_needs_a_vm_except_for_a_lone_transfer_done() {
+        let schema = serde_json::to_value(schemars::schema_for!(WaitForParams)).unwrap();
+        let required = schema["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("vm")), "{required:?}");
+        assert!(required.contains(&json!("conditions")), "{required:?}");
+        let lone = serde_json::from_value::<WaitForParams>(
+            json!({ "conditions": [{ "kind": "transfer_done", "transfer": "abc" }] }),
+        )
+        .unwrap();
+        assert_eq!(lone.vm, None);
+        let err = required_vm(None).unwrap_err().to_string();
+        assert!(
+            err.contains("vm is required") && err.contains("transfer_done"),
+            "{err}"
+        );
+        assert_eq!(required_vm(Some("a")).unwrap(), "a");
     }
 
     #[test]

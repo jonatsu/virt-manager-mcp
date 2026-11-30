@@ -929,7 +929,7 @@ struct LibvirtImageCreate<'a> {
     /// The most data the upload may send.
     budget: u64,
     /// The space and the VM slot this create holds until it ends.
-    _reservation: image::ImageReservation<'a>,
+    _reservation: image::ImageReservation,
     /// The TPM state `preflight` made, for the VM's `<name>.tpm`.
     tpm_state: Option<(SwtpmIds, Vec<u8>)>,
     /// The private connection the upload ran on, which the volume handle keeps using.

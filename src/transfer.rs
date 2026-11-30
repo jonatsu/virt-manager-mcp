@@ -62,7 +62,27 @@ impl Transfers {
         max_running: usize,
         work: impl FnOnce(&AtomicU64) -> Result<String> + Send + 'static,
     ) -> Result<String> {
-        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.start_with_id(
+            uuid::Uuid::new_v4().simple().to_string(),
+            owner,
+            max_running,
+            work,
+        )
+    }
+
+    /// Starts `work` as `start` does, under an ID the caller made, so that a record written before the transfer can
+    /// carry the same ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails while `max_running` transfers run.
+    pub fn start_with_id(
+        &self,
+        id: String,
+        owner: Owner,
+        max_running: usize,
+        work: impl FnOnce(&AtomicU64) -> Result<String> + Send + 'static,
+    ) -> Result<String> {
         let bytes = Arc::new(AtomicU64::new(0));
         {
             let (lock, _) = &*self.table;
@@ -93,7 +113,7 @@ impl Transfers {
         let table = self.table.clone();
         let thread_id = id.clone();
         let spawned = std::thread::Builder::new()
-            .name(format!("transfer-{}", &id[..8]))
+            .name(format!("transfer-{}", &id[..id.len().min(8)]))
             .spawn(move || {
                 // A panic would otherwise leave the transfer running for good, holding a slot under the limit.
                 let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -114,9 +134,54 @@ impl Transfers {
         Ok(id)
     }
 
+    /// Starts a transfer that owns `item`, such as a prepared import, under the ID `id`. `work` gets the item on the
+    /// transfer's thread. When the transfer does not start, because `max_running` transfers run or the thread cannot be
+    /// made, `cancel` gets the item instead and `work` never runs, so the caller can undo what it prepared.
+    ///
+    /// # Errors
+    ///
+    /// Fails while `max_running` transfers run, after `cancel` has run.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first caller: the template import")
+    )]
+    pub fn start_owned<T: Send + 'static>(
+        &self,
+        id: String,
+        owner: Owner,
+        max_running: usize,
+        item: T,
+        work: impl FnOnce(T, &AtomicU64) -> Result<String> + Send + 'static,
+        cancel: impl FnOnce(T),
+    ) -> Result<String> {
+        let slot = Arc::new(Mutex::new(Some(item)));
+        let held = slot.clone();
+        let started = self.start_with_id(id, owner, max_running, move |bytes| {
+            let item = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("the transfer's work was already taken"))?;
+            work(item, bytes)
+        });
+        let mut slot_guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The work takes the item before anything else, so an item still here with no other handle on the slot means
+        // the work was dropped unrun: the refusal above, or a thread that could not be made.
+        let unrun = Arc::strong_count(&slot) == 1;
+        if (started.is_err() || unrun)
+            && let Some(item) = slot_guard.take()
+        {
+            drop(slot_guard);
+            cancel(item);
+        }
+        started
+    }
+
     /// The transfer `id` of the VM named `vm`, refusing an unknown ID and a transfer of another VM.
     #[cfg(test)]
-    pub fn status(&self, id: &str, vm: &str) -> Result<Status> {
+    pub fn status(&self, id: &str, vm: Option<&str>) -> Result<Status> {
         let (lock, _) = &*self.table;
         let table = lock
             .lock()
@@ -129,7 +194,7 @@ impl Transfers {
     pub fn wait(
         &self,
         id: &str,
-        vm: &str,
+        vm: Option<&str>,
         wait: Duration,
         cancelled: &dyn Fn() -> bool,
         on_tick: &dyn Fn(Duration),
@@ -155,14 +220,19 @@ impl Transfers {
     }
 }
 
-fn status_of(table: &Table, id: &str, vm: &str) -> Result<Status> {
+fn status_of(table: &Table, id: &str, vm: Option<&str>) -> Result<Status> {
     let Some(entry) = table.entries.get(id) else {
         bail!(
             "unknown transfer {id}: it never existed, or it ran in an earlier server process, whose transfers ended \
              with it, or its result was dropped after {KEEP_FINISHED} newer transfers finished"
         );
     };
-    if entry.vm != vm && entry.uuid != vm {
+    // No name asks by ID alone, which is as hard to guess as the ID. A name must match the owner's VM name or UUID, and
+    // an owner without a UUID, such as a template import, has none for an empty name to match.
+    if let Some(vm) = vm
+        && entry.vm != vm
+        && (entry.uuid.is_empty() || entry.uuid != vm)
+    {
         bail!("transfer {id} belongs to another VM");
     }
     Ok(match &entry.outcome {
@@ -194,7 +264,7 @@ fn finish(table: &Arc<(Mutex<Table>, Condvar)>, id: &str, outcome: Outcome) {
 /// VM, so a transfer cut off by a stopped, expired or deleted VM still reports how it ended.
 pub fn transfer_done(
     transfers: &Transfers,
-    vm: &str,
+    vm: Option<&str>,
     id: &str,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -289,7 +359,7 @@ mod tests {
         let status = transfers
             .wait(
                 &quick,
-                "vm",
+                Some("vm"),
                 Duration::from_secs(5),
                 &never_cancelled,
                 &|_| {},
@@ -308,7 +378,7 @@ mod tests {
         let status = transfers
             .wait(
                 &slow,
-                "vm",
+                Some("vm"),
                 Duration::from_millis(50),
                 &never_cancelled,
                 &|_| {},
@@ -319,7 +389,7 @@ mod tests {
         let status = transfers
             .wait(
                 &slow,
-                "vm",
+                Some("vm"),
                 Duration::from_secs(5),
                 &never_cancelled,
                 &|_| {},
@@ -335,7 +405,13 @@ mod tests {
             .start(owner("vm"), 4, |_| bail!("VM 'vm' is not running"))
             .unwrap();
         let status = transfers
-            .wait(&id, "vm", Duration::from_secs(5), &never_cancelled, &|_| {})
+            .wait(
+                &id,
+                Some("vm"),
+                Duration::from_secs(5),
+                &never_cancelled,
+                &|_| {},
+            )
             .unwrap();
         assert_eq!(
             status,
@@ -350,7 +426,13 @@ mod tests {
             .start(owner("vm"), 1, |_| panic!("scripted panic"))
             .unwrap();
         let status = transfers
-            .wait(&id, "vm", Duration::from_secs(5), &never_cancelled, &|_| {})
+            .wait(
+                &id,
+                Some("vm"),
+                Duration::from_secs(5),
+                &never_cancelled,
+                &|_| {},
+            )
             .unwrap();
         assert!(
             matches!(&status, Status::Finished(Err(e)) if e.contains("panic")),
@@ -367,10 +449,16 @@ mod tests {
         let id = transfers
             .start(owner("vm"), 4, |_| Ok(String::new()))
             .unwrap();
-        let err = transfers.status(&id, "other").unwrap_err().to_string();
+        let err = transfers
+            .status(&id, Some("other"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("another VM"), "{err}");
-        transfers.status(&id, "uuid-of-vm").unwrap();
-        let err = transfers.status("nope", "vm").unwrap_err().to_string();
+        transfers.status(&id, Some("uuid-of-vm")).unwrap();
+        let err = transfers
+            .status("nope", Some("vm"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("unknown transfer"), "{err}");
     }
 
@@ -401,7 +489,13 @@ mod tests {
         }
         for id in &ids {
             transfers
-                .wait(id, "vm", Duration::from_secs(5), &never_cancelled, &|_| {})
+                .wait(
+                    id,
+                    Some("vm"),
+                    Duration::from_secs(5),
+                    &never_cancelled,
+                    &|_| {},
+                )
                 .unwrap();
         }
         transfers
@@ -418,7 +512,7 @@ mod tests {
         transfers
             .wait(
                 &first,
-                "vm",
+                Some("vm"),
                 Duration::from_secs(5),
                 &never_cancelled,
                 &|_| {},
@@ -429,10 +523,16 @@ mod tests {
                 .start(owner("vm"), 4, |_| Ok(String::new()))
                 .unwrap();
             transfers
-                .wait(&id, "vm", Duration::from_secs(5), &never_cancelled, &|_| {})
+                .wait(
+                    &id,
+                    Some("vm"),
+                    Duration::from_secs(5),
+                    &never_cancelled,
+                    &|_| {},
+                )
                 .unwrap();
         }
-        assert!(transfers.status(&first, "vm").is_err());
+        assert!(transfers.status(&first, Some("vm")).is_err());
     }
 
     #[test]
@@ -443,7 +543,7 @@ mod tests {
             .unwrap();
         let v = transfer_done(
             &transfers,
-            "vm",
+            Some("vm"),
             &ok,
             Duration::from_secs(5),
             &never_cancelled,
@@ -461,7 +561,7 @@ mod tests {
             .unwrap();
         let v = transfer_done(
             &transfers,
-            "gone",
+            Some("gone"),
             &cut,
             Duration::from_secs(5),
             &never_cancelled,
@@ -480,7 +580,7 @@ mod tests {
             .unwrap();
         let v = transfer_done(
             &transfers,
-            "vm",
+            Some("vm"),
             &slow,
             Duration::from_millis(100),
             &never_cancelled,
@@ -494,7 +594,7 @@ mod tests {
         assert!(
             transfer_done(
                 &transfers,
-                "other",
+                Some("other"),
                 &slow,
                 Duration::ZERO,
                 &never_cancelled,
@@ -502,6 +602,108 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn template_owner(name: &str) -> Owner {
+        Owner {
+            vm: name.into(),
+            uuid: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_transfer_answers_to_its_id_alone_when_no_vm_is_named() {
+        let transfers = Transfers::default();
+        let id = transfers
+            .start(owner("vm"), 4, |_| Ok("done".into()))
+            .unwrap();
+        transfers.status(&id, None).unwrap();
+        let v = transfer_done(
+            &transfers,
+            None,
+            &id,
+            Duration::from_secs(5),
+            &never_cancelled,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(v["text"].as_str(), Some("done"));
+        // The ID is still the key: an unknown one is refused whether or not a VM is named.
+        for vm in [None, Some("vm")] {
+            let err = transfers.status("nope", vm).unwrap_err().to_string();
+            assert!(err.contains("unknown transfer"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_import_is_owned_by_its_template_and_answers_to_that_name_only() {
+        let transfers = Transfers::default();
+        let id = transfers
+            .start_with_id("a".repeat(32), template_owner("t-img"), 4, |_| {
+                Ok("imported".into())
+            })
+            .unwrap();
+        assert_eq!(id, "a".repeat(32));
+        transfers.status(&id, Some("t-img")).unwrap();
+        transfers.status(&id, None).unwrap();
+        // A VM of another name is refused, and so is an empty name: the owner has no UUID for it to match.
+        for vm in ["other", "", "t-im"] {
+            let err = transfers.status(&id, Some(vm)).unwrap_err().to_string();
+            assert!(err.contains("another VM"), "{vm:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_owned_item_goes_to_the_work_once_the_transfer_starts() {
+        let transfers = Transfers::default();
+        let id = transfers
+            .start_owned(
+                "b".repeat(32),
+                template_owner("t-a"),
+                4,
+                String::from("the import"),
+                |item, bytes| {
+                    bytes.store(5, Ordering::Relaxed);
+                    Ok(format!("ran {item}"))
+                },
+                |_| panic!("a started transfer cancels nothing"),
+            )
+            .unwrap();
+        assert_eq!(id, "b".repeat(32));
+        let status = transfers
+            .wait(&id, None, Duration::from_secs(5), &never_cancelled, &|_| {})
+            .unwrap();
+        assert_eq!(status, Status::Finished(Ok("ran the import".into())));
+    }
+
+    #[test]
+    fn a_refused_start_hands_the_item_back_to_cancel_and_never_runs_the_work() {
+        let transfers = Transfers::default();
+        let (go, gate) = mpsc::channel::<()>();
+        transfers
+            .start(owner("vm"), 1, move |_| {
+                let _ = gate.recv();
+                Ok(String::new())
+            })
+            .unwrap();
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let seen = cancelled.clone();
+        let err = transfers
+            .start_owned(
+                "c".repeat(32),
+                template_owner("t-a"),
+                1,
+                String::from("the import"),
+                |_, _| panic!("a refused transfer runs nothing"),
+                move |item| seen.lock().unwrap().push(item),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("max_transfers"), "{err}");
+        assert_eq!(*cancelled.lock().unwrap(), ["the import"]);
+        // The refused ID left no entry behind.
+        assert!(transfers.status(&"c".repeat(32), None).is_err());
+        go.send(()).unwrap();
     }
 
     #[test]
@@ -516,7 +718,7 @@ mod tests {
             .unwrap();
         let started = Instant::now();
         let status = transfers
-            .wait(&id, "vm", Duration::from_secs(30), &|| true, &|_| {})
+            .wait(&id, Some("vm"), Duration::from_secs(30), &|| true, &|_| {})
             .unwrap();
         assert!(matches!(status, Status::Running { .. }));
         assert!(started.elapsed() < Duration::from_secs(2));
