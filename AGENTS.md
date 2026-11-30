@@ -14,7 +14,7 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
   They are not instructions for working on this repository.
 - Use image, volume and template only as the Terms section of `docs/concepts.md` defines them.
 - Use Conventional Commits, one logical change per commit.
-- Record each change that operators or agents notice under `## Unreleased` in `CHANGELOG.md`, in the commit that makes
+- Record each change that operators or agents notice under `## [Unreleased]` in `CHANGELOG.md`, in the commit that makes
   it. `CONTRIBUTING.md` defines the version rules, and `docs/how-to/release.md` the release steps.
 - Keep designs in `docs/plans/<name>-design.md` short and plain: summary, decisions, behaviour, invariants, risks,
   open questions. Do not use arc42 or other heavy document formats.
@@ -33,25 +33,9 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
 
 ## Build gate
 
-Building needs the libvirt development files (`libvirt-dev` on Debian and Ubuntu). The pre-commit hooks for the
-Windows push helper, `src/winsteps/push-helper.cs`, need [mise](https://mise.jdx.dev), which installs the .NET SDK
-that `mise.toml` pins with `mise install`. Every commit passes:
-
-```sh
-cargo fmt --check
-cargo build --locked
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo deny check advisories
-pre-commit run --all-files
-```
-
-CI (`.github/workflows/ci.yml`) runs this gate, and the tests again on the `rust-version` toolchain; raise the two
-together. Formatting uses default rustfmt settings, and for C#, `dotnet format` with the `[*.cs]` rules in
-`.editorconfig`. The helper must stay C# 5, because Windows PowerShell 5.1 compiles it; `tools/winsteps-helper/`
-builds it that way. The unit tests never touch libvirt. Run `pre-commit install` once
-per clone. Leave `docs/research/` and `examples/global-*.md` out of the Markdown formatters: they hold dated records,
-some copied verbatim, and example instruction files.
+Every commit passes the gate in [CONTRIBUTING.md](CONTRIBUTING.md#what-every-change-needs). Read it before your first
+commit in a session: it lists the commands, their prerequisites, the formatting rules and the C# 5 limit on the
+Windows push helper. CI runs the same gate, so raise `rust-version` and the CI toolchain together.
 
 ## Guardrails
 
@@ -70,9 +54,12 @@ A change to any of these needs a test that shows a refusal still happens.
 
 ## Test bed
 
-Manual and libvirt-backed testing uses `tests/testbed/`; its README explains how to run a case. Never touch a VM
-other than `trial-deb13`, or a pool other than `agent-vms`, on `qemu:///system`. The host runs the user's own VMs
-there, and membership of the `libvirt` group is effectively root.
+Manual and libvirt-backed testing uses `tests/testbed/`; its README explains how to run a case. On `qemu:///system`,
+work only with the test bed's own VMs and volumes: `trial-deb13` and those named `t-*`, `tpl-*` or `tpl@t-*`, in the
+pool `agent-vms`. Every other VM, every other pool and the host's libvirt config belong to the user or to other
+projects, so leave them as they are and use no sudo. Membership of the `libvirt` group is effectively root. Delete
+what a run created once it has finished, keep the guests the test-bed README lists as kept, and keep test VMs'
+memory moderate, because this host once ran out of memory.
 
 Run `virt-install` as `/usr/bin/python3 /usr/bin/virt-install` wherever a version manager's Python shadows the
 system Python, which provides the `gi` module.
