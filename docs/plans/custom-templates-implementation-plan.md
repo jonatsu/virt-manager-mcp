@@ -1,7 +1,7 @@
 # Custom templates and images: implementation plan
 
 Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 9 are built
-and released (release A as 0.5.0, unit 9 in the interim 0.5.1). Unit 10 is next, after roadmap fixes 45, 38,
+and released (release A as 0.5.0, unit 9 in the interim 0.5.1). Unit 10 is next, after roadmap fixes 38,
 39 and 44. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`, which owns behaviour,
 and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in

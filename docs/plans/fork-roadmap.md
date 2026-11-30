@@ -32,23 +32,22 @@ flowchart LR
 
 Work runs in this order, top to bottom.
 
-1. **Finish the documentation rewrite (fix 45).** A newcomer should get from the README to an agent using a VM before
-   more features land.
-2. **Make the test bed refuse to start beside owned VMs (fix 38).** Owned VMs that other sessions keep, such as
+1. **Make the test bed refuse to start beside owned VMs (fix 38).** Owned VMs that other sessions keep, such as
    `t-win11net`, count toward `max_vms` in the test configs, so capped cases fail while they fill it. The next
    template units add capped cases.
-3. **Keep UEFI variables outside the pool when a VM is deleted (fix 39).** It is small, so it lands beside fix 38.
-4. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
+2. **Keep UEFI variables outside the pool when a VM is deleted (fix 39).** It is small, so it lands beside fix 38.
+3. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
    tool names and documentation.
-5. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
+4. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
    [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
-6. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
+5. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
 The other open fixes wait on something. Host devices (fix 36) need a short design. Snapshots that protect any granted
 VM (fix 43) need a short design after outcome 5. The Windows agent restart (fix 16) waits on a newer `virtio-win`, and
 the `chrono` advisory (fix 27) on `rmcp` and `schemars`. The event worker's gaps (fix 32) land with its next change,
 and the ISO import (fix 37) waits until an agent without a shell needs it. Reloading the config without a restart
-(fix 41) and using every vCPU in a Windows guest (fix 42) are not scheduled yet.
+(fix 41), using every vCPU in a Windows guest (fix 42) and the documentation the rewrite left (fix 46) are
+not scheduled yet.
 
 ## Outcomes
 
@@ -213,16 +212,15 @@ inventing those parts from scratch.
   unusual: Proxmox and VMware call it converting to a template. Settle the terms before units 10 to 26 put them
   into tool names and documentation, while nothing writes the attribute yet. Done when the design, the plan and the
   code use the settled terms.
-- **45: Finish the documentation rewrite.** The audit in
-  [`2026-11-30-docs-audit.md`](../research/2026-11-30-docs-audit.md) found the docs accurate but hard for a newcomer
-  to use. The goals, layout, README, landing files, changelog and agent routes are rewritten. Left: fix
-  `config.example.toml` (live example VM names that grant access when copied, its header, the guessable token, and
-  relative doc paths); make the README's links work in the release tarball, which ships no `docs/`; add a real
-  example session to the README; dissolve `docs/limitations.md` into the pages that own each subject; split RDP out
-  of the guest setup guide; give `docs/reference/vm-management.md` headings; give `docs/reference/tools.md` one row
-  per tool; split `tests/testbed/README.md` into running, cases and guests; then a reader test against the goal 3
-  signal. Done when each audit finding is fixed or recorded as declined, and a reader with only the docs gets from
-  the README to an agent using a VM.
+- **46: Documentation left after the rewrite.** The rewrite under fix 45 left several small items.
+  `tests/testbed/cases.md` needs a one-line purpose per case and shorter cells, with failed attempts, version pins
+  and dated stamps moved to `docs/research/`. `docs/reference/tools.md` may get a generated page of each tool's
+  parameters, which today live only in the tool schemas. `virtmanager-mcp sweep` needs an operations page with a
+  systemd timer unit. `docs/how-to/connect-an-mcp-client.md` should name the MCP clients the project has exercised,
+  and the Windows limit on non-English text needs its end condition, or a note that nothing is planned. `AGENTS.md`
+  should point at `tests/testbed/guests.md`, which lists the guests kept between runs, rather than the test-bed
+  README. Last, the reader test runs again on the fixed text, and a person tries it. Done when each item is done or
+  recorded as declined.
 
 ### Done fixes
 
@@ -369,6 +367,12 @@ inventing those parts from scratch.
   the same choice for a shut-off VM. libvirt on this host offers no RDP display, so RDP comes from the guest: the
   guest setup guide shows how to enable it in Windows through `exec` and in GNOME, and a test-bed check reaches port
   3389 at the address `vm_addresses` reports. Built after unit 9 of outcome 5 and released as 0.5.1.
+- **45: The documentation is rewritten for a newcomer.** The audit in
+  [`2026-11-30-docs-audit.md`](../research/2026-11-30-docs-audit.md) found the docs accurate but hard for a newcomer
+  to use. The goals, layout, README, landing files, changelog, example config and every user page are rewritten;
+  `docs/limitations.md` is dissolved into the pages that own each subject, RDP has its own guide, and the test-bed
+  README is split into running, cases and guests. The release tarball ships `docs/`. A subagent given only the docs
+  reached both goal 3 tasks by guessing; the gaps it found are fixed, and what the rewrite left is fix 46.
 
 ## Done before the outcomes
 
