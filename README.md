@@ -127,7 +127,8 @@ describes.
 ## Upgrading
 
 Until 1.0, a release that raises the minor version, such as 0.4 to 0.5, can break your config or the tools.
-Read [CHANGELOG.md](CHANGELOG.md) before you upgrade.
+[CHANGELOG.md](CHANGELOG.md) opens each breaking change with `Breaking:` and says what to do. Read it before you
+upgrade.
 
 ## Project
 

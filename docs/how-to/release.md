@@ -13,7 +13,7 @@ rules in [Contributing](../../CONTRIBUTING.md#versions).
 Before I start, I need:
 
 - a clean checkout of `main` that is up to date with `origin/main`;
-- the changes to release listed under `## Unreleased` in `CHANGELOG.md`;
+- the changes to release listed under `## [Unreleased]` in `CHANGELOG.md`;
 - the libvirt development files and a Rust toolchain, because step 2 builds the server;
 - `jq` and the GitHub CLI `gh`, which the checks use, signed in to the repository.
 
@@ -25,14 +25,20 @@ version=0.6.0
 
 ## Steps
 
-1. Move the entries under `## Unreleased` in `CHANGELOG.md` into a new `## X.Y.Z` section below it, with the new
-   version for `X.Y.Z`.
+1. Move the entries under `## [Unreleased]` in `CHANGELOG.md` into a new section below it. Its heading is
+   `## [X.Y.Z] - YYYY-MM-DD`, with the new version and the release date.
+
+   Then update the link definitions at the foot of the file. Add `[X.Y.Z]: .../compare/v<previous>...vX.Y.Z` above the
+   previous version's definition, where `<previous>` is the version before this one. Change the `[Unreleased]`
+   definition to `.../compare/vX.Y.Z...HEAD`.
 
    Check that the release job's own extraction finds the entries. This command prints them, and no output means the
    release job would fail:
 
    ```sh
-   awk -v heading="## $version" '$0 == heading {found = 1; next} found && /^## / {exit} found' CHANGELOG.md
+   awk -v v="$version" \
+     'index($0, "## [" v "]") == 1 {found = 1; next} found && (/^## / || /^\[/) {exit} found' \
+     CHANGELOG.md
    ```
 
 2. Set `version = "X.Y.Z"` in `Cargo.toml`. Run `cargo build` without `--locked`, which refuses to change the lock file,

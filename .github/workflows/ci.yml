@@ -123,11 +123,13 @@ jobs:
       - name: Extract the changelog section
         if: ${{ !contains(github.ref_name, '-') }}
         run: |
-          # The section under "## X.Y.Z", without its heading, up to the next "## " heading.
-          awk -v heading="## ${GITHUB_REF_NAME#v}" '$0 == heading {found = 1; next} found && /^## / {exit} found' \
+          # The section under "## [X.Y.Z] - YYYY-MM-DD", without its heading, up to the next "## " heading or the
+          # first link definition, a line that starts with "[".
+          awk -v v="${GITHUB_REF_NAME#v}" \
+            'index($0, "## [" v "]") == 1 {found = 1; next} found && (/^## / || /^\[/) {exit} found' \
             CHANGELOG.md > release-notes.md
           if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "CHANGELOG.md has no '## ${GITHUB_REF_NAME#v}' section" >&2
+            echo "CHANGELOG.md has no '## [${GITHUB_REF_NAME#v}]' section" >&2
             exit 1
           fi
       - run: cargo build --release --locked

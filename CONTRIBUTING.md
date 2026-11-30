@@ -49,7 +49,7 @@ records and example instruction files.
 Beyond the gate, each change needs:
 
 - Conventional Commits messages, such as `fix(config): refuse an empty VM name`, with one logical change per commit.
-- A line under `## Unreleased` in [`CHANGELOG.md`](CHANGELOG.md), in the same commit, when operators or agents will
+- A line under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md), in the same commit, when operators or agents will
   notice the change. Mark a change that breaks the public interface listed under Versions as breaking.
 - Updated documentation for every page that describes what you changed. [The documentation index](docs/README.md) lists
   the pages.
