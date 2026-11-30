@@ -252,6 +252,14 @@ Reviews of earlier work found these. None blocks the server's use.
     2026-11-30 while the dotfiles repository added its Windows test-bed template. Let the server pick up a config
     change without a restart, such as on `SIGHUP` or a changed modification time, at least for templates and limits,
     and name in the log what it applied and what still needs a restart.
+42. **A Windows guest uses only two of its vCPUs.** The domain XML in `src/manage.rs` writes `<vcpu>N</vcpu>` and
+    `<cpu mode='host-passthrough'/>` with no `<topology>`, so QEMU presents N sockets of one core each. Windows 11 Pro
+    uses at most two sockets, so a VM with 6 vCPUs reported `NumberOfProcessors: 2` and `NumberOfLogicalProcessors: 2`,
+    and `nproc` in its WSL said 2. This happened on 2026-11-30 in the dotfiles repository's Windows test-bed copies and
+    their build VM, where Windows Update and the first install's builds ran on two CPUs. Write
+    `<topology sockets='1' cores='N' threads='1'/>` inside `<cpu>`, at least for `os = "windows"`, so a VM made by
+    `create_vm`, `create_vm_from_template`, or `reset_vm` gets every vCPU. Done when such a Windows guest reports
+    `NumberOfLogicalProcessors` equal to its vCPU count.
 
 ## Outcomes
 
