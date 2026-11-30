@@ -1993,9 +1993,10 @@ impl VirtServer {
             destructive_hint = false,
             idempotent_hint = true
         ),
-        description = "List the templates create_vm_from_template can make VMs from, with each one's OS, firmware, \
-        Secure Boot mode, TPM, hibernation, memory and vCPUs (null where the template records none and the default \
-        applies) and how many VMs this server made from it."
+        description = "List the templates create_vm_from_template can make VMs from, with each one's origin, ID, OS, \
+        firmware, Secure Boot mode, TPM, hibernation, memory and vCPUs (null where the template records none and the \
+        default applies), space on disk and how many VMs this server made from it. The incomplete list names the \
+        templates that agents made and that cannot be used yet, with the reason."
     )]
     async fn list_templates(&self) -> Result<CallToolResult, ErrorData> {
         self.blocking(|s| Ok(vec![json_block(&manage::list_templates(&s.hv)?)?]))

@@ -790,9 +790,9 @@ pub struct NewTemplateVm {
     pub secure_boot: Option<SecureBoot>,
 }
 
-/// Lists the templates that pass their checks, with how many VMs this server made from each. A template that
-/// fails is left out, and its reason is logged.
-pub fn list_templates(hv: &Hypervisor) -> Result<Vec<Value>> {
+/// Lists the templates that pass their checks, with how many VMs this server made from each, and the agent-made ones
+/// that cannot be used, with the reason. A config template that fails is left out, and its reason is logged.
+pub fn list_templates(hv: &Hypervisor) -> Result<Value> {
     let m = &hv.config.manage;
     hv.with_conn(|conn| {
         let owners: Vec<Owner> = conn
@@ -800,36 +800,37 @@ pub fn list_templates(hv: &Hypervisor) -> Result<Vec<Value>> {
             .iter()
             .filter_map(owner_of)
             .collect();
-        let mut out = Vec::new();
-        for name in templates::names(m) {
-            let t = match templates::resolve(conn, m, name) {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    tracing::warn!("template '{name}' is hidden: {e:#}");
-                    continue;
-                }
-            };
-            let used_by = owners
-                .iter()
-                .filter(|o| o.template.as_deref() == Some(name))
-                .count();
-            out.push(templates::describe(name, &t.spec, &t.hardware, used_by));
-        }
-        Ok(out)
+        let listing = templates::list(conn, m)?;
+        let usable: Vec<Value> = listing
+            .usable
+            .iter()
+            .map(|(name, t)| {
+                let used_by = owners
+                    .iter()
+                    .filter(|o| o.template.as_deref() == Some(name))
+                    .count();
+                templates::describe(name, t, used_by)
+            })
+            .collect();
+        let incomplete: Vec<Value> = listing
+            .incomplete
+            .iter()
+            .map(|i| serde_json::json!({ "name": i.name, "reason": i.reason }))
+            .collect();
+        Ok(serde_json::json!({ "templates": usable, "incomplete": incomplete }))
     })
 }
 
-/// Logs every configured template that fails its checks, so the operator sees it at startup.
+/// Logs every template that fails its checks, so the operator sees it at startup.
 pub fn log_template_problems(hv: &Hypervisor) {
     let m = &hv.config.manage;
-    if !m.create || templates::names(m).next().is_none() {
+    if !m.create || !templates::has_source(m) {
         return;
     }
     let _ = hv.with_conn(|conn| {
-        for name in templates::names(m) {
-            if let Err(e) = templates::resolve(conn, m, name) {
-                tracing::warn!("template '{name}' is unusable and hidden: {e:#}");
-            }
+        // `list` logs each config template it hides.
+        for i in templates::list(conn, m)?.incomplete {
+            tracing::warn!("template '{}' is incomplete: {}", i.name, i.reason);
         }
         Ok(())
     });
@@ -2701,7 +2702,7 @@ fn overlay_xml(name: &str, capacity: u64, backing: &str, backing_format: DiskFor
 }
 
 /// Creates a raw volume holding exactly `data`, uploaded through a libvirt stream.
-fn create_raw_volume(
+pub(crate) fn create_raw_volume(
     conn: &Connect,
     pool: &StoragePool,
     name: &str,

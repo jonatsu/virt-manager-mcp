@@ -84,25 +84,21 @@ pub fn journal_tpm_name(vm: &str, snapshot: &str) -> String {
 }
 
 /// `tpl@<name>.qcow2`, an agent-made template's qcow2 disk.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 16"))]
 pub fn template_qcow2_name(template: &str) -> String {
     format!("tpl@{template}.qcow2")
 }
 
 /// `tpl@<name>.img`, an agent-made template's raw disk.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 16"))]
 pub fn template_raw_name(template: &str) -> String {
     format!("tpl@{template}.img")
 }
 
 /// `tpl@<name>.vars`, a UEFI template's firmware variables.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub fn template_vars_name(template: &str) -> String {
     format!("tpl@{template}.vars")
 }
 
 /// `tpl@<name>.meta`, an agent-made template's record.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 13"))]
 pub fn template_meta_name(template: &str) -> String {
     format!("tpl@{template}.meta")
 }

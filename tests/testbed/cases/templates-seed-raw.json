@@ -7,7 +7,7 @@
         "\"name\": \"debian13-raw\"",
         "\"name\": \"debian13-noseed\""
       ],
-      "matches": "\"name\": \"debian13-noseed\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"none\",.*\"name\": \"debian13-raw\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"nocloud\","
+      "matches": "\"name\": \"debian13-noseed\",\\s+\"origin\": \"config\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"none\",.*\"name\": \"debian13-raw\",\\s+\"origin\": \"config\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"nocloud\","
     }
   },
   {

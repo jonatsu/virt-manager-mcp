@@ -164,14 +164,31 @@ each value:
 - `disk_gib`, which may grow the disk and never shrinks it below the template's size.
 
 `manage.agent_templates`, which needs `manage.create`, is the switch for templates that agents make. While it is on,
-the template tools are shown and expiry runs even when the config has no template. No tool makes a template yet, so
-`list_templates` returns an empty list when the config has none.
+the template tools are shown and expiry runs even when the config has no template, and the server reads the records of
+agent-made templates from `disk_pool`. A record is the volume `tpl@<name>.meta`, a 64 KiB JSON document with its own
+checksum, beside the template's disk `tpl@<name>.qcow2` or `tpl@<name>.img`. No tool makes a template yet, so the pool
+holds none unless someone writes one by hand.
 
-`list_templates` shows each usable template's description, OS, firmware, Secure Boot mode, seed choice, TPM,
-hibernation, memory and vCPUs, with how many VMs this server made from it. Memory and vCPUs are null where the template
-records none. It hides a template in these cases, and the server log says why:
+`list_templates` returns an object with two lists. `templates` has each usable template's name, description, origin
+(`config`, `captured` or `imported`), ID, OS, firmware, Secure Boot mode, seed choice, TPM, hibernation, memory,
+vCPUs, `space_bytes` and `vms_using_it`. `space_bytes` is what the template's disk, and the firmware variables of a
+captured UEFI template, occupy in the pool. `vms_using_it` counts the VMs this server made from it. The ID is the
+capture or import that made an agent-made template, and null for a config template. Memory and vCPUs are null where
+the template records none.
 
-- its volume is missing, is neither qcow2 nor raw, or is attached to any VM;
+`incomplete` has the agent-made templates that cannot be used, each with its name and the reason: the record says
+`building`, does not read, parse or match its checksum, or has a length other than 64 KiB; the disk is missing or both
+disk volumes exist; a captured UEFI template lacks its `tpl@<name>.vars` volume; or a config template has the same name.
+It is empty while `manage.agent_templates` is off.
+
+A usable agent-made template has a record that says `ready` and every volume it needs. The server derives the volume
+names from the template name and takes nothing from the record's other fields, so a record cannot point at another
+volume. A config template, which has no record, keeps the volume it names.
+
+`list_templates` hides a template that cannot be used and logs why, in these cases:
+
+- its volume is missing, is neither qcow2 nor raw, or is attached to any VM. For an agent-made template the same
+  reasons appear in `incomplete`;
 - its seed is `nocloud` and its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
 
 ### Lifetime and expiry

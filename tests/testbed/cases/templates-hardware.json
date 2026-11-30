@@ -10,7 +10,7 @@
         "\"vcpus\": 8",
         "\"memory_mib\": 8192"
       ],
-      "matches": "\"hibernate\": false,\\s+\"memory_mib\": 512,\\s+\"name\": \"debian13-small\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"nocloud\",\\s+\"tpm\": false,\\s+\"vcpus\": 1,"
+      "matches": "\"hibernate\": false,\\s+\"id\": null,\\s+\"memory_mib\": 512,\\s+\"name\": \"debian13-small\",\\s+\"origin\": \"config\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"nocloud\",\\s+\"space_bytes\": \\d+,\\s+\"tpm\": false,\\s+\"vcpus\": 1,"
     }
   },
   {

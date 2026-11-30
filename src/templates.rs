@@ -4,23 +4,41 @@
 //! VM is created or reset, and the expiry sweep's gate. Today the only templates are the config's `manage.templates`.
 //! This module is the only code outside `config.rs` that reads them, so a second source joins here.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, anyhow, bail};
 use virt::connect::Connect;
+use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 use virt::sys;
 
-use crate::config::{Firmware, GuestOs, Manage, SecureBoot, Seed, Template};
+use crate::config::{Firmware, GuestOs, Manage, SecureBoot, Seed, Template, is_hostname};
 use crate::manage::{
     check_memory, check_secure_boot, check_vcpus, disk_pool, parse_disks, uses_volume,
     volume_format,
 };
+use crate::record::{self, PoolStore, Record, RecordStore, Source, State};
 use crate::seed;
+use crate::volnames;
 
 /// Where a template is defined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// An entry of `manage.templates`.
     Config,
+    /// A template an agent made, from a record in the pool.
+    Agent(Source),
+}
+
+impl Origin {
+    /// The word `list_templates` shows.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Agent(Source::Captured) => "captured",
+            Self::Agent(Source::Imported) => "imported",
+        }
+    }
 }
 
 /// The format of a template's volume, which its overlays name as their backing format.
@@ -55,8 +73,9 @@ impl DiskFormat {
 
 /// A template that passed its checks.
 pub struct Resolved {
-    #[expect(dead_code, reason = "first reader: unit 13")]
     pub origin: Origin,
+    /// The ID of the capture or import that made an agent-made template.
+    pub capture_id: Option<String>,
     /// What the template records: its operating system, firmware, Secure Boot mode and description.
     pub spec: Template,
     /// The hardware the template records, which a new VM takes as its defaults.
@@ -71,6 +90,8 @@ pub struct Resolved {
     pub seed: Seed,
     /// The cloud-config for a new VM's seed. Empty when `seed` is `None`, which has no user data.
     pub user_data: String,
+    /// Bytes the template's volumes occupy in the pool: the disk, and the firmware variables of a captured one.
+    pub space: u64,
 }
 
 /// Whether any template source exists: a config template, or agents may make their own.
@@ -83,25 +104,135 @@ pub fn names(m: &Manage) -> impl Iterator<Item = &str> {
     m.templates.keys().map(String::as_str)
 }
 
-/// Finds template `name` and checks it as the design requires on every use: its volume is a qcow2 in the disk pool
-/// that no domain uses as a disk, and its user data, if any, is readable cloud-config that fits the seed. The volume
-/// is a qcow2 or a raw file.
+/// The volume of a template, as the checks below find it.
+struct Disk {
+    path: String,
+    format: DiskFormat,
+    capacity: u64,
+    allocation: u64,
+}
+
+/// Finds template `name` and checks it as the design requires on every use: a config template's volume, or an
+/// agent-made template's record and volumes. See `resolve_config` and `resolve_agent` for the checks.
 pub fn resolve(conn: &Connect, m: &Manage, name: &str) -> Result<Resolved> {
-    let t = m
-        .templates
-        .get(name)
-        .ok_or_else(|| anyhow!("no template named '{name}'; list_templates shows them"))?;
+    if let Some(t) = m.templates.get(name) {
+        return resolve_config(conn, m, name, t);
+    }
+    // A name no template can have never reaches the pool, so it cannot build a volume name.
+    if m.agent_templates && is_hostname(name) {
+        let pool = disk_pool(conn, m)?;
+        let volumes = volume_names(&pool)?;
+        if volumes.contains(&volnames::template_meta_name(name)) {
+            let store = PoolStore { conn, pool: &pool };
+            let found = assess_one(&store, &volumes, name)
+                .map_err(|why| anyhow!("template '{name}' is not usable: {why}"))?;
+            return resolve_agent(conn, m, &pool, &found);
+        }
+    }
+    bail!("no template named '{name}'; list_templates shows them")
+}
+
+/// The names of every volume in `pool`.
+fn volume_names(pool: &StoragePool) -> Result<BTreeSet<String>> {
+    pool.list_all_volumes(0)?
+        .iter()
+        .map(|v| v.get_name().map_err(Into::into))
+        .collect()
+}
+
+/// Checks config template `name`: its volume is a qcow2 or raw file in the disk pool that no domain uses as a disk, and
+/// its user data, if any, is readable cloud-config that fits the seed.
+fn resolve_config(conn: &Connect, m: &Manage, name: &str, t: &Template) -> Result<Resolved> {
     let pool = disk_pool(conn, m)?;
-    let vol = StorageVol::lookup_by_name(&pool, &t.volume).map_err(|e| {
+    let disk = template_disk(conn, m, name, &pool, &t.volume)?;
+    let seed_choice = t.seed();
+    let user_data = match (seed_choice, &t.user_data) {
+        (Seed::None, _) => String::new(),
+        (Seed::Nocloud, Some(file)) => std::fs::read_to_string(file).map_err(|e| {
+            tracing::warn!("template '{name}': cannot read user data {}: {e}", file.display());
+            anyhow!("the user data file of template '{name}' cannot be read; the server log has the reason")
+        })?,
+        (Seed::Nocloud, None) => default_user_data(),
+    };
+    if seed_choice == Seed::Nocloud {
+        seed::check_user_data(&user_data)
+            .with_context(|| format!("user data of template '{name}'"))?;
+    }
+    Ok(Resolved {
+        origin: Origin::Config,
+        capture_id: None,
+        spec: t.clone(),
+        hardware: Hardware::of(t),
+        path: disk.path,
+        format: disk.format,
+        capacity: disk.capacity,
+        seed: seed_choice,
+        user_data,
+        space: disk.allocation,
+    })
+}
+
+/// Checks the volumes of agent-made template `found`, the record having passed already. The disk is held to the same
+/// rules as a config template's. An agent-made template has no user data of its own: a seed is the plain cloud-config.
+fn resolve_agent(
+    conn: &Connect,
+    m: &Manage,
+    pool: &StoragePool,
+    found: &Found,
+) -> Result<Resolved> {
+    let disk = template_disk(conn, m, &found.name, pool, &found.disk)?;
+    let mut space = disk.allocation;
+    if let Some(vars) = &found.vars {
+        let vol = StorageVol::lookup_by_name(pool, vars).map_err(|e| {
+            anyhow!(
+                "volume '{vars}' is not in pool '{}': {}",
+                m.disk_pool,
+                e.message()
+            )
+        })?;
+        space += vol.get_info()?.allocation;
+    }
+    let spec = spec_of(&found.record, &found.disk);
+    let seed_choice = spec.seed();
+    Ok(Resolved {
+        origin: Origin::Agent(found.record.origin),
+        capture_id: Some(found.record.capture_id.clone()),
+        hardware: Hardware::of(&spec),
+        spec,
+        path: disk.path,
+        format: disk.format,
+        capacity: disk.capacity,
+        seed: seed_choice,
+        user_data: match seed_choice {
+            Seed::Nocloud => default_user_data(),
+            Seed::None => String::new(),
+        },
+        space,
+    })
+}
+
+/// The cloud-config of a seed that adds nothing to the VM's identity.
+fn default_user_data() -> String {
+    format!("{}\n", seed::CLOUD_CONFIG_HEADER)
+}
+
+/// Opens template volume `volume` in `pool`: it is a qcow2 or raw file, and no domain uses it as a disk.
+fn template_disk(
+    conn: &Connect,
+    m: &Manage,
+    name: &str,
+    pool: &StoragePool,
+    volume: &str,
+) -> Result<Disk> {
+    let vol = StorageVol::lookup_by_name(pool, volume).map_err(|e| {
         anyhow!(
-            "template volume '{}' is not in pool '{}': {}",
-            t.volume,
+            "template volume '{volume}' is not in pool '{}': {}",
             m.disk_pool,
             e.message()
         )
     })?;
     let format = DiskFormat::of_volume(&volume_format(&vol.get_xml_desc(0)?)?)
-        .with_context(|| format!("template volume '{}'", t.volume))?;
+        .with_context(|| format!("template volume '{volume}'"))?;
     let path = vol.get_path()?;
     for dom in conn.list_all_domains(0)? {
         // The live XML too, for a disk hot-plugged into a running VM only. A domain that went away after the
@@ -117,43 +248,190 @@ pub fn resolve(conn: &Connect, m: &Manage, name: &str) -> Result<Resolved> {
                 Err(e) => tracing::warn!("template check skipped a VM: {}", e.message()),
             }
         }
-        if uses_volume(&disks, &path, &m.disk_pool, &t.volume) {
+        if uses_volume(&disks, &path, &m.disk_pool, volume) {
             // The VM may be one the agent cannot see, so its name goes to the log only.
             tracing::warn!(
-                "template '{name}': volume '{}' is a disk of VM '{}'",
-                t.volume,
+                "template '{name}': volume '{volume}' is a disk of VM '{}'",
                 dom.get_name().unwrap_or_default()
             );
             bail!(
-                "template volume '{}' is attached to a VM as a disk, and a template must never be; the server log \
-                 names the VM",
-                t.volume
+                "template volume '{volume}' is attached to a VM as a disk, and a template must never be; the server \
+                 log names the VM"
             );
         }
     }
-    let seed_choice = t.seed();
-    let user_data = match (seed_choice, &t.user_data) {
-        (Seed::None, _) => String::new(),
-        (Seed::Nocloud, Some(file)) => std::fs::read_to_string(file).map_err(|e| {
-            tracing::warn!("template '{name}': cannot read user data {}: {e}", file.display());
-            anyhow!("the user data file of template '{name}' cannot be read; the server log has the reason")
-        })?,
-        (Seed::Nocloud, None) => format!("{}\n", seed::CLOUD_CONFIG_HEADER),
-    };
-    if seed_choice == Seed::Nocloud {
-        seed::check_user_data(&user_data)
-            .with_context(|| format!("user data of template '{name}'"))?;
-    }
-    Ok(Resolved {
-        origin: Origin::Config,
-        spec: t.clone(),
-        hardware: Hardware::of(t),
+    let info = vol.get_info()?;
+    Ok(Disk {
         path,
         format,
-        capacity: vol.get_info()?.capacity,
-        seed: seed_choice,
-        user_data,
+        capacity: info.capacity,
+        allocation: info.allocation,
     })
+}
+
+/// Every template that can be used, and the agent-made ones that cannot, with the reasons.
+#[derive(Default)]
+pub struct Listing {
+    /// Config templates first, in order, then agent-made ones sorted by name.
+    pub usable: Vec<(String, Resolved)>,
+    pub incomplete: Vec<Incomplete>,
+}
+
+/// Lists the templates: the config's and, with `agent_templates` on, the pool's. A config template that fails its
+/// checks is left out and its reason logged; an agent-made one is listed as incomplete with its reason.
+pub fn list(conn: &Connect, m: &Manage) -> Result<Listing> {
+    let mut out = Listing::default();
+    for name in names(m) {
+        match resolve(conn, m, name) {
+            Ok(resolved) => out.usable.push((name.to_string(), resolved)),
+            Err(e) => tracing::warn!("template '{name}' is hidden: {e:#}"),
+        }
+    }
+    if !m.agent_templates {
+        return Ok(out);
+    }
+    let pool = disk_pool(conn, m)?;
+    let volumes = volume_names(&pool)?;
+    let store = PoolStore { conn, pool: &pool };
+    let all = assess_all(&store, &volumes, |name| m.templates.contains_key(name));
+    out.incomplete = all.incomplete;
+    for found in all.found {
+        match resolve_agent(conn, m, &pool, &found) {
+            Ok(resolved) => out.usable.push((found.name, resolved)),
+            Err(e) => out.incomplete.push(Incomplete {
+                name: found.name,
+                reason: format!("{e:#}"),
+            }),
+        }
+    }
+    out.incomplete.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// An agent-made template whose record and volumes passed `assess_one`. The volume names come from the template
+/// name through `volnames`; nothing the record says names a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub record: Record,
+    /// `tpl@<name>.qcow2` or `tpl@<name>.img`, whichever exists.
+    pub disk: String,
+    /// `tpl@<name>.vars`, for a captured UEFI template.
+    pub vars: Option<String>,
+}
+
+/// An agent-made template that cannot be used, with the reason `list_templates` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incomplete {
+    pub name: String,
+    pub reason: String,
+}
+
+/// The agent-made templates of a pool, sorted by name.
+#[derive(Debug, Default)]
+pub struct Assessed {
+    pub found: Vec<Found>,
+    pub incomplete: Vec<Incomplete>,
+}
+
+/// The template names that have a record volume among `volumes`, in order. A record volume whose name is no valid
+/// template name is left out, because no call can name it.
+fn record_names(volumes: &BTreeSet<String>) -> Vec<String> {
+    volumes
+        .iter()
+        .filter_map(|v| v.strip_prefix("tpl@")?.strip_suffix(".meta"))
+        .filter(|name| is_hostname(name))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Checks the record and the volumes of agent-made template `name` against the design's usability rule: the record
+/// reads and says `ready`, and the disk, and for a captured UEFI template the variables, exist. `volumes` are the
+/// names in the pool.
+///
+/// # Errors
+///
+/// Fails with the reason the template is not usable.
+fn assess_one(
+    store: &dyn RecordStore,
+    volumes: &BTreeSet<String>,
+    name: &str,
+) -> Result<Found, String> {
+    let meta = volnames::template_meta_name(name);
+    if !volumes.contains(&meta) {
+        return Err(format!("volume '{meta}' is missing"));
+    }
+    let bytes = store
+        .read(&meta)
+        .map_err(|e| format!("the record cannot be read: {e:#}"))?;
+    let record = record::decode(&bytes).map_err(|e| format!("{e:#}"))?;
+    if record.state == State::Building {
+        return Err("the record says building".into());
+    }
+    let qcow2 = volnames::template_qcow2_name(name);
+    let raw = volnames::template_raw_name(name);
+    let disk = match (volumes.contains(&qcow2), volumes.contains(&raw)) {
+        (true, false) => qcow2,
+        (false, true) => raw,
+        (true, true) => return Err(format!("both '{qcow2}' and '{raw}' exist")),
+        (false, false) => return Err(format!("the disk volume '{qcow2}' or '{raw}' is missing")),
+    };
+    let vars = (record.origin == Source::Captured && record.firmware == Firmware::Uefi)
+        .then(|| volnames::template_vars_name(name));
+    if let Some(vars) = &vars
+        && !volumes.contains(vars)
+    {
+        return Err(format!("the variables volume '{vars}' is missing"));
+    }
+    Ok(Found {
+        name: name.to_string(),
+        record,
+        disk,
+        vars,
+    })
+}
+
+/// Sorts every record in `volumes` into usable and incomplete. A name a config template also uses is incomplete, so
+/// the config template stays the one that name means.
+fn assess_all(
+    store: &dyn RecordStore,
+    volumes: &BTreeSet<String>,
+    in_config: impl Fn(&str) -> bool,
+) -> Assessed {
+    let mut out = Assessed::default();
+    for name in record_names(volumes) {
+        let verdict = if in_config(&name) {
+            Err("a config template has the same name".to_string())
+        } else {
+            assess_one(store, volumes, &name)
+        };
+        match verdict {
+            Ok(found) => out.found.push(found),
+            Err(reason) => out.incomplete.push(Incomplete { name, reason }),
+        }
+    }
+    out
+}
+
+/// What an agent-made template records, as a config template's fields: OS, firmware, Secure Boot mode, seed and
+/// hardware. `volume` is the disk's volume name.
+fn spec_of(record: &Record, volume: &str) -> Template {
+    Template {
+        volume: volume.to_string(),
+        os: record.os,
+        firmware: record.firmware,
+        secure_boot: record.secure_boot,
+        description: match record.origin {
+            Source::Captured => "captured from a VM".to_string(),
+            Source::Imported => "imported from an image".to_string(),
+        },
+        seed: Some(record.seed),
+        user_data: None,
+        memory_mib: record.memory_mib,
+        vcpus: record.vcpus,
+        tpm: record.tpm,
+        hibernate: record.hibernate,
+    }
 }
 
 /// Hardware a template records. A VM made from it takes these values unless the call says otherwise.
@@ -281,25 +559,24 @@ pub fn disk_capacity(requested_gib: Option<u64>, template_bytes: u64) -> u64 {
 }
 
 /// One template as `list_templates` shows it, with the number of VMs made from it.
-pub fn describe(
-    name: &str,
-    spec: &Template,
-    hw: &Hardware,
-    vms_using_it: usize,
-) -> serde_json::Value {
+pub fn describe(name: &str, t: &Resolved, vms_using_it: usize) -> serde_json::Value {
+    let spec = &t.spec;
     let uefi = spec.firmware == Firmware::Uefi;
     serde_json::json!({
         "name": name,
         "description": spec.description,
+        "origin": t.origin.as_str(),
+        "id": t.capture_id,
         "os": match spec.os { GuestOs::Linux => "linux", GuestOs::Windows => "windows" },
         "firmware": if uefi { "uefi" } else { "bios" },
         "secure_boot": uefi && spec.secure_boot == SecureBoot::On,
         "secure_boot_mode": if uefi { spec.secure_boot.as_str() } else { "off" },
-        "tpm": hw.tpm,
-        "hibernate": hw.hibernate,
-        "seed": spec.seed().as_str(),
-        "memory_mib": hw.memory_mib,
-        "vcpus": hw.vcpus,
+        "tpm": t.hardware.tpm,
+        "hibernate": t.hardware.hibernate,
+        "seed": t.seed.as_str(),
+        "memory_mib": t.hardware.memory_mib,
+        "vcpus": t.hardware.vcpus,
+        "space_bytes": t.space,
         "vms_using_it": vms_using_it,
     })
 }
@@ -597,35 +874,61 @@ mod tests {
         assert_eq!(disk_capacity(Some(1), 3 * GIB), 3 * GIB);
     }
 
+    /// A template as the resolver hands it over, without a disk behind it.
+    fn resolved(origin: Origin, capture_id: Option<&str>, spec: Template) -> Resolved {
+        Resolved {
+            origin,
+            capture_id: capture_id.map(str::to_string),
+            hardware: Hardware::of(&spec),
+            seed: spec.seed(),
+            spec,
+            path: "/pool/x".into(),
+            format: DiskFormat::Qcow2,
+            capacity: 0,
+            user_data: String::new(),
+            space: 5 << 30,
+        }
+    }
+
     #[test]
-    fn list_templates_shows_os_firmware_mode_tpm_memory_and_vcpus() {
+    fn list_templates_shows_origin_id_hardware_space_and_vms() {
         let t = tpl(
             "os = 'windows'\nfirmware = 'uefi'\nsecure_boot = 'setup'\ntpm = true\nmemory_mib = 4096\nvcpus = 4\n\
              description = 'Windows 11'",
         );
-        let v = describe("win", &t, &Hardware::of(&t), 2);
+        let v = describe("win", &resolved(Origin::Config, None, t), 2);
         assert_eq!(
             v,
             serde_json::json!({
                 "name": "win", "description": "Windows 11", "os": "windows", "firmware": "uefi",
                 "secure_boot": false, "secure_boot_mode": "setup", "tpm": true, "hibernate": false,
                 "seed": "none", "memory_mib": 4096, "vcpus": 4, "vms_using_it": 2,
+                "origin": "config", "id": null, "space_bytes": 5u64 << 30,
             })
         );
         // A template that records nothing shows null for memory and vCPUs, and a BIOS one has Secure Boot off.
-        let plain = tpl("");
-        let v = describe("p", &plain, &Hardware::of(&plain), 0);
+        let v = describe("p", &resolved(Origin::Config, None, tpl("")), 0);
         assert_eq!(v["firmware"], "bios");
         assert_eq!(v["secure_boot_mode"], "off");
         assert_eq!(v["memory_mib"], serde_json::Value::Null);
         assert_eq!(v["vcpus"], serde_json::Value::Null);
         assert_eq!(v["tpm"], false);
         assert_eq!(v["seed"], "nocloud");
-        let linux_without = tpl("seed = 'none'");
-        assert_eq!(
-            describe("n", &linux_without, &Hardware::of(&linux_without), 0)["seed"],
-            "none"
+        let v = describe(
+            "n",
+            &resolved(Origin::Config, None, tpl("seed = 'none'")),
+            0,
         );
+        assert_eq!(v["seed"], "none");
+        // An agent-made template shows how it was made and the ID of the capture or import.
+        let a = resolved(Origin::Agent(Source::Captured), Some("cap-7"), tpl(""));
+        let v = describe("c", &a, 1);
+        assert_eq!(
+            (v["origin"].as_str(), v["id"].as_str()),
+            (Some("captured"), Some("cap-7"))
+        );
+        let a = resolved(Origin::Agent(Source::Imported), Some("imp-2"), tpl(""));
+        assert_eq!(describe("i", &a, 0)["origin"], "imported");
     }
 
     #[test]
@@ -674,5 +977,289 @@ mod tests {
         made.add(Vol("tpm", log.clone()));
         made.keep();
         assert!(log.borrow().is_empty());
+    }
+
+    // ---- agent-made templates ----------------------------------------------------------------------------------
+
+    use crate::record::{self, DiskBus, Record, Source, State};
+    use std::collections::HashMap;
+
+    fn rec() -> Record {
+        Record {
+            origin: Source::Imported,
+            state: State::Ready,
+            capture_id: "cap-1".into(),
+            vm_uuid: None,
+            os: GuestOs::Linux,
+            machine: "pc-q35-9.2".into(),
+            disk_bus: DiskBus::Virtio,
+            firmware: Firmware::Bios,
+            firmware_code: None,
+            firmware_sha256: None,
+            secure_boot: SecureBoot::On,
+            tpm: false,
+            memory_mib: None,
+            vcpus: None,
+            seed: Seed::Nocloud,
+            hibernate: false,
+            created: 1,
+        }
+    }
+
+    fn captured_uefi() -> Record {
+        Record {
+            origin: Source::Captured,
+            firmware: Firmware::Uefi,
+            ..rec()
+        }
+    }
+
+    /// A pool in memory: the volume names it lists, and the bytes of those a record can be read from.
+    #[derive(Default)]
+    struct Pool {
+        volumes: BTreeSet<String>,
+        bytes: HashMap<String, Vec<u8>>,
+    }
+
+    impl Pool {
+        fn with(mut self, names: &[&str]) -> Self {
+            self.volumes.extend(names.iter().map(|n| n.to_string()));
+            self
+        }
+
+        fn record(mut self, template: &str, record: &Record) -> Self {
+            let bytes = record::encode(record).unwrap();
+            self.bytes.insert(format!("tpl@{template}.meta"), bytes);
+            self.with(&[&format!("tpl@{template}.meta")])
+        }
+
+        fn raw(mut self, template: &str, bytes: Vec<u8>) -> Self {
+            self.bytes.insert(format!("tpl@{template}.meta"), bytes);
+            self.with(&[&format!("tpl@{template}.meta")])
+        }
+    }
+
+    impl RecordStore for Pool {
+        fn write(&self, _: &str, _: &[u8]) -> Result<()> {
+            bail!("a test pool takes no writes")
+        }
+
+        fn read(&self, volume: &str) -> Result<Vec<u8>> {
+            self.bytes
+                .get(volume)
+                .cloned()
+                .ok_or_else(|| anyhow!("no volume {volume}"))
+        }
+    }
+
+    fn one(pool: &Pool, name: &str) -> Result<Found, String> {
+        assess_one(pool, &pool.volumes, name)
+    }
+
+    #[test]
+    fn a_ready_template_with_its_disk_is_usable_whatever_the_disk_format() {
+        for disk in ["tpl@a.qcow2", "tpl@a.img"] {
+            let pool = Pool::default().record("a", &rec()).with(&[disk]);
+            let found = one(&pool, "a").unwrap();
+            assert_eq!(found.disk, disk);
+            assert_eq!(found.vars, None);
+            assert_eq!(found.record, rec());
+        }
+    }
+
+    #[test]
+    fn a_building_record_is_incomplete_even_when_its_volumes_exist() {
+        let building = Record {
+            state: State::Building,
+            ..rec()
+        };
+        let pool = Pool::default()
+            .record("a", &building)
+            .with(&["tpl@a.qcow2"]);
+        let why = one(&pool, "a").unwrap_err();
+        assert!(why.contains("building"), "{why}");
+    }
+
+    #[test]
+    fn a_record_that_does_not_read_or_parse_is_incomplete() {
+        let mut flipped = record::encode(&rec()).unwrap();
+        let at = flipped.windows(7).position(|w| w == b"cap-1\",").unwrap();
+        flipped[at + 4] = b'2';
+        let cases = [
+            ("badsum", Pool::default().raw("badsum", flipped), "checksum"),
+            (
+                "junk",
+                Pool::default().raw("junk", vec![b'x'; record::RECORD_LEN]),
+                "parse",
+            ),
+            (
+                "short",
+                Pool::default().raw("short", vec![b' '; 100]),
+                "100 bytes",
+            ),
+            // The volume is listed but cannot be read.
+            (
+                "gone",
+                Pool::default().with(&["tpl@gone.meta"]),
+                "cannot be read",
+            ),
+        ];
+        for (name, pool, reason) in cases {
+            let pool = pool.with(&[&format!("tpl@{name}.qcow2")]);
+            let why = one(&pool, name).unwrap_err();
+            assert!(why.contains(reason), "{name}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_disk_must_exist_once() {
+        let pool = Pool::default().record("a", &rec());
+        let why = one(&pool, "a").unwrap_err();
+        assert!(
+            why.contains("tpl@a.qcow2") && why.contains("missing"),
+            "{why}"
+        );
+        // A volume that merely looks like the disk does not count.
+        let pool = pool.with(&["tpl@b.qcow2", "tpl@a.qcow2.bak", "a.qcow2"]);
+        assert!(one(&pool, "a").is_err());
+        let both = pool.with(&["tpl@a.qcow2", "tpl@a.img"]);
+        let why = one(&both, "a").unwrap_err();
+        assert!(why.contains("both"), "{why}");
+    }
+
+    #[test]
+    fn a_captured_uefi_template_needs_its_variables_and_nothing_else_does() {
+        let disk = ["tpl@a.qcow2"];
+        let pool = Pool::default().record("a", &captured_uefi()).with(&disk);
+        let why = one(&pool, "a").unwrap_err();
+        assert!(why.contains("tpl@a.vars"), "{why}");
+        let pool = pool.with(&["tpl@a.vars"]);
+        assert_eq!(one(&pool, "a").unwrap().vars.as_deref(), Some("tpl@a.vars"));
+        // An imported UEFI image, and a captured BIOS one, have no variables to keep.
+        for r in [
+            Record {
+                firmware: Firmware::Uefi,
+                ..rec()
+            },
+            Record {
+                origin: Source::Captured,
+                ..rec()
+            },
+        ] {
+            let pool = Pool::default().record("b", &r).with(&["tpl@b.qcow2"]);
+            assert_eq!(one(&pool, "b").unwrap().vars, None);
+        }
+    }
+
+    #[test]
+    fn what_a_record_says_about_volumes_is_data_and_never_a_name_to_open() {
+        let sly = Record {
+            capture_id: "tpl@other.qcow2".into(),
+            machine: "/etc/shadow".into(),
+            firmware_code: Some("tpl@other.vars".into()),
+            vm_uuid: Some("tpl@other.meta".into()),
+            ..captured_uefi()
+        };
+        let pool = Pool::default().record("a", &sly).with(&[
+            "tpl@a.qcow2",
+            "tpl@a.vars",
+            "tpl@other.qcow2",
+            "tpl@other.vars",
+        ]);
+        let found = one(&pool, "a").unwrap();
+        assert_eq!(
+            (found.disk.as_str(), found.vars.as_deref()),
+            ("tpl@a.qcow2", Some("tpl@a.vars"))
+        );
+        // The other template's volumes do not stand in for this one's.
+        let pool = Pool::default()
+            .record("a", &sly)
+            .with(&["tpl@other.qcow2", "tpl@other.vars"]);
+        assert!(one(&pool, "a").is_err());
+    }
+
+    #[test]
+    fn the_pool_sorts_into_usable_and_incomplete_by_name() {
+        let building = Record {
+            state: State::Building,
+            ..rec()
+        };
+        let pool = Pool::default()
+            .record("zeta", &rec())
+            .with(&["tpl@zeta.img"])
+            .record("alpha", &rec())
+            .with(&["tpl@alpha.qcow2"])
+            .record("busy", &building)
+            .raw("junk", vec![0; 3])
+            .record("nodisk", &rec())
+            // A disk without a record is not a template, and neither is a record with a bad name.
+            .with(&["tpl@lone.qcow2", "tpl@lone.vars", "vm.qcow2"])
+            .record("Bad_Name", &rec())
+            .record("-x", &rec());
+        let all = assess_all(&pool, &pool.volumes, |_| false);
+        let usable: Vec<&str> = all.found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(usable, ["alpha", "zeta"]);
+        let incomplete: Vec<&str> = all.incomplete.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(incomplete, ["busy", "junk", "nodisk"]);
+    }
+
+    #[test]
+    fn a_name_a_config_template_uses_is_incomplete_with_that_reason() {
+        let pool = Pool::default()
+            .record("debian13", &rec())
+            .with(&["tpl@debian13.qcow2"])
+            .record("mine", &rec())
+            .with(&["tpl@mine.qcow2"]);
+        let all = assess_all(&pool, &pool.volumes, |n| n == "debian13");
+        assert_eq!(all.found.len(), 1);
+        assert_eq!(all.found[0].name, "mine");
+        assert_eq!(all.incomplete.len(), 1);
+        assert_eq!(all.incomplete[0].name, "debian13");
+        assert!(
+            all.incomplete[0].reason.contains("config"),
+            "{:?}",
+            all.incomplete
+        );
+    }
+
+    #[test]
+    fn an_agent_template_is_described_as_a_config_template_would_be() {
+        let r = Record {
+            os: GuestOs::Windows,
+            seed: Seed::None,
+            secure_boot: SecureBoot::Setup,
+            tpm: true,
+            hibernate: true,
+            memory_mib: Some(4096),
+            vcpus: Some(4),
+            ..captured_uefi()
+        };
+        let t = spec_of(&r, "tpl@win.qcow2");
+        assert_eq!(t.volume, "tpl@win.qcow2");
+        assert_eq!(
+            (t.os, t.firmware, t.secure_boot),
+            (GuestOs::Windows, Firmware::Uefi, SecureBoot::Setup)
+        );
+        assert_eq!(t.seed(), Seed::None);
+        assert!(t.user_data.is_none());
+        assert_eq!(
+            Hardware::of(&t),
+            Hardware {
+                memory_mib: Some(4096),
+                vcpus: Some(4),
+                tpm: true,
+                hibernate: true
+            }
+        );
+        // The seed is the record's choice, not the operating system's default.
+        let t = spec_of(
+            &Record {
+                os: GuestOs::Windows,
+                seed: Seed::Nocloud,
+                ..rec()
+            },
+            "v",
+        );
+        assert_eq!(t.seed(), Seed::Nocloud);
     }
 }

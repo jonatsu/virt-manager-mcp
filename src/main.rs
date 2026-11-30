@@ -20,6 +20,7 @@ mod ocrfetch;
 mod pull;
 mod pulldir;
 mod push;
+mod record;
 mod seed;
 mod server;
 mod start;

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::consolelog::LogTarget;
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Contents of the TOML configuration file. Every field is optional; CLI flags
 /// override what is read from here.
@@ -138,7 +138,7 @@ impl Template {
 }
 
 /// Whether VMs made from a template get a NoCloud seed disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Seed {
     /// A seed disk gives the VM its own identity and the template's user data.
@@ -157,7 +157,7 @@ impl Seed {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuestOs {
     #[default]
@@ -165,7 +165,7 @@ pub enum GuestOs {
     Windows,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Firmware {
     #[default]
@@ -204,6 +204,12 @@ impl SecureBoot {
             "setup" => Some(Self::Setup),
             _ => None,
         }
+    }
+}
+
+impl Serialize for SecureBoot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
