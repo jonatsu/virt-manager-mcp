@@ -5,7 +5,7 @@
       "vm": "t-win11net"
     },
     "expect": {
-      "matches": "\"address\":\"192\\.168\\.122\\.\\d+\",\"prefix\":24\\}\\],\"mac\":\"[0-9a-f:]+\",\"name\":\"[^\"]+\",\"source\":\"lease\""
+      "matches": "\"address\":\"172\\.16\\.0\\.\\d+\",\"prefix\":24\\}\\],\"mac\":\"[0-9a-f:]+\",\"name\":\"[^\"]+\",\"source\":\"lease\""
     }
   },
   {

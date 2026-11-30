@@ -5,7 +5,7 @@
       "vm": "t-win11net"
     },
     "expect": {
-      "matches": "\"address\":\"192\\.168\\.122\\.\\d+\""
+      "matches": "\"address\":\"172\\.16\\.0\\.\\d+\""
     }
   },
   {
