@@ -70,6 +70,11 @@ off for `console-after-start.json`, and saves `t-u`. It also attaches the outsid
 `sweep` command, and logs root out of `ttyS0`. For the transfer cases it builds the share and pull directories in its
 log directory and checks what arrives in the pull directory.
 
+VMs the server created that exist before the run, such as the kept `t-win11net` or another session's VMs, count toward
+`manage.max_vms`. The script names them at the start and runs each case from copies of its config and case file whose
+`max_vms` values, and the `manage.max_vms = N` a refusal names, are raised by their count. While one of them runs,
+it skips `memory-cap.json` and names the VM, because that VM's memory counts toward the case's cap.
+
 Naming one case of a dependent pair, such as `jobs.json` and `jobs-reopen.json`, runs both. Logs go to a new
 directory under `/tmp`, which the script prints. At the end the script removes the `t-*` VMs and volumes it created
 and leaves `trial-deb13` running. It then prints a summary and exits 1 if a case failed.

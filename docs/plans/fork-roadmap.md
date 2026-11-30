@@ -32,16 +32,13 @@ flowchart LR
 
 Work runs in this order, top to bottom.
 
-1. **Make the test bed refuse to start beside owned VMs (fix 38).** Owned VMs that other sessions keep, such as
-   `t-win11net`, count toward `max_vms` in the test configs, so capped cases fail while they fill it. The next
-   template units add capped cases.
-2. **Give a Windows guest every vCPU (fix 42).** Every Windows VM the server creates runs on two CPUs today. The
+1. **Give a Windows guest every vCPU (fix 42).** Every Windows VM the server creates runs on two CPUs today. The
    change touches the XML of every new VM, so it needs a full test-bed run, Windows included.
-3. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
+2. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
    tool names and documentation.
-4. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
+3. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
    [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
-5. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
+4. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
 ### Waiting
 
@@ -183,10 +180,6 @@ the commit the design cites.
   same name once no VM holds it in a CD-ROM; the how-to guide says so. An agent that reaches the host only through
   MCP has no way to do that, and a tool that copies an ISO from `host_share_dirs` into an ISO directory would give it
   one. Low priority.
-- **38: Test bed refuses to start beside owned VMs.** `run-all.sh` lists the VMs that carry the server's owner element
-  before the first case. If any exist that the run did not create, it stops and names them, because they count toward
-  `manage.max_vms` in the test configs and make capped cases fail with misleading errors. `t-win11net`, kept for the
-  Windows network check, is the known case.
 - **41: A config change needs the whole proxy restarted.** The server reads its config only at start, so a template
   added to `[manage.templates]` stays hidden from `list_templates` until the process restarts. Behind an mcpproxy
   started with `--disable-management`, `mcpproxy upstream restart` is refused, and the only way to restart the
@@ -370,6 +363,11 @@ the commit the design cites.
   the same choice for a shut-off VM. libvirt on this host offers no RDP display, so RDP comes from the guest: the
   guest setup guide shows how to enable it in Windows through `exec` and in GNOME, and a test-bed check reaches port
   3389 at the address `vm_addresses` reports. Built after unit 9 of outcome 5 and released as 0.5.1.
+- **38: The test bed runs beside owned VMs.** VMs that carry the server's owner element before a run, such as the kept
+  `t-win11net` and other sessions' VMs, count toward `manage.max_vms`. `run-all.sh` names them at the start and runs
+  each case from copies of its config and case file whose `max_vms` values are raised by their count, so the capped
+  cases still check exact refusals; `memory-cap.json` is skipped while one of them runs. Refusing to start was the
+  first plan, but it would block every run while other sessions keep VMs.
 - **39: Delete keeps UEFI variables outside the pool.** `delete_vm` and expiry undefine with
   `VIR_DOMAIN_UNDEFINE_KEEP_NVRAM` when a VM's `<nvram>` names a file outside the pool directory, or no file, and the
   reply names it, as TPM state already worked. `uefi-vars-outside.json` deletes a UEFI VM whose variables file is in

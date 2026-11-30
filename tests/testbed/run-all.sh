@@ -84,8 +84,35 @@ RDP_ENABLED=
 RDP_CONFIG=
 PRE_VMS=
 PRE_VOLS=
+# The VMs carrying the server's owner element before the run: kept test-bed guests and other sessions' VMs. Each counts
+# toward manage.max_vms in every config, so run_case raises every cap, and the cap numbers the cases expect, by their
+# count.
+PRE_OWNED=
+PRE_OWNED_COUNT=0
 
 vsh() { virsh -q -c "${URI}" "$@"; }
+
+# Prints the VMs whose persistent definition carries the server's owner element, one per line.
+owned_vms() {
+  local vm
+  while read -r vm; do
+    [[ -n ${vm} && -n $(vsh metadata "${vm}" http://virtmanager-mcp/owner/1 --config 2> /dev/null) ]] && echo "${vm}"
+  done < <(vsh list --all --name)
+}
+
+# Copies config or case file $1 to $2 with each "max_vms = K" in it raised to K + PRE_OWNED_COUNT. That covers the
+# config key and the "manage.max_vms = K" a refusal names.
+raise_caps() { # src dst
+  awk -v n="${PRE_OWNED_COUNT}" '{
+    line = $0
+    out = ""
+    while (match(line, /max_vms = [0-9]+/)) {
+      out = out substr(line, 1, RSTART - 1) "max_vms = " (substr(line, RSTART + 10, RLENGTH - 10) + n)
+      line = substr(line, RSTART + RLENGTH)
+    }
+    print out line
+  }' "$1" > "$2"
+}
 
 skip_all() {
   echo "skipped: $1"
@@ -116,12 +143,21 @@ record() { # case status [reason]
   return 0
 }
 
-# Runs one case file under --check, logging to $WORK/logs/<case>.{out,err}. A relative config is in tests/testbed.
+# Runs one case file under --check, logging to $WORK/logs/<case>.{out,err}. A relative config is in tests/testbed. With
+# owned VMs from before the run, the case runs from copies whose caps raise_caps lifted.
 run_case() { # case config
-  local name=$1 config=$2
+  local name=$1 config=$2 calls=${TESTBED}/cases/$1.json
   [[ ${config} == /* ]] || config=${TESTBED}/${config}
   echo "== ${name}"
-  if python3 -I "${TESTBED}/mcp_call.py" --check "${TESTBED}/cases/${name}.json" -- \
+  if ((PRE_OWNED_COUNT > 0)); then
+    mkdir -p "${WORK}/raised"
+    if ! raise_caps "${config}" "${WORK}/raised/${name}.toml" || ! raise_caps "${calls}" "${WORK}/raised/${name}.json"; then
+      record "${name}" failed "could not raise the caps for the owned VMs from before the run"
+      return
+    fi
+    config=${WORK}/raised/${name}.toml calls=${WORK}/raised/${name}.json
+  fi
+  if python3 -I "${TESTBED}/mcp_call.py" --check "${calls}" -- \
     "${BIN}" --config "${config}" > "${WORK}/logs/${name}.out" 2> "${WORK}/logs/${name}.err"; then
     record "${name}" passed
   else
@@ -240,7 +276,7 @@ unit_templates_reset_uefi() {
 # Zero-filled ISOs in a directory under /var/tmp, which is on disk, not tmpfs like /tmp, and which the qemu user can
 # read, unlike the repository under the home directory: install, drivers and e1 are 1 MiB, and e2 to e4 are 2 to 4 MiB.
 # extra-isos reads the directory as ${iso} from vars.json and runs under config-templates.toml with that directory as
-# manage.iso_dirs and max_vms = 4, because the kept t-win11net counts toward max_vms. The case's guest check compares the
+# manage.iso_dirs and max_vms = 4; run_case adds the owned VMs from before the run. The case's guest check compares the
 # sizes of /dev/sr0 and /dev/sr1 with those of e1 and e3.
 unit_extra_isos() {
   local config=${WORK}/config-extra-isos.toml name avail
@@ -275,7 +311,7 @@ unit_extra_isos() {
 # definitions with virsh: both have suspend to disk on and suspend to memory off, and t-hu, which libvirt first
 # resolved by autoselection and the server then redefined, carries the explicit flash loader and variables template
 # and neither the `firmware` attribute nor `<firmware>` features. The second case deletes them. The case runs under
-# config-templates.toml with max_vms = 4, because the kept t-win11net counts toward max_vms.
+# config-templates.toml with max_vms = 4; run_case adds the owned VMs from before the run.
 unit_hibernate() {
   local config=${WORK}/config-hibernate.toml vm xml avail
   if ! sed 's/^max_vms = 3$/max_vms = 4/' "${TESTBED}/config-templates.toml" > "${config}" \
@@ -333,7 +369,7 @@ logged_vnc_port() {
 # display makes t-dv (VNC) and t-db (SPICE and VNC), starts them and leaves them running. This unit then reads each
 # VM's VNC port from the case's describe_vm reply and expects the RFB version banner from it; display-after changes
 # the displays of the shut-off VMs with set_display and deletes them. Both run under config-templates.toml with
-# max_vms = 6, because the kept t-win11net and the other session's cachyos-gnome count toward max_vms.
+# max_vms = 6; run_case adds the owned VMs from before the run.
 unit_display() {
   local config=${WORK}/config-display.toml avail vm port
   if ! sed 's/^max_vms = 3$/max_vms = 6/' "${TESTBED}/config-templates.toml" > "${config}" \
@@ -495,7 +531,7 @@ check_no_firmware_record() { # vm mode case
 # first start; the server's start adds the record, whose hash equals `sha256sum` of the code file, and t-uvg, from a
 # template, gets one too, and keeps it through a `reset_vm` of the running VM. t-uvv is started first with `virsh
 # start`, so the server's later start of it records nothing.
-# The case runs under config-templates.toml with max_vms = 4, because the kept t-win11net counts toward max_vms.
+# The case runs under config-templates.toml with max_vms = 4; run_case adds the owned VMs from before the run.
 unit_uefi_vars() {
   local config=${WORK}/config-uefi-vars.toml xml=${WORK}/t-uv.inactive.xml vm avail left
   if ! sed 's/^max_vms = 3$/max_vms = 4/' "${TESTBED}/config-templates.toml" > "${config}" \
@@ -626,7 +662,7 @@ tpm_gate_passes() {
 # the VM starts twice, and delete_vm leaves no volume. A t-tl.tpm made here with virsh makes create_vm refuse t-tl and
 # name it, and a create works once it is removed. When the gate fails, the refusal case runs instead: create_vm
 # succeeds, start_vm is refused with the AppArmor rule, and delete_vm removes the state. The case runs under
-# config-templates.toml with max_vms = 4, because the kept t-win11net counts toward max_vms.
+# config-templates.toml with max_vms = 4; run_case adds the owned VMs from before the run.
 unit_tpm() {
   local config=${WORK}/config-tpm.toml xml=${WORK}/t-tp.inactive.xml avail left reason name
   if ! sed 's/^max_vms = 3$/max_vms = 4/' "${TESTBED}/config-templates.toml" > "${config}" \
@@ -742,6 +778,15 @@ unit_manage_lock() {
 # config-templates.toml with every VM the server created capped at 768 MiB of memory together, so one 512 MiB VM
 # runs and a second waits.
 unit_memory_cap() {
+  # A running owned VM from before the run counts toward the 768 MiB cap, so the case's sums would not hold.
+  local vm running=()
+  while read -r vm; do
+    [[ -n ${vm} ]] && is_state "${vm}" running && running+=("${vm}")
+  done <<< "${PRE_OWNED}"
+  if ((${#running[@]} > 0)); then
+    record memory-cap skipped "owned VMs from before the run are running and count toward the cap: ${running[*]}"
+    return
+  fi
   sed -e 's/^max_memory_mib = 1024$/&\nmax_total_memory_mib = 768/' "${TESTBED}/config-templates.toml" \
     > "${WORK}/config-memory-cap.toml" || {
     record memory-cap failed "could not write config-memory-cap.toml"
@@ -1408,10 +1453,14 @@ main() {
   mkdir -p "${WORK}/logs"
   PRE_VMS=$(vsh list --all --name)
   PRE_VOLS=$(vsh vol-list "${POOL}" | awk '{print $1}')
+  PRE_OWNED=$(owned_vms)
+  [[ -n ${PRE_OWNED} ]] && PRE_OWNED_COUNT=$(wc -l <<< "${PRE_OWNED}")
   trap cleanup EXIT
   trap 'exit 130' INT TERM
   cd -- "${WORK}" || exit 1
   echo "logs: ${WORK}/logs"
+  ((PRE_OWNED_COUNT > 0)) \
+    && echo "owned VMs from before the run raise max_vms by ${PRE_OWNED_COUNT}: ${PRE_OWNED//$'\n'/ }"
   if [[ -n ${OCR_MODELS} ]]; then
     write_screen_config || rm -f -- "${WORK:?}/config-screen.toml"
   else
