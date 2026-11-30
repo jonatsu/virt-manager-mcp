@@ -56,5 +56,26 @@
         "qcow2 disk"
       ]
     }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idc3",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "uefi",
+      "disk_image": "${share}/cluster4k.qcow2",
+      "secure_boot": "off",
+      "tpm": true
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-idc3'",
+        "qcow2 disk",
+        "UEFI without Secure Boot",
+        "TPM"
+      ]
+    }
   }
 ]

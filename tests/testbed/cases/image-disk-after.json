@@ -71,5 +71,17 @@
         "t-idc2.qcow2"
       ]
     }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-idc3"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-idc3'",
+        "t-idc3.qcow2"
+      ]
+    }
   }
 ]

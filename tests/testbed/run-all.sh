@@ -1358,9 +1358,12 @@ readonly MIB=1048576
 # Builds the images the image cases use in ${SHARE}. debian13.qcow2 is a download of the template volume, which the
 # pool file's owner keeps the account from reading, and debian13.img is its raw conversion, which skips zero blocks.
 # sparse.img is a 4 GiB raw file with 1040 MiB of random data at its start and 1 MiB at 3 GiB. The large images stay
-# when they exist; the small refusal images and cluster2m.qcow2 are made again each run. cluster2m.qcow2 is a 1 GiB
-# qcow2 with 2 MiB clusters, whose first mebibyte past the header is zeros: a hole sent over it would leave the fresh
-# volume's own qcow2 metadata in place, so only a start sent as data copies it faithfully.
+# when they exist; the small refusal images, cluster2m.qcow2 and cluster4k.qcow2 are made again each run.
+# cluster2m.qcow2 is a 1 GiB qcow2 with 2 MiB clusters, whose first mebibyte past the header is zeros.
+# cluster4k.qcow2 is an 8 MiB qcow2 with 4 KiB clusters whose first MiB of the disk is written zeros, which sit in the
+# file from 20 KiB to 1 MiB. A fresh libvirt qcow2 volume keeps a few bytes of its own metadata at 64 KiB and 128 KiB,
+# and a hole leaves them there, so a hole sent over those zeros would show up as data in the guest's disk. Only a start
+# sent as data copies the image faithfully.
 build_share_images() {
   mkdir -p -- "${SHARE}" || return 1
   if [[ ! -s ${SHARE}/debian13.qcow2 || ! -s ${SHARE}/debian13.img ]]; then
@@ -1378,7 +1381,7 @@ build_share_images() {
   fi
   local small
   for small in backing.qcow2 datafile.qcow2 datafile.bin encrypted.qcow2 tiny.qcow2 big-virtual.qcow2 link-outside.img \
-    cluster2m.qcow2; do
+    cluster2m.qcow2 cluster4k.qcow2; do
     rm -f -- "${SHARE:?}/${small}"
   done
   qemu-img create -q -f qcow2 -b debian13.qcow2 -F qcow2 "${SHARE}/backing.qcow2" \
@@ -1389,6 +1392,8 @@ build_share_images() {
     && qemu-img create -q -f qcow2 "${SHARE}/big-virtual.qcow2" 11G \
     && qemu-img create -q -f qcow2 -o cluster_size=2M "${SHARE}/cluster2m.qcow2" 1G \
     && qemu-io -f qcow2 -c 'write -P 0x5a 8M 4M' -c 'write -P 0xa5 700M 2M' "${SHARE}/cluster2m.qcow2" > /dev/null \
+    && qemu-img create -q -f qcow2 -o cluster_size=4096 "${SHARE}/cluster4k.qcow2" 8M \
+    && qemu-io -f qcow2 -c 'write -P 0 0 1M' -c 'write -P 0x5a 6M 1M' "${SHARE}/cluster4k.qcow2" > /dev/null \
     && ln -s /etc/hostname "${SHARE}/link-outside.img"
 }
 
@@ -1456,9 +1461,9 @@ check_qcow2_import() { # volume source
 }
 
 # image-disk makes VMs with create_vm disk_image from the images build_share_images writes, under
-# config-agent-templates.toml with host_share_dirs set to ${SHARE}. The refusals and the cap, which is 1 GiB in the
-# second config, leave no volume in the pool. The boots follow, then the sparse raw import and the two qcow2 imports,
-# which this unit checks against their sources before image-disk-after boots the Debian qcow2 VM and deletes all three.
+# config-agent-templates.toml with host_share_dirs set to ${SHARE} and max_vms 4. The refusals and the cap, which is 1 GiB in the
+# second config, leave no volume in the pool. The boots follow, then the sparse raw import and the three qcow2 imports,
+# which this unit checks against their sources before image-disk-after boots the Debian qcow2 VM and deletes all four.
 # Afterwards the pool lists what it listed before.
 unit_image_disk() {
   local config=${WORK}/config-image-disk.toml cap_config=${WORK}/config-image-disk-cap.toml avail before after
@@ -1471,8 +1476,9 @@ unit_image_disk() {
     record image-disk failed "could not build the images in ${SHARE}"
     return
   fi
-  if ! sed "s|^host_share_dirs = \\[\\]\$|host_share_dirs = [\"${SHARE}\"]|" "${TESTBED}/config-agent-templates.toml" > "${config}" \
-    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${config}"; then
+  if ! sed -e "s|^host_share_dirs = \\[\\]\$|host_share_dirs = [\"${SHARE}\"]|" -e 's/^max_vms = 3$/max_vms = 4/' \
+    "${TESTBED}/config-agent-templates.toml" > "${config}" \
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${config}" || ! grep -qxF 'max_vms = 4' "${config}"; then
     record image-disk failed "could not write ${config}"
     return
   fi
@@ -1488,9 +1494,13 @@ unit_image_disk() {
   check_sparse_import
   check_qcow2_import t-idq.qcow2 debian13.qcow2
   check_qcow2_import t-idc2.qcow2 cluster2m.qcow2
+  check_qcow2_import t-idc3.qcow2 cluster4k.qcow2
   run_case image-disk-after "${config}"
+  # delete_vm removes the TPM state file without libvirt, so the pool lists it until it is rescanned.
+  vsh pool-refresh "${POOL}" > /dev/null || record image-disk-after failed "could not refresh the pool"
   after=$(pool_volumes)
-  [[ ${before} == "${after}" ]] || record image-disk-after failed "the pool lists other volumes than before the cases"
+  [[ ${before} == "${after}" ]] \
+    || record image-disk-after failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
   rm -f -- "${WORK:?}/vars.json"
 }
 
