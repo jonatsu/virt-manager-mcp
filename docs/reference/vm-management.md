@@ -302,10 +302,10 @@ The call refuses, with nothing changed, in these cases:
 - a live capture mark claims the VM, or a mark on it cannot be read;
 - the VM is a UEFI one without a `<vm>.vars` volume in the pool, without the firmware record that the server writes at
   the VM's first start, or whose firmware code file no longer has the recorded SHA-256;
-- the VM has a writable disk besides the boot disk, or a boot disk whose format in its definition differs from the
-  format libvirt reports for the volume, or a raw boot disk whose first 4 KiB begin with the qcow2 magic, because
-  libvirt would read such a disk as a qcow2 that names a backing file of the guest's choosing, or a boot disk outside
-  `manage.disk_pool` or above `manage.max_disk_gib`;
+- the VM has no writable disk, or a writable disk besides the boot disk, or a boot disk whose format in its definition
+  differs from the format libvirt reports for the volume, or a raw boot disk whose first 4 KiB begin with the qcow2
+  magic, because libvirt would read such a disk as a qcow2 that names a backing file of the guest's choosing, or a boot
+  disk outside `manage.disk_pool`, with a backing file outside it, or above `manage.max_disk_gib`;
 - the name is in use, `manage.max_templates` or `manage.max_template_gib` would be passed, counting the space of the
   imports and captures that run, or the copy does not fit the pool's free space for an ordinary user. The estimate is
   the boot disk's allocated size with its backing chain;

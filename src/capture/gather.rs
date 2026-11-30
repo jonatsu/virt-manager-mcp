@@ -9,6 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use virt::connect::Connect;
 use virt::domain::Domain;
+use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 use virt::stream::Stream;
 
@@ -234,21 +235,39 @@ pub fn boot_volume_name(
         DiskSource::Volume { pool, .. } => bail!(
             "the boot disk is a volume of the pool '{pool}', not of the disk pool '{pool_name}', so it is not captured"
         ),
-        DiskSource::Path(path) => {
-            let path = Path::new(path);
-            match (
-                path.parent(),
-                path.file_name().and_then(|n| n.to_str()),
-                pool_dir,
-            ) {
-                (Some(dir), Some(name), Some(pool)) if dir == pool => Ok(name.to_string()),
-                _ => bail!(
-                    "the boot disk {} is not a file directly in the disk pool '{pool_name}', so it is not captured",
-                    path.display()
-                ),
-            }
-        }
+        DiskSource::Path(path) => pool_file_name(Path::new(path), pool_dir).ok_or_else(|| {
+            anyhow!(
+                "the boot disk {path} is not a file directly in the disk pool '{pool_name}', so it is not captured"
+            )
+        }),
         DiskSource::None => bail!("the boot disk has no source"),
+    }
+}
+
+/// The name of the volume of the disk pool that the backing file `path` of a chain element is. The chain is read and
+/// sized, and a template made from the disk must not depend on a host file or another pool's volume.
+///
+/// # Errors
+///
+/// Fails for a path that is not a file directly in the pool's directory.
+pub fn chain_volume_name(path: &str, pool_name: &str, pool_dir: Option<&Path>) -> Result<String> {
+    pool_file_name(Path::new(path), pool_dir).ok_or_else(|| {
+        anyhow!(
+            "the boot disk's backing file {path} is not a file directly in the disk pool '{pool_name}', so the disk \
+             is not captured"
+        )
+    })
+}
+
+/// The name of the file `path` when it lies directly in `pool_dir`.
+fn pool_file_name(path: &Path, pool_dir: Option<&Path>) -> Option<String> {
+    match (
+        path.parent(),
+        path.file_name().and_then(|n| n.to_str()),
+        pool_dir,
+    ) {
+        (Some(dir), Some(name), Some(pool)) if dir == pool => Some(name.to_string()),
+        _ => None,
     }
 }
 
@@ -372,7 +391,13 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
                     volume_format: manage::volume_format(&vol_xml)?,
                     qcow2_magic,
                     capacity,
-                    allocated: chain_allocation(conn, &vol, &vol_xml)?,
+                    allocated: chain_allocation(
+                        &pool,
+                        &m.disk_pool,
+                        pool_dir.as_deref(),
+                        &vol,
+                        &vol_xml,
+                    )?,
                 });
                 boot_volume = Some(volume);
             }
@@ -417,15 +442,23 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
     })
 }
 
-/// The bytes allocated to `vol` and every volume of its backing chain, which a standalone copy may take at most.
-fn chain_allocation(conn: &Connect, vol: &StorageVol, xml: &str) -> Result<u64> {
+/// The bytes allocated to `vol` and every volume of its backing chain, which a standalone copy may take at most. Every
+/// element of the chain must be a volume of `pool`.
+fn chain_allocation(
+    pool: &StoragePool,
+    pool_name: &str,
+    pool_dir: Option<&Path>,
+    vol: &StorageVol,
+    xml: &str,
+) -> Result<u64> {
     let mut total = vol.get_info()?.allocation;
     let mut next = backing_path(xml)?;
     for _ in 0..MAX_CHAIN {
         let Some(path) = next else {
             return Ok(total);
         };
-        let backing = StorageVol::lookup_by_path(conn, &path).map_err(|e| {
+        let name = chain_volume_name(&path, pool_name, pool_dir)?;
+        let backing = StorageVol::lookup_by_name(pool, &name).map_err(|e| {
             anyhow!(
                 "cannot read the backing file {path} of the boot disk, so its size is unknown: {}",
                 e.message()
@@ -503,7 +536,8 @@ mod tests {
         // A CD-ROM drive is read-only whether or not its definition says so.
         let bare_cdrom = "<disk type='file' device='cdrom'><target dev='sdb' bus='sata'/></disk>";
         assert_eq!(parse(bare_cdrom, BIOS).writable_disks(), ["vda"]);
-        // A VM whose only disk is read-only has none, so `check` finds the boot disk not writable.
+        // A VM whose only disk is read-only has none, and `boot_disk` still names it, so `check` refuses a VM with
+        // no writable disk.
         let ro = "<domain><memory>1048576</memory><vcpu>1</vcpu><os><type machine='q35'>hvm</type></os><devices>\
              <disk type='file' device='disk'><driver type='raw'/><source file='/pool/a.img'/>\
              <target dev='vda' bus='virtio'/><readonly/></disk></devices></domain>";
@@ -646,6 +680,31 @@ mod tests {
         }
         assert!(boot_volume_name(&path("/var/lib/pool/t-x.qcow2"), "agent-vms", None).is_err());
         assert!(boot_volume_name(&DiskSource::None, "agent-vms", Some(&dir)).is_err());
+    }
+
+    #[test]
+    fn a_backing_file_of_the_chain_must_be_a_volume_of_the_disk_pool() {
+        let dir = PathBuf::from("/var/lib/pool");
+        assert_eq!(
+            chain_volume_name("/var/lib/pool/base.qcow2", "agent-vms", Some(&dir)).unwrap(),
+            "base.qcow2"
+        );
+        // The disk is in the pool, but its backing file is a host file or another pool's volume, which the capture
+        // would read and size, and a template must not depend on.
+        for outside in [
+            "/etc/shadow",
+            "/var/lib/other-pool/base.qcow2",
+            "/var/lib/pool/sub/base.qcow2",
+            "/var/lib/pool/../base.qcow2",
+        ] {
+            let err = chain_volume_name(outside, "agent-vms", Some(&dir)).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(outside) && msg.contains("'agent-vms'"),
+                "{outside}: {msg}"
+            );
+        }
+        assert!(chain_volume_name("/var/lib/pool/base.qcow2", "agent-vms", None).is_err());
     }
 
     #[test]

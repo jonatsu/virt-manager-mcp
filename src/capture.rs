@@ -406,9 +406,9 @@ pub fn not_owned(vm: &str) -> anyhow::Error {
 ///
 /// Fails, with nothing changed and a message that names the cause, when: libvirt is older than 10.10; the VM is not
 /// owned by this server; a live capture mark claims it; it is not shut off; it is UEFI without `<vm>.vars` or without
-/// a firmware record, or the code file changed; it has a second writable disk, a writable disk that is not the boot disk, or
-/// no boot disk; the boot disk's format differs between definition and volume, or a raw boot disk starts with the
-/// qcow2 magic; the name is no hostname, a config template's, or in use; or `manage.max_templates`,
+/// a firmware record, or the code file changed; it has a second writable disk, a writable disk that is not the boot
+/// disk, no writable disk at all, or no boot disk; the boot disk's format differs between definition and volume, or a
+/// raw boot disk starts with the qcow2 magic; the name is no hostname, a config template's, or in use; or `manage.max_templates`,
 /// `manage.max_disk_gib`, `manage.max_template_gib` or the free space would be passed. A live mark fails with `Captured`.
 pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     check_libvirt(facts.libvirt_version)?;
@@ -502,8 +502,9 @@ fn check_firmware(facts: &CaptureFacts, owner: &Owner) -> Result<Option<Firmware
 ///
 /// # Errors
 ///
-/// Fails for a second writable disk, for no boot disk, for a writable disk that is not the boot disk, for a format that differs between the definition and the
-/// volume, and for a raw disk that starts with the qcow2 magic.
+/// Fails for a second writable disk, for no boot disk, for no writable disk at all, for a writable disk that is not the
+/// boot disk, for a format that differs between the definition and the volume, and for a raw disk that starts with the
+/// qcow2 magic.
 fn check_disks(facts: &CaptureFacts) -> Result<&BootDisk> {
     let vm = &facts.vm;
     if facts.writable_disks.len() > 1 {
@@ -515,9 +516,16 @@ fn check_disks(facts: &CaptureFacts) -> Result<&BootDisk> {
     let Some(boot) = &facts.boot else {
         bail!("VM '{vm}' has no boot disk to capture");
     };
+    if facts.writable_disks.is_empty() {
+        bail!(
+            "VM '{vm}' has no writable disk; its boot disk {} is read-only, so it holds no system a template could \
+             carry",
+            boot.target
+        );
+    }
     // A copy of the boot disk drops any other writable disk's data, so a writable disk that is not the boot disk is
     // refused, as a second writable disk is.
-    if !facts.writable_disks.is_empty() && facts.writable_disks != [boot.target.clone()] {
+    if facts.writable_disks != [boot.target.clone()] {
         bail!(
             "VM '{vm}' has a writable disk ({}) that is not the boot disk {}, which is not writable; a copy of the \
              boot disk would drop that disk's data",
@@ -1288,13 +1296,23 @@ mod tests {
             msg.contains("boot disk vda") && msg.contains("vdb") && msg.contains("not writable"),
             "{msg}"
         );
-        // A VM whose only writable disk is the boot disk passes, and so does one with no writable disk at all.
+        // A VM whose only writable disk is the boot disk passes.
         check(&bios(), &config()).unwrap();
+    }
+
+    #[test]
+    fn a_vm_with_no_writable_disk_is_refused_because_its_boot_disk_is_a_read_only_one() {
+        // With every writable disk detached, the lowest-ordered `device='disk'` can be the read-only seed disk, and a
+        // copy of that is no system.
         let read_only = CaptureFacts {
             writable_disks: vec![],
             ..bios()
         };
-        check(&read_only, &config()).unwrap();
+        let msg = refusal(&read_only, &config());
+        assert!(
+            msg.contains("no writable disk") && msg.contains("vda"),
+            "{msg}"
+        );
     }
 
     #[test]
