@@ -1123,6 +1123,21 @@ The run's goal:
 - **Stop.** Stop and report when a step needs root, a design change, a decision above that the owner has not confirmed,
   or another VM or pool.
 
+Run rules for work that goes on while nobody watches:
+
+- Answer a question from this plan, the design and the roadmap first; a question they settle is answered.
+- Make reversible calls, and record each one below with its reason and how to undo it.
+- Park what only the owner can answer below, with the options and a recommendation, and take the next unit.
+- Run every command standalone, one build or test-bed run at a time, with `CARGO_BUILD_JOBS=4`.
+- Write the unit's row back in the commit after the unit lands. A release point prepares the release commit locally;
+  its tag and push wait for approval.
+
+Judgement calls and parked questions:
+
+- Unit 10: `resolve`, `has_source` and `names` take `&Manage`, not `&Config`, because the server instructions only have
+  `Manage`. `create_vm_from_template` resolves the template under the manage lock, so an unknown template is reported
+  after the name, size and network checks. Undo: resolve before the lock.
+
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
 | 1 Probes | `7820b5d` | [Build probes](../research/2026-11-24-custom-templates-build-probes.md): autoselection refuses a user `<nvram template>` (unit 21 uses the explicit form); autoselection also refuses `<suspend-to-disk>` (unit 5 waits for a decision); `vol-clone` gives a flat qcow2 but `vol-dumpxml` shows a stale `<backingStore>` until `pool-refresh` (unit 19); `<mtime>` moves and must be read after shut-off (unit 19); no volume can be cloned or created over an existing name, so revert and reset delete and recreate (units 23, 24); the FFI calls and the sparse upload work (units 7, 15, 19) | Read by the main session |
@@ -1134,7 +1149,7 @@ The run's goal:
 | 7 TPM state in the pool | `bcd9bab`, `9b7c5f8`, `89f81ea`, `cb35951` | Gate green, 516 tests; `tpm-gate.sh` passes on this host; `tpm` and `uefi-vars` cases pass, `tpm-refused` skips because the gate passes (checked once by simulating a root-owned state file); a guest given the pool volume sees a TPM 2.0 | `code-reviewer` (Sonnet): approve; its should-fix (undefine deleted a TPM file outside the pool) and four nits fixed in `89f81ea` and `cb35951` |
 | 8 Firmware record in the owner element | `6132091`, `d630fa2`, `f614bb8`, `15549f3`, `e7824ba` | Gate green, 532 tests; the first start records `firmware_code` and a `firmware_sha256` equal to `sha256sum` of the code file; `uefi-vars`, `hibernate`, `templates-reset-uefi` and `tpm` pass (18 passed, `tpm-refused` skipped), including a reset of a running recorded VM that keeps its record | `code-reviewer` (Sonnet): request changes; the blocking finding (a reset of a running VM dropped the record) and the should-fix findings (no `can_manage` check, a stale redefine) fixed in `d630fa2`, `f614bb8`, `15549f3` |
 | 9 Capture mark, capture lock and refusals | `498fb23`, `bb793d8`, `91c91d7`, `68fc45f`, `2d6bd46` | Gate green, 576 tests; a hand-written live mark refused every changing call and the expiry sweep and left the definition unchanged, a stale mark was cleared, an unreadable one refused; `manage-lock` passes, and the capped cases pass with `max_vms` raised in scratch copies, because the kept owned VMs `t-win11net` and `cachyos-gnome` fill the cap (follow-up 38) | `code-reviewer` (Sonnet, not Opus, under the safeguard rule): no deadlock or coverage hole; its should-fix findings (start and stop of unowned VMs took the lock, expiry counted a deleted VM as failed) and two nits fixed in `bb793d8`, `91c91d7`, `68fc45f` |
-| 10 Resolver and `agent_templates` |  |  |  |
+| 10 Resolver and `agent_templates` | `3b91929` | Gate green, 592 tests, also on Rust 1.94; `templates-create`, `templates-reset`, `templates-reset-missing`, `agent-templates-gating` and `agent-templates-gating-config` pass | Self-review by the main session; the worker wrote the tests first |
 | 11 Config templates: hardware |  |  |  |
 | 12 Config templates: seed and raw disks |  |  |  |
 | 13 Template records and the pool resolver |  |  |  |
