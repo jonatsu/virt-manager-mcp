@@ -43,6 +43,10 @@ Notable changes for people who run the server and for the agents that use it, ne
 - `limits.max_disk_image_gib`, 8 by default, caps the data a `disk_image` may carry, and the image's virtual size must
   fit `manage.max_disk_gib`. A larger image is refused.
 
+- `create_vm` has a new parameter `disk_bus`: `virtio` (the default), `sata` or `usb` for the system disk, imported or
+  new. A USB disk is removable. A SATA disk takes one of the six SATA ports with the CD-ROM drives, and `create_vm`
+  refuses a VM that needs a seventh.
+
 ### Fixed
 
 - A Windows VM the server creates uses every vCPU it is given. New VMs present their vCPUs as the cores of one

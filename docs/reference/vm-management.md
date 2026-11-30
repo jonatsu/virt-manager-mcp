@@ -37,7 +37,7 @@ VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VM
 Every VM gets a q35 machine with the host's CPU model, its vCPUs as the cores of one socket, and these devices:
 
 - a system disk, which is a new qcow2 volume `<name>.qcow2` in `disk_pool` or a copy of an image
-  ([below](#boot-from-a-disk-image)), on the virtio bus;
+  ([below](#boot-from-a-disk-image)), on the virtio bus unless `disk_bus` says otherwise;
 - a SATA CD-ROM that the VM boots from after the disk;
 - a virtio network interface, the guest agent channel and a serial console;
 - a display, SPICE by default;
@@ -56,7 +56,8 @@ crashed event. Linux and Windows guests differ in three places:
 ### CD-ROMs
 
 The driver ISO and each extra ISO are read-only SATA CD-ROMs after the install drive. The install drive is the only
-CD-ROM the VM boots from. The q35 SATA controller has six ports, one per CD-ROM or SATA disk.
+CD-ROM the VM boots from. The q35 SATA controller has six ports, one per CD-ROM or SATA disk. A system disk with
+`disk_bus: "sata"` uses one of them, and `create_vm` refuses a VM that would need a seventh.
 
 ### Boot from a disk image
 
@@ -83,7 +84,9 @@ volume back from libvirt, and deletes it and fails when libvirt shows a backing 
 step deletes the volume.
 
 `limits.max_disk_image_gib`, 8 by default, caps the data in the image, which keeps the copy within a client's call
-timeout. A larger image is refused.
+timeout. A larger image is refused. `disk_bus` puts the system disk, imported or new, on `virtio` (the default),
+`sata` or `usb`. SATA suits an installer or an image whose guest has no virtio driver. A USB disk is attached as
+removable, as a flashed stick is.
 
 ### Firmware and Secure Boot
 

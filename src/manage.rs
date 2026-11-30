@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -621,6 +622,8 @@ pub struct NewVm {
     pub memory_mib: u64,
     /// The system disk: a new empty one, or a copy of an image.
     pub disk: NewDisk,
+    /// The bus the system disk sits on.
+    pub disk_bus: DiskBus,
     pub uefi: bool,
     pub tpm: bool,
     /// Only a UEFI VM may have it off or in setup mode.
@@ -654,10 +657,11 @@ pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
     }
     check_secure_boot(vm.uefi, vm.secure_boot)?;
     check_extra_isos(&vm.extra_isos)?;
-    // The installer drive is always there, empty without an ISO.
-    check_sata_ports(
+    check_create_sata(
         &vm.name,
-        1 + usize::from(vm.driver_iso.is_some()) + vm.extra_isos.len(),
+        vm.disk_bus,
+        vm.driver_iso.is_some(),
+        vm.extra_isos.len(),
     )?;
     let paths = CreatePaths {
         iso: vm
@@ -801,6 +805,7 @@ fn define_vm(
         Disk::System {
             path: &disk,
             format: boot.format,
+            bus: vm.disk_bus,
         },
         paths.iso.as_deref(),
         paths.driver_iso.as_deref(),
@@ -849,6 +854,12 @@ fn define_vm(
         },
         if vm.tpm { ", TPM" } else { "" },
     );
+    if vm.disk_bus != DiskBus::Virtio {
+        msg.push_str(&format!(
+            "; the system disk is on the {} bus",
+            vm.disk_bus.as_str()
+        ));
+    }
     if let Some(n) = &paths.network {
         msg.push_str(&format!("; network '{n}'"));
     }
@@ -3214,9 +3225,35 @@ enum Disk<'a> {
     ReadOnlyRaw(&'a str),
     /// A SATA CD-ROM, empty when `None`.
     Cdrom(Option<&'a Path>),
-    /// A writable disk of a new VM on the virtio bus in `format`, pinned in the XML: the system disk `create_vm`
-    /// makes.
-    System { path: &'a str, format: DiskFormat },
+    /// A writable disk of a new VM in `format`, pinned in the XML, on `bus`: the system disk `create_vm` makes.
+    System {
+        path: &'a str,
+        format: DiskFormat,
+        bus: DiskBus,
+    },
+}
+
+/// The bus a new VM's system disk sits on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskBus {
+    /// virtio-blk, the default.
+    #[default]
+    Virtio,
+    /// A port of the SATA controller, which a Windows installer reads without a driver.
+    Sata,
+    /// A removable USB disk, as a flashed stick is.
+    Usb,
+}
+
+impl DiskBus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Virtio => "virtio",
+            Self::Sata => "sata",
+            Self::Usb => "usb",
+        }
+    }
 }
 
 /// Where a new VM's system disk comes from.
@@ -3314,16 +3351,25 @@ fn disk_xml(disks: &[Disk<'_>]) -> Vec<String> {
                     esc(path)
                 )
             }
-            Disk::System { path, format } => {
-                let dev = format!("vd{}", char::from(virtio));
-                virtio += 1;
+            Disk::System { path, format, bus } => {
+                // The virtio disks have their own letters; SATA and USB disks take `sd` letters from the counter
+                // the CD-ROM drives use.
+                let dev = if *bus == DiskBus::Virtio {
+                    virtio += 1;
+                    format!("vd{}", char::from(virtio - 1))
+                } else {
+                    sata += 1;
+                    format!("sd{}", char::from(sata - 1))
+                };
+                let removable = if *bus == DiskBus::Usb { " removable='on'" } else { "" };
                 let boot = if disk_boot { "" } else { "<boot order='1'/>" };
                 disk_boot = true;
                 format!(
                     "<disk type='file' device='disk'><driver name='qemu' type='{}' discard='unmap'/>\
-                     <source file='{}'/><target dev='{dev}' bus='virtio'/>{boot}</disk>",
+                     <source file='{}'/><target dev='{dev}' bus='{}'{removable}/>{boot}</disk>",
                     format.as_str(),
                     esc(path),
+                    bus.as_str()
                 )
             }
             Disk::Cdrom(iso) => {
@@ -3391,6 +3437,16 @@ fn check_sata_ports(name: &str, devices: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Refuses a `create_vm` whose SATA devices would pass the controller's ports: the installer drive, the driver ISO, the
+/// extra ISOs and a system disk on the SATA bus.
+fn check_create_sata(name: &str, bus: DiskBus, driver_iso: bool, extra_isos: usize) -> Result<()> {
+    // The installer drive is always there, empty without an ISO.
+    check_sata_ports(
+        name,
+        1 + usize::from(driver_iso) + extra_isos + usize::from(bus == DiskBus::Sata),
+    )
 }
 
 /// The XML of the volume a `disk_image` is uploaded into: the probed format, exactly the image's virtual size, and no
@@ -6849,28 +6905,104 @@ mod tests {
     }
 
     #[test]
-    fn the_system_disk_pins_its_format() {
-        for format in [DiskFormat::Qcow2, DiskFormat::Raw] {
+    fn the_system_disk_pins_its_format_and_takes_the_bus_asked_for() {
+        // (format, bus, target, removable)
+        let table = [
+            (DiskFormat::Qcow2, DiskBus::Virtio, "vda", None),
+            (DiskFormat::Raw, DiskBus::Virtio, "vda", None),
+            (DiskFormat::Qcow2, DiskBus::Sata, "sda", None),
+            (DiskFormat::Raw, DiskBus::Sata, "sda", None),
+            (DiskFormat::Qcow2, DiskBus::Usb, "sda", Some("on")),
+            (DiskFormat::Raw, DiskBus::Usb, "sda", Some("on")),
+        ];
+        for (format, bus, target, removable) in table {
             let xml = domain_xml(&spec(create_disks(
                 Disk::System {
                     path: "/pool/t.img",
                     format,
+                    bus,
                 },
                 None,
                 None,
                 &[],
             )));
+            let disks = system_disks(&xml);
             let want = (
-                "vda".to_string(),
-                "virtio".to_string(),
+                target.to_string(),
+                bus.as_str().to_string(),
                 format.as_str().to_string(),
-                None,
+                removable.map(str::to_string),
                 Some("1".to_string()),
             );
-            assert_eq!(system_disks(&xml), [want], "{format:?}: {xml}");
+            assert_eq!(disks, [want], "{format:?} on {bus:?}: {xml}");
             let parsed = parse_disks(&xml).unwrap();
             assert_eq!(parsed[0].file.as_deref(), Some("/pool/t.img"));
         }
+    }
+
+    #[test]
+    fn a_sata_or_usb_system_disk_and_the_cdroms_count_sd_letters_from_one_counter() {
+        for bus in [DiskBus::Sata, DiskBus::Usb] {
+            let xml = domain_xml(&spec(create_disks(
+                Disk::System {
+                    path: "/pool/t.img",
+                    format: DiskFormat::Raw,
+                    bus,
+                },
+                Some(Path::new("/isos/install.iso")),
+                Some(Path::new("/isos/drivers.iso")),
+                &[PathBuf::from("/isos/x1.iso")],
+            )));
+            let layout: Vec<_> = parse_disks(&xml)
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.target, d.bus, d.device))
+                .collect();
+            let b = bus.as_str().to_string();
+            assert_eq!(
+                layout,
+                [
+                    ("sda".to_string(), b, "disk".to_string()),
+                    ("sdb".to_string(), "sata".to_string(), "cdrom".to_string()),
+                    ("sdc".to_string(), "sata".to_string(), "cdrom".to_string()),
+                    ("sdd".to_string(), "sata".to_string(), "cdrom".to_string()),
+                ],
+                "{bus:?}"
+            );
+        }
+        // A virtio disk keeps the vd letters and leaves the sd letters to the drives.
+        let xml = domain_xml(&spec(create_disks(
+            Disk::System {
+                path: "/pool/t.img",
+                format: DiskFormat::Raw,
+                bus: DiskBus::Virtio,
+            },
+            None,
+            None,
+            &[],
+        )));
+        let targets: Vec<_> = parse_disks(&xml)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.target)
+            .collect();
+        assert_eq!(targets, ["vda", "sda"]);
+    }
+
+    #[test]
+    fn a_system_disk_on_sata_takes_one_of_the_six_ports_and_a_seventh_device_is_refused() {
+        // The installer drive, the driver ISO and four extras fill six ports without a SATA system disk.
+        check_create_sata("t-x", DiskBus::Virtio, true, 4).unwrap();
+        check_create_sata("t-x", DiskBus::Usb, true, 4).unwrap();
+        check_create_sata("t-x", DiskBus::Sata, true, 3).unwrap();
+        check_create_sata("t-x", DiskBus::Sata, false, 4).unwrap();
+        let err = check_create_sata("t-x", DiskBus::Sata, true, 4)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("t-x") && err.contains('7') && err.contains("SATA") && err.contains('6'),
+            "{err}"
+        );
     }
 
     #[test]

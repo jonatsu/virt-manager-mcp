@@ -150,6 +150,145 @@
     "tool": "__time__"
   },
   {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-id3",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 1024,
+      "firmware": "bios",
+      "disk_image": "${share}/debian13.img",
+      "disk_bus": "sata"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-id3'",
+        "copied from",
+        "raw disk"
+      ]
+    }
+  },
+  {
     "tool": "__time__"
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-id3",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-id3': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-id3",
+      "command": "lsblk -ndo NAME,TRAN /dev/sda"
+    },
+    "expect": {
+      "contains": [
+        "sda sata",
+        "\"exit_code\":0"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-id3",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-id3' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-id3"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-id3'",
+        "t-id3.img"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-id4",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/debian13.img",
+      "disk_bus": "usb"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-id4'",
+        "usb bus"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-id4"
+    },
+    "expect": {
+      "matches": "\"bus\": \"usb\",\\s+\"device\": \"disk\",\\s+\"in_disk_pool\": true,\\s+\"source\": \"[^\"]*t-id4\\.img\""
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-id4"
+    },
+    "expect": {
+      "contains": "deleted VM 't-id4'"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-id5",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "disk_gib": 1,
+      "firmware": "bios",
+      "disk_bus": "sata"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-id5'",
+        "sata bus"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-id5"
+    },
+    "expect": {
+      "matches": "\"bus\": \"sata\",\\s+\"device\": \"disk\",\\s+\"in_disk_pool\": true,\\s+\"source\": \"[^\"]*t-id5\\.qcow2\""
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-id5"
+    },
+    "expect": {
+      "contains": "deleted VM 't-id5'"
+    }
   }
 ]

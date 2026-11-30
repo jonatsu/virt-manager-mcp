@@ -29,6 +29,7 @@ use crate::graphics::DisplayKind;
 use crate::guestpath::GuestPath;
 use crate::hypervisor::{self, Hypervisor};
 use crate::image::ForcedFormat;
+use crate::manage::DiskBus;
 use crate::start::Starting;
 use crate::templates;
 use crate::{
@@ -543,6 +544,10 @@ pub struct CreateVmParams {
     /// With `disk_image`: `"raw"` treats the file as a raw image and refuses one that starts with the qcow2 magic.
     /// Leave it out to let the server read the format from the file.
     pub format: Option<ForcedFormat>,
+    /// The bus of the system disk, imported or new: `"virtio"` (default), `"sata"`, which a Windows installer reads
+    /// without a driver, or `"usb"`, a removable USB disk. A SATA disk uses one of the 6 SATA ports.
+    #[serde(default)]
+    pub disk_bus: DiskBus,
     /// Default uefi.
     #[serde(default)]
     pub firmware: Firmware,
@@ -1966,7 +1971,7 @@ impl VirtServer {
         ),
         description = "Create a new VM (shut off; start it with start_vm). It gets a new empty qcow2 system disk of \
         disk_gib, or, with disk_image, a sparse copy of a raw or qcow2 image from the host's share directories that goes \
-        with the VM, an empty \
+        with the VM (disk_bus puts the disk on virtio, sata or usb), an empty \
         or ISO-loaded SATA CD-ROM it boots from after the disk (driver_iso and up to 4 extra_isos add more), a virtio NIC, the QEMU guest agent channel, a serial \
         console and a SPICE display (display: \"vnc\" or \"both\" gives a VNC display on 127.0.0.1 instead or as well). \
         The guest agent must still be installed inside the guest. The copy of a disk_image runs inside the call. \
@@ -1985,6 +1990,7 @@ impl VirtServer {
                     vcpus: p.vcpus,
                     memory_mib: p.memory_mib,
                     disk: manage::disk_source(p.disk_gib, p.disk_image, p.format)?,
+                    disk_bus: p.disk_bus,
                     uefi: p.firmware == Firmware::Uefi,
                     tpm: p.tpm,
                     secure_boot: p.secure_boot,
@@ -3082,7 +3088,7 @@ mod tests {
     }
 
     #[test]
-    fn create_vm_takes_a_disk_size_or_an_image() {
+    fn create_vm_takes_a_disk_size_or_an_image_and_a_bus() {
         let base = |extra: Value| {
             let mut params = json!({ "name": "t-x", "os": "linux", "vcpus": 1, "memory_mib": 512 });
             params
@@ -3096,11 +3102,23 @@ mod tests {
             (sized.disk_gib, sized.disk_image.as_deref()),
             (Some(4), None)
         );
+        assert_eq!(sized.disk_bus, DiskBus::Virtio);
         assert!(sized.format.is_none());
-        let imaged = base(json!({ "disk_image": "/share/a.img", "format": "raw" })).unwrap();
+        let imaged =
+            base(json!({ "disk_image": "/share/a.img", "format": "raw", "disk_bus": "sata" }))
+                .unwrap();
         assert_eq!(imaged.disk_image.as_deref(), Some("/share/a.img"));
         assert_eq!(imaged.format, Some(ForcedFormat::Raw));
+        assert_eq!(imaged.disk_bus, DiskBus::Sata);
+        assert_eq!(
+            base(json!({ "disk_gib": 4, "disk_bus": "usb" }))
+                .unwrap()
+                .disk_bus,
+            DiskBus::Usb
+        );
         for bad in [
+            json!({ "disk_gib": 4, "disk_bus": "ide" }),
+            json!({ "disk_gib": 4, "disk_bus": "SATA" }),
             json!({ "disk_image": "/share/a.img", "format": "qcow2" }),
             json!({ "disk_image": "/share/a.img", "format": "vmdk" }),
             json!({ "disk_gib": 4, "image": "/share/a.img" }),
@@ -3110,7 +3128,7 @@ mod tests {
         // Neither field is required by the schema: manage::disk_source refuses a call with both or neither.
         let schema = serde_json::to_value(schemars::schema_for!(CreateVmParams)).unwrap();
         let required = schema["required"].as_array().unwrap();
-        for name in ["disk_gib", "disk_image", "format"] {
+        for name in ["disk_gib", "disk_image", "format", "disk_bus"] {
             assert!(!required.iter().any(|r| r == name), "{name} is required");
         }
         assert_eq!(

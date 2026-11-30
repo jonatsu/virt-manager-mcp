@@ -207,6 +207,21 @@
     }
   },
   {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/tiny.qcow2",
+      "disk_bus": "ide"
+    },
+    "expect": {
+      "error": true
+    }
+  },
+  {
     "tool": "list_vms",
     "args": {},
     "expect": {
