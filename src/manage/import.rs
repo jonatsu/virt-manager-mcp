@@ -195,6 +195,24 @@ pub(crate) fn check_name_free(
     Ok(())
 }
 
+/// Refuses a disk whose virtual size is above `manage.max_disk_gib`, which no VM made from the template could have
+/// under the current config. An import and a capture share it. `whose` names the disk in the message, such as "the
+/// image's".
+///
+/// # Errors
+///
+/// Fails, with the numbers, when `virtual_size` is above the cap.
+pub(crate) fn check_virtual_size(m: &Manage, virtual_size: u64, whose: &str) -> Result<()> {
+    if virtual_size > m.max_disk_gib.saturating_mul(GIB) {
+        bail!(
+            "{whose} virtual size is {} GiB, above manage.max_disk_gib = {}",
+            image::gib_text(virtual_size),
+            m.max_disk_gib
+        );
+    }
+    Ok(())
+}
+
 /// Refuses another template when the pool holds `manage.max_templates` already. Every template with a volume counts,
 /// a half-built one and one with no record included.
 ///
@@ -289,13 +307,7 @@ fn plan_import(
     check_name_free(config, &facts.template_volumes, name)?;
     let used = usage_of(&facts.template_volumes);
     check_template_count(m, &used)?;
-    if size.virtual_size > m.max_disk_gib.saturating_mul(GIB) {
-        bail!(
-            "the image's virtual size is {} GiB, above manage.max_disk_gib = {}",
-            image::gib_text(size.virtual_size),
-            m.max_disk_gib
-        );
-    }
+    check_virtual_size(m, size.virtual_size, "the image's")?;
     // What the upload may send: the data the check found, and the start of a qcow2 image that goes as data whatever
     // it holds.
     let send = size.data_len.saturating_add(size.dense);

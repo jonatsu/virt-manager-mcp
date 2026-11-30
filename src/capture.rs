@@ -23,7 +23,7 @@ use crate::image;
 use crate::manage::Owner;
 use crate::manage::import::{
     PoolFacts, check_name_free, check_pool_free, check_template_count, check_template_name,
-    check_template_space, usage_of,
+    check_template_space, check_virtual_size, usage_of,
 };
 use crate::tpm;
 
@@ -243,6 +243,8 @@ pub struct BootDisk {
     pub volume_format: String,
     /// Whether the first 4 KiB of the disk begin with the qcow2 magic. Read only for a raw disk; false for any other.
     pub qcow2_magic: bool,
+    /// The volume's capacity in bytes, which a VM made from the template gets as its disk's virtual size.
+    pub capacity: u64,
     /// The bytes allocated to the volume and every volume of its backing chain, which is what a standalone copy may
     /// take at most.
     pub allocated: u64,
@@ -299,18 +301,18 @@ pub struct Plan {
     /// The boot disk's target.
     pub boot_target: String,
     /// The bytes the copy may take at most: the boot disk's allocation with its chain. The caps and the free space were
-    /// checked against it.
+    /// checked against it. It leaves out the `<vm>.vars` copy, about 0.5 MiB.
     pub space: u64,
     /// The firmware record of a UEFI VM, from the owner element and never from a fresh match; `None` for BIOS.
     pub firmware: Option<FirmwareRecord>,
 }
 
-/// Refuses a libvirt older than 10.10, whose volumes take no `templateFormat`.
+/// Refuses a libvirt older than 10.10, the oldest the server's templates support.
 fn check_libvirt(version: u32) -> Result<()> {
     if version < tpm::MIN_LIBVIRT {
         bail!(
-            "capturing a VM needs libvirt 10.10 or later, for the variables template a VM from the template starts \
-             with; this host runs {}",
+            "capturing a VM needs libvirt 10.10 or later, the oldest release that the templates the server makes \
+             support; this host runs {}",
             tpm::version_text(version)
         );
     }
@@ -323,10 +325,10 @@ fn check_libvirt(version: u32) -> Result<()> {
 ///
 /// Fails, with nothing changed and a message that names the cause, when: libvirt is older than 10.10; the VM is not
 /// owned by this server; a live capture mark claims it; it is not shut off; it is UEFI without `<vm>.vars` or without
-/// a firmware record, or the code file changed; it has a second writable disk or no boot disk; the boot disk's format
-/// differs between definition and volume, or a raw boot disk starts with the qcow2 magic; the name is no hostname, a
-/// config template's, or in use; or `manage.max_templates`, `manage.max_template_gib` or the free space would be
-/// passed. A live mark fails with `Captured`.
+/// a firmware record, or the code file changed; it has a second writable disk, a writable disk that is not the boot disk, or
+/// no boot disk; the boot disk's format differs between definition and volume, or a raw boot disk starts with the
+/// qcow2 magic; the name is no hostname, a config template's, or in use; or `manage.max_templates`,
+/// `manage.max_disk_gib`, `manage.max_template_gib` or the free space would be passed. A live mark fails with `Captured`.
 #[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     check_libvirt(facts.libvirt_version)?;
@@ -365,6 +367,7 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     }
     let used = usage_of(&facts.pool.template_volumes);
     check_template_count(m, &used)?;
+    check_virtual_size(m, boot.capacity, "the boot disk's")?;
     let holds = format!(
         "the boot disk, with its backing chain, holds {} GiB",
         image::gib_text(boot.allocated)
@@ -422,7 +425,7 @@ fn check_firmware(facts: &CaptureFacts, owner: &Owner) -> Result<Option<Firmware
 ///
 /// # Errors
 ///
-/// Fails for a second writable disk, for no boot disk, for a format that differs between the definition and the
+/// Fails for a second writable disk, for no boot disk, for a writable disk that is not the boot disk, for a format that differs between the definition and the
 /// volume, and for a raw disk that starts with the qcow2 magic.
 fn check_disks(facts: &CaptureFacts) -> Result<&BootDisk> {
     let vm = &facts.vm;
@@ -435,6 +438,16 @@ fn check_disks(facts: &CaptureFacts) -> Result<&BootDisk> {
     let Some(boot) = &facts.boot else {
         bail!("VM '{vm}' has no boot disk to capture");
     };
+    // A copy of the boot disk drops any other writable disk's data, so a writable disk that is not the boot disk is
+    // refused, as a second writable disk is.
+    if !facts.writable_disks.is_empty() && facts.writable_disks != [boot.target.clone()] {
+        bail!(
+            "VM '{vm}' has a writable disk ({}) that is not the boot disk {}, which is not writable; a copy of the \
+             boot disk would drop that disk's data",
+            facts.writable_disks.join(", "),
+            boot.target
+        );
+    }
     if boot.definition_format != boot.volume_format {
         bail!(
             "the boot disk {} of VM '{vm}' is '{}' in its definition and '{}' as libvirt reports the volume; the \
@@ -711,6 +724,7 @@ mod tests {
                 definition_format: "qcow2".into(),
                 volume_format: "qcow2".into(),
                 qcow2_magic: false,
+                capacity: 20 * GIB,
                 allocated: 10 * GIB,
             }),
             pool: PoolFacts {
@@ -1052,7 +1066,9 @@ mod tests {
         };
         let msg = refusal(&facts, &config());
         assert!(
-            msg.contains("libvirt 10.10 or later") && msg.contains("10.9.999"),
+            msg.contains("libvirt 10.10 or later")
+                && msg.contains("10.9.999")
+                && !msg.contains("variables"),
             "{msg}"
         );
         let edge = CaptureFacts {
@@ -1060,5 +1076,43 @@ mod tests {
             ..bios()
         };
         check(&edge, &config()).unwrap();
+    }
+
+    #[test]
+    fn a_writable_disk_that_is_not_the_boot_disk_is_refused_so_its_data_is_not_dropped() {
+        // The boot disk is read-only and a data disk is writable: a copy of the boot disk would lose the data disk.
+        let facts = CaptureFacts {
+            writable_disks: vec!["vdb".into()],
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("boot disk vda") && msg.contains("vdb") && msg.contains("not writable"),
+            "{msg}"
+        );
+        // A VM whose only writable disk is the boot disk passes, and so does one with no writable disk at all.
+        check(&bios(), &config()).unwrap();
+        let read_only = CaptureFacts {
+            writable_disks: vec![],
+            ..bios()
+        };
+        check(&read_only, &config()).unwrap();
+    }
+
+    #[test]
+    fn the_virtual_size_is_refused_above_max_disk_gib_and_passes_at_it() {
+        let mut config = config();
+        config.manage.max_disk_gib = 32;
+        let mut facts = bios();
+        facts.boot.as_mut().unwrap().capacity = 32 * GIB;
+        check(&facts, &config).unwrap();
+        facts.boot.as_mut().unwrap().capacity = 32 * GIB + 1;
+        let msg = refusal(&facts, &config);
+        assert!(
+            msg.contains("boot disk")
+                && msg.contains("manage.max_disk_gib = 32")
+                && msg.contains("32.00"),
+            "{msg}"
+        );
     }
 }
