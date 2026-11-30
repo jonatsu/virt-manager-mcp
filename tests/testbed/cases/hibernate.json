@@ -203,5 +203,142 @@
     "expect": {
       "contains": "VM 't-hu' is shut off"
     }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hg",
+      "template": "debian13-hibernate"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-hg' from template 'debian13-hibernate' (1 vCPUs, 512 MiB",
+        "UEFI without Secure Boot; hibernation on",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-hg"
+    },
+    "expect": {
+      "contains": [
+        "\"firmware\": \"uefi\"",
+        "\"secure_boot_mode\": \"off\"",
+        "\"hibernate\": true",
+        "\"state\": \"running\""
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-hg",
+      "command": "set -e\nfallocate -l 512M /swapfile\nchmod 600 /swapfile\nmkswap /swapfile\nswapon /swapfile\noff=$(filefrag -v /swapfile | awk '$1==\"0:\" {gsub(/\\./, \"\", $4); print $4}')\nuuid=$(findmnt -no UUID -T /swapfile)\necho \"RESUME=UUID=${uuid}\" > /etc/initramfs-tools/conf.d/resume\nmkdir -p /etc/default/grub.d\necho \"GRUB_CMDLINE_LINUX=\\\"\\$GRUB_CMDLINE_LINUX resume=UUID=${uuid} resume_offset=${off}\\\"\" > /etc/default/grub.d/resume.cfg\nupdate-initramfs -u\nupdate-grub\necho \"resume=UUID=${uuid} resume_offset=${off}\"\nsetsid sleep 4242 > /dev/null 2>&1 < /dev/null &\n",
+      "timeout_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "resume=UUID="
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-hg",
+      "command": "pgrep -fx 'sleep 4242'; swapon --show=NAME --noheadings; (sleep 2; systemctl hibernate) > /tmp/hibernate.log 2>&1 < /dev/null &"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "/swapfile"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "vm": "t-hg",
+      "conditions": [
+        {
+          "kind": "event",
+          "kinds": [
+            "stopped"
+          ]
+        }
+      ],
+      "timeout_secs": 90
+    },
+    "expect": {
+      "contains": [
+        "\"kind\":\"stopped\"",
+        "\"result\":\"matched\""
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-hg"
+    },
+    "expect": {
+      "contains": "\"state\": \"shutoff\""
+    }
+  },
+  {
+    "tool": "vm_events",
+    "args": {
+      "vm": "t-hg",
+      "kinds": [
+        "pmsuspended"
+      ]
+    },
+    "expect": {
+      "matches": "\"detail\": \"disk\",\\s+\"kind\": \"pmsuspended\""
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-hg",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-hg': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-hg",
+      "command": "pgrep -fx 'sleep 4242'; swapon --show=NAME --noheadings"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "/swapfile"
+      ]
+    }
+  },
+  {
+    "tool": "vm_events",
+    "args": {
+      "vm": "t-hg",
+      "kinds": [
+        "pmsuspended",
+        "stopped",
+        "started"
+      ]
+    },
+    "expect": {
+      "matches": "\"detail\": \"disk\",\\s+\"kind\": \"pmsuspended\".*\"detail\": \"shutdown\",\\s+\"kind\": \"stopped\".*\"detail\": \"booted\",\\s+\"kind\": \"started\""
+    }
   }
 ]

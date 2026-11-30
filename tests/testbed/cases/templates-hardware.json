@@ -1,0 +1,264 @@
+[
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"debian13-small\"",
+        "\"name\": \"debian13-hibernate\"",
+        "\"name\": \"debian13-tpm\"",
+        "\"vcpus\": 8",
+        "\"memory_mib\": 8192"
+      ],
+      "matches": "\"hibernate\": false,\\s+\"memory_mib\": 512,\\s+\"name\": \"debian13-small\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"tpm\": false,\\s+\"vcpus\": 1,"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw1",
+      "template": "debian13-small"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-hw1' from template 'debian13-small' (1 vCPUs, 512 MiB",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-hw1",
+      "command": "nproc; test -e /dev/kvm && echo has-kvm"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "1\nhas-kvm"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw2",
+      "template": "debian13-small",
+      "vcpus": 2,
+      "memory_mib": 768,
+      "start": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-hw2' from template 'debian13-small' (2 vCPUs, 768 MiB"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-hw2"
+    },
+    "expect": {
+      "contains": [
+        "\"vcpus\": \"2\"",
+        "\"memory_mib\": 768",
+        "\"tpm\": false",
+        "\"hibernate\": false"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-hw2"
+    },
+    "expect": {
+      "contains": "deleted VM 't-hw2'"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw3",
+      "template": "debian13",
+      "firmware": "uefi",
+      "secure_boot": "setup",
+      "tpm": true,
+      "hibernate": true,
+      "start": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-hw3' from template 'debian13'",
+        "UEFI with Secure Boot in setup mode",
+        "TPM",
+        "hibernation on"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-hw3"
+    },
+    "expect": {
+      "contains": [
+        "\"firmware\": \"uefi\"",
+        "\"secure_boot_mode\": \"setup\"",
+        "\"tpm\": true",
+        "\"hibernate\": true"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-hw3"
+    },
+    "expect": {
+      "contains": "deleted VM 't-hw3'"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw4",
+      "template": "debian13-hibernate",
+      "firmware": "bios",
+      "hibernate": false,
+      "start": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-hw4' from template 'debian13-hibernate' (1 vCPUs, 512 MiB"
+      ],
+      "absent": [
+        "hibernation on",
+        "UEFI"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-hw4"
+    },
+    "expect": {
+      "contains": [
+        "\"firmware\": \"bios\"",
+        "\"hibernate\": false"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-hw4"
+    },
+    "expect": {
+      "contains": "deleted VM 't-hw4'"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw5",
+      "template": "debian13-small",
+      "vcpus": 3
+    },
+    "expect": {
+      "error": true,
+      "contains": "manage.max_vcpus"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw5",
+      "template": "debian13-small",
+      "memory_mib": 2048
+    },
+    "expect": {
+      "error": true,
+      "contains": "manage.max_memory_mib"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw5",
+      "template": "debian13-manycpus"
+    },
+    "expect": {
+      "error": true,
+      "contains": "template 'debian13-manycpus' records 8 vCPUs, above manage.max_vcpus = 2"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw5",
+      "template": "debian13-bigmem"
+    },
+    "expect": {
+      "error": true,
+      "contains": "template 'debian13-bigmem' records 8192 MiB, above manage.max_memory_mib = 1024"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw5",
+      "template": "debian13",
+      "secure_boot": "off"
+    },
+    "expect": {
+      "error": true,
+      "contains": "need firmware \"uefi\""
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-hw5",
+      "template": "debian13-small",
+      "vcpus": 2,
+      "memory_mib": 1024,
+      "start": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-hw5' from template 'debian13-small' (2 vCPUs, 1024 MiB"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-hw5"
+    },
+    "expect": {
+      "contains": "deleted VM 't-hw5'"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-hw1",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-hw1' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-hw1"
+    },
+    "expect": {
+      "contains": "deleted VM 't-hw1'"
+    }
+  }
+]

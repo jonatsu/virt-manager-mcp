@@ -39,7 +39,7 @@ readonly UNITS=(
   smoke guest-agent-and-snapshots lifecycle-guardrails write-file-mode exec-args transfer-file transfer-push
   transfer-pull transfer-background addresses console-reopen console-stall
   start-vm-waits-for-agent console-closed-on-power-off console-after-start screenshot-region screen-settled
-  screen-no-models templates-create cpu-topology templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm templates-expiry
+  screen-no-models templates-create cpu-topology templates-hardware templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm templates-expiry
   templates-expiry-command
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
@@ -59,7 +59,7 @@ declare -A MEMBERS=(
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
-  ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after tpm-refused"
+  ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm tpm-refused"
   ["jobs"]="jobs jobs-reopen"
   ["diag-stats"]="diag-stats diag-stats-read-only diag-stats-after"
   ["transfer-pull"]="transfer-pull transfer-pull-caps"
@@ -309,7 +309,8 @@ unit_extra_isos() {
   ISO_DIR=
 }
 
-# The hibernate case leaves t-hb (BIOS) and t-hu (UEFI, Secure Boot off) defined, and this reads their inactive
+# The hibernate case leaves t-hb (BIOS), t-hu (UEFI, Secure Boot off) and t-hg (UEFI, Secure Boot off, from the
+# debian13-hibernate template, which hibernated and resumed) defined, and this reads their inactive
 # definitions with virsh: both have suspend to disk on and suspend to memory off, and t-hu, which libvirt first
 # resolved by autoselection and the server then redefined, carries the explicit flash loader and variables template
 # and neither the `firmware` attribute nor `<firmware>` features. The second case deletes them. The case runs under
@@ -327,7 +328,7 @@ unit_hibernate() {
     return
   fi
   run_case hibernate "${config}"
-  for vm in t-hb t-hu; do
+  for vm in t-hb t-hu t-hg; do
     xml=${WORK}/${vm}.inactive.xml
     vsh dumpxml --inactive "${vm}" > "${xml}" || {
       record hibernate failed "could not read the definition of ${vm}"
@@ -351,6 +352,7 @@ unit_hibernate() {
     || record hibernate failed "t-hu's variables are not t-hu.vars in the pool, see ${xml}"
   # The first start recorded the pinned firmware, and the mode, which a loader named by path cannot tell from setup.
   check_firmware_record t-hu off hibernate
+  check_firmware_record t-hg off hibernate
   run_case hibernate-after "${config}"
 }
 
@@ -661,7 +663,9 @@ tpm_gate_passes() {
 
 # TPM state in the pool. The gate decides which cases run. When it passes, create_vm makes the UEFI VM t-tp, whose
 # definition names <pool>/t-tp.tpm, a volume owned by the swtpm user with mode 0600 that exists before the first start;
-# the VM starts twice, and delete_vm leaves no volume. A t-tl.tpm made here with virsh makes create_vm refuse t-tl and
+# the VM starts twice, and delete_vm leaves no volume. templates-tpm makes VMs from templates with a TPM, without
+# the template's TPM and with a TPM the call adds: the first guest has /dev/tpmrm0, and no TPM volume remains after
+# the deletions. A t-tl.tpm made here with virsh makes create_vm refuse t-tl and
 # name it, and a create works once it is removed. When the gate fails, the refusal case runs instead: create_vm
 # succeeds, start_vm is refused with the AppArmor rule, and delete_vm removes the state. The case runs under
 # config-templates.toml with max_vms = 4; run_case adds the owned VMs from before the run.
@@ -679,7 +683,7 @@ unit_tpm() {
   fi
   if ! tpm_gate_passes; then
     reason="the TPM gate fails on this host"
-    for name in tpm-state tpm-state-delete tpm-leftover tpm-leftover-after; do record "${name}" skipped "${reason}"; done
+    for name in tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm; do record "${name}" skipped "${reason}"; done
     run_case tpm-refused "${config}"
     vsh pool-refresh "${POOL}" > /dev/null || record tpm-refused failed "could not refresh the pool"
     has_vol t-tpr.tpm && record tpm-refused failed "t-tpr.tpm remains after delete_vm"
@@ -712,6 +716,11 @@ unit_tpm() {
   run_case tpm-leftover-after "${config}"
   vsh pool-refresh "${POOL}" > /dev/null
   has_vol t-tl.tpm && record tpm-leftover-after failed "t-tl.tpm remains after delete_vm"
+  run_case templates-tpm "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record templates-tpm failed "could not refresh the pool"
+  for name in t-tg t-tg2 t-tg3; do
+    has_vol "${name}.tpm" && record templates-tpm failed "${name}.tpm remains after delete_vm"
+  done
 }
 
 unit_templates_expiry() {

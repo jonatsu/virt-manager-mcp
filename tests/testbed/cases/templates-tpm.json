@@ -1,0 +1,160 @@
+[
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "matches": "\"name\": \"debian13-tpm\",[^}]*\"tpm\": true"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tg",
+      "template": "debian13-tpm",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-tg' from template 'debian13-tpm' (1 vCPUs, 512 MiB",
+        "; TPM",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-tg"
+    },
+    "expect": {
+      "contains": [
+        "\"tpm\": true",
+        "\"firmware\": \"uefi\"",
+        "\"state\": \"running\""
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-tg",
+      "command": "ls /dev/tpmrm0 /dev/tpm0; cat /sys/class/tpm/tpm0/tpm_version_major"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "/dev/tpmrm0",
+        "2\n"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-tg",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-tg' is shut off"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-tg",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-tg': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tg2",
+      "template": "debian13-tpm",
+      "tpm": false,
+      "start": false
+    },
+    "expect": {
+      "contains": "created VM 't-tg2' from template 'debian13-tpm'",
+      "absent": "; TPM"
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-tg2"
+    },
+    "expect": {
+      "contains": "\"tpm\": false"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tg3",
+      "template": "debian13",
+      "tpm": true,
+      "start": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-tg3' from template 'debian13'",
+        "; TPM"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-tg3"
+    },
+    "expect": {
+      "contains": [
+        "\"tpm\": true",
+        "\"firmware\": \"bios\""
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tg3"
+    },
+    "expect": {
+      "contains": "deleted VM 't-tg3'"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tg2"
+    },
+    "expect": {
+      "contains": "deleted VM 't-tg2'"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-tg",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-tg' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tg"
+    },
+    "expect": {
+      "contains": "deleted VM 't-tg'"
+    }
+  }
+]

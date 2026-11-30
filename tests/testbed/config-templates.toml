@@ -52,3 +52,40 @@ description = "Scratch copy for failure cases"
 [manage.templates.missing]
 volume = "tpl-missing.qcow2"
 description = "A volume that does not exist"
+
+# Hardware a template records, for templates-hardware.json: its VM takes these values, the call may override them
+# within the limits above, and a template that records more than a limit is refused when a VM is made from it.
+[manage.templates.debian13-small]
+volume = "tpl-debian13.qcow2"
+memory_mib = 512
+vcpus = 1
+description = "Debian 13 with 1 vCPU and 512 MiB"
+
+[manage.templates.debian13-manycpus]
+volume = "tpl-debian13.qcow2"
+vcpus = 8
+description = "Records more vCPUs than manage.max_vcpus"
+
+[manage.templates.debian13-bigmem]
+volume = "tpl-debian13.qcow2"
+memory_mib = 8192
+description = "Records more memory than manage.max_memory_mib"
+
+# For hibernate.json: UEFI without Secure Boot, so the guest's kernel allows hibernation.
+[manage.templates.debian13-hibernate]
+volume = "tpl-debian13.qcow2"
+firmware = "uefi"
+secure_boot = false
+hibernate = true
+memory_mib = 512
+vcpus = 1
+description = "Debian 13, UEFI without Secure Boot, hibernation on"
+
+# For templates-tpm.json.
+[manage.templates.debian13-tpm]
+volume = "tpl-debian13.qcow2"
+firmware = "uefi"
+tpm = true
+memory_mib = 512
+vcpus = 1
+description = "Debian 13, UEFI, with a TPM"

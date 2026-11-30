@@ -16,5 +16,24 @@
     "expect": {
       "contains": "deleted VM 't-hu'"
     }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-hg",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-hg' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-hg"
+    },
+    "expect": {
+      "contains": "deleted VM 't-hg'"
+    }
   }
 ]
