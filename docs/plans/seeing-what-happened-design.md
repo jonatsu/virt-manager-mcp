@@ -328,7 +328,7 @@ Each needs a test that shows the refusal or the bound still holds, as `CLAUDE.md
 - `src/wait.rs`: the `event` condition, evaluated before the stopped check.
 - `src/server.rs`: `vm_events`, `vm_stats`, `console_read`'s `run` and lookup, the notice
   block, the expectations around power actions, the read-only rules and the tool descriptions.
-- `README.md`, `CHANGELOG.md` and the `example-global-*.md` templates: the new tools and the agent guidance to read
+- `README.md`, `CHANGELOG.md` and the `examples/global-*.md` templates: the new tools and the agent guidance to read
   the previous run after a crash.
 
 The run adds no crates.

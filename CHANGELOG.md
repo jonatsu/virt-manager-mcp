@@ -5,6 +5,10 @@ Each release's section lists what changed for people who run the server and for 
 
 ## Unreleased
 
+### Changed
+
+- The example instruction files moved to `examples/global-CLAUDE.md` and `examples/global-AGENTS.md`.
+
 ## 0.5.1
 
 ### Added

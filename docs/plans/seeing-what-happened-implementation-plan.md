@@ -426,7 +426,7 @@ balloon device.
 
 The `exec` that panics a guest uses a short `timeout_secs` and expects what unit 3 recorded. Each case is added to
 `UNITS` and, where cases depend on each other, `MEMBERS`. The README, the test-bed README, the CHANGELOG and both
-`example-global-*.md` templates describe `vm_events`, `vm_stats`, notices, the previous run and the advice to read it
+`examples/global-*.md` templates describe `vm_events`, `vm_stats`, notices, the previous run and the advice to read it
 after a crash.
 
 **Verification.** Each new case passes on its own, and `run-all.sh` passes as a whole.

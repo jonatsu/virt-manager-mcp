@@ -150,7 +150,7 @@ repos:
         exclude: |
           (?x)^(
             docs/research/.*|
-            example-global-.*\.md
+            examples/global-.*\.md
           )$
 
   # Check Markdown documents with Markdownlint:
@@ -165,7 +165,7 @@ repos:
         exclude: |
           (?x)^(
             docs/research/.*|
-            example-global-.*\.md
+            examples/global-.*\.md
           )$
 
   # Catch what the two Markdown hooks above both let through. A non-breaking

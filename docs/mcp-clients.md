@@ -37,7 +37,7 @@ Two templates tell an agent to install and test software in a development VM thr
 instead of on the host, keep an inventory of what the VM contains, and use snapshots and
 disposable VMs when the management tools are enabled:
 
-- `example-global-CLAUDE.md` for Claude Code: copy it into `~/.claude/CLAUDE.md`.
-- `example-global-AGENTS.md` for agents that read `AGENTS.md` (e.g. Codex: `~/.codex/AGENTS.md`).
+- `examples/global-CLAUDE.md` for Claude Code: copy it into `~/.claude/CLAUDE.md`.
+- `examples/global-AGENTS.md` for agents that read `AGENTS.md` (e.g. Codex: `~/.codex/AGENTS.md`).
 
 Adjust the VM name in them to yours. Both use the same inventory directory, so agents share it.

@@ -34,7 +34,7 @@ None of these items changes the server's behaviour.
 2. **Done: default rustfmt.** Upstream did not use default settings. The fork reformatted once, in a commit of its
    own, and `cargo fmt --check` passes.
 3. **Done: a project `AGENTS.md`, with `CLAUDE.md` as a symlink to it.** It states the build gate, the guardrails a
-   change must not weaken, and the rule that tests touch only test-bed VMs. It marks the two `example-global-*.md`
+   change must not weaken, and the rule that tests touch only test-bed VMs. It marks the two `examples/global-*.md`
    files as templates for the server's users.
 4. **Done: the README matches the code.** It names the real template files and builds with `--locked`. A paragraph
    under the title names the fork, its upstream and this roadmap, in place of upstream's joke first line. To undo
@@ -42,7 +42,7 @@ None of these items changes the server's behaviour.
 5. **Done: hygiene files.** `.editorconfig`, `.gitattributes`, `.pre-commit-config.yaml` and the hook configs come
    from the `repo-management` baseline, adapted to Rust. Node hooks use the host's Node.js, because nodeenv in
    pre-commit 4.7.0 crashed while choosing a download. Betterleaks stays on its stable `v1.10.0` rather than a
-   release candidate. The Markdown formatters skip `docs/research/` and the `example-global-*.md` templates.
+   release candidate. The Markdown formatters skip `docs/research/` and the `examples/global-*.md` templates.
 6. **Done: GitHub settings and CI.** Issues are the inbox for outside reports, and accepted work moves into this
    roadmap. CI runs the build gate on stable, the tests on the minimum supported Rust version (1.94, which the OCR
    engine needs), the pre-commit hooks, and `cargo deny check advisories`.

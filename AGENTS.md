@@ -10,7 +10,7 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
   widen the scope.
 - Track planned work in `docs/plans/fork-roadmap.md`, and mark each item done in the commit that lands it.
 - Keep dated evidence in `docs/research/`. Cite it from the roadmap rather than copying it.
-- Treat `example-global-CLAUDE.md` and `example-global-AGENTS.md` as example instruction files for the server's users.
+- Treat `examples/global-CLAUDE.md` and `examples/global-AGENTS.md` as example instruction files for the server's users.
   They are not instructions for working on this repository.
 - Use image, volume and template only as the Terms section of `README.md` defines them.
 - Use Conventional Commits, one logical change per commit.
@@ -40,7 +40,7 @@ CI (`.github/workflows/ci.yml`) runs this gate, and the tests again on the `rust
 together. Formatting uses default rustfmt settings, and for C#, `dotnet format` with the `[*.cs]` rules in
 `.editorconfig`. The helper must stay C# 5, because Windows PowerShell 5.1 compiles it; `tools/winsteps-helper/`
 builds it that way. The unit tests never touch libvirt. Run `pre-commit install` once
-per clone. Leave `docs/research/` and `example-global-*.md` out of the Markdown formatters: they hold dated records,
+per clone. Leave `docs/research/` and `examples/global-*.md` out of the Markdown formatters: they hold dated records,
 some copied verbatim, and example instruction files.
 
 ## Guardrails
