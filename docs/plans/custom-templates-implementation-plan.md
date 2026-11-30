@@ -1153,6 +1153,14 @@ Judgement calls and parked questions:
   share to a file outside it is not refused: making one needs write access to the share, the kernel's
   `protected_hardlinks` limits the targets, and refusing every linked file would reject ordinary ones. Undo: revert
   `201dd18`.
+- Unit 15: the data size that `max_disk_image_gib` and free space are checked against is the smaller of the file
+  length and its allocated blocks, and the upload also stops at that cap or the free space, whichever is smaller. Each
+  create in flight reserves that whole budget and counts toward `max_vms`, so a parallel create can be refused while one
+  runs; unit 16 reuses `image::Reservations` for imports. A qcow2 longer than its virtual size plus a thirty-second of
+  it and 64 MiB is refused. The over-cap refusal names the key but not `template_create`, because release B ships
+  without that tool; unit 16 adds the advice back. The test bed's share is a scratch copy of the config with
+  `host_share_dirs` set, and `image-disk` runs as five case files so the script can compare the pool between them.
+  Undo: revert the fix commits listed in the row.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1170,7 +1178,7 @@ Judgement calls and parked questions:
 | 12 Config templates: seed and raw disks | `3ca964d`, `c75e468` | Gate green, 610 tests, also on Rust 1.94; tests written first; `templates-seed-raw` (a raw template and one without a seed disk, each reset), `templates-create`, `templates-hardware` and the reset cases pass | Self-review by the main session |
 | 13 Template records and the pool resolver | `0d08417`, `0a34aac` | Gate green, 626 tests, also on Rust 1.94; record tests written first against a fake store; `agent-templates-gating` lists `tpl@t-broken.meta` as incomplete, and hand-made ready, building and missing-`.vars` records listed as expected on the pool; review fixes in `258ed46`, 630 tests | Sonnet `code-reviewer`: ready, no blocking finding; fixed in `258ed46`: a test-bed refusal of an unusable template, the usable list sorted by template name, a stale module doc, and bounds in `decode` on `vcpus`, `memory_mib`, `capture_id` and error text |
 | 14 Image source checks | `7fcd820`, `201dd18` | Gate green, 656 tests, also on Rust 1.94; tests written first against stubs, and the symlink and `/proc/self/fd` tests shown failing with each check removed; review fixes in `201dd18`, 658 tests, each new test shown failing first | Sonnet `code-reviewer` and security review: ready after changes; fixed in `201dd18`: a pool directory behind a symlink or `..` escaped the pool refusal, other pools than `disk_pool` were not refused, foreign formats and unknown qcow2 incompatible bits were accepted, a dead bound check |
-| 15 Sparse upload, `disk_image`, `disk_bus` |  |  |  |
+| 15 Sparse upload, `disk_image`, `disk_bus` | `d7ee930`, `84f42c3`, `4d62f80`; fixes `5914994`, `b711d7d`, `073afad`, `b28e31b`, `6cac5d8`, `e2fc12f` | Gate green, 686 tests, then 702 after the fixes, also on Rust 1.94; tests written first; `image-disk` (five files), `extra-isos`, `tpm` and `uefi-vars` pass; the Debian raw image boots with BIOS, as UEFI and on SATA, and its guest agent answers within seconds with no seed disk; a USB system disk with six CD-ROMs starts; the 4 GiB raw file with 1 GiB of data gives Capacity 4294967296 and Allocation 1091571712; qcow2 images with 64 KiB, 2 MiB and 4 KiB clusters pass `qemu-img compare` against their source; upload rate about 490 to 575 MiB/s from page cache, so 8 GiB takes about 17 s, inside `max_wait_secs` | Sonnet `code-reviewer` and security review: ready after changes; fixed: caps counted on the data sent, a qcow2 longer than its virtual size refused, free space and VM slots reserved across parallel creates, `verify_volume` refreshes the pool, cleanup deletes only its own handle, checks run before the upload, the first MiB of a qcow2 sent as data, `<vm>.img` in the name test |
 | 16 `template_create` imports an image |  |  |  |
 | 17 `template_delete` |  |  |  |
 | 18 Capture checks |  |  |  |
