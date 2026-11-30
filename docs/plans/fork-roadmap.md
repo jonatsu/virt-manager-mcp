@@ -150,7 +150,8 @@ Parked ideas, which no outcome includes yet:
 
 [DeskVNC](https://github.com/psmux/DeskVNC), an open-source Rust VNC client with MCP support, has served as the
 display client for these VMs. Read its implementation before designing display, input or remote-host work, rather than
-inventing those parts from scratch.
+inventing those parts from scratch. Read it from a local clone under `.scratch/`, not through the GitHub API, and pin
+the commit the design cites.
 
 ## Fixes
 
