@@ -22,6 +22,7 @@ use crate::config::{Config, Firmware, GuestOs, Manage, SecureBoot, Seed, is_host
 use crate::hypervisor::{self, Hypervisor};
 use crate::image::{self, Format, ImageReservation, Source};
 use crate::record::{self, DiskBus, PoolStore, Record, RecordStore, State};
+use crate::templates;
 use crate::volnames;
 
 const GIB: u64 = 1 << 30;
@@ -399,17 +400,37 @@ fn remove_record(
     store.delete(&meta).map_err(RecordLeft::Failed)
 }
 
-/// What a failed import tells about a record it left: the command that removes one it could not delete, or why it was
-/// not touched.
+/// How to remove the leftovers of template `name`, whose record still exists: the tool `template_delete` where agents
+/// may use it, and otherwise the `virsh` commands for `volumes`. A volume with no record is no template, so a caller
+/// with one gives the commands itself.
+fn removal(config: &Config, name: &str, volumes: &[&str]) -> String {
+    if templates::delete_offered(config) {
+        format!("template_delete, with the name '{name}'")
+    } else {
+        volumes
+            .iter()
+            .map(|volume| vol_delete_command(config, volume))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// What a failed import tells about a record it left: the tool or command that removes one it could not delete, or why
+/// it was not touched.
 fn left_note(config: &Config, name: &str, left: &RecordLeft) -> String {
     let meta = volnames::template_meta_name(name);
     match left {
         RecordLeft::NotMine(why) => why.clone(),
+        RecordLeft::Failed(cause) if templates::delete_offered(config) => format!(
+            "the record '{meta}' could not be deleted ({cause}) and stays in the pool '{}'; remove it with: {}",
+            config.manage.disk_pool,
+            removal(config, name, &[&meta])
+        ),
         RecordLeft::Failed(cause) => orphan_note(config, &meta, cause),
         RecordLeft::Unreadable(cause) => format!(
             "the record '{meta}' could not be read ({cause}), so it was left as it is; if it is this import's, remove it \
              with: {}",
-            vol_delete_command(config, &meta)
+            removal(config, name, &[&meta])
         ),
     }
 }
@@ -455,11 +476,7 @@ fn run_steps(
     }
     steps.publish().map_err(|left| {
         let meta = volnames::template_meta_name(name);
-        let remove_both = format!(
-            "{}; {}",
-            vol_delete_command(config, disk_volume),
-            vol_delete_command(config, &meta)
-        );
+        let remove_both = removal(config, name, &[disk_volume, &meta]);
         match left {
             RecordLeft::Failed(cause) => anyhow!(
                 "the image was uploaded, but the record that makes template '{name}' usable could not be written \
@@ -1518,6 +1535,88 @@ mod tests {
                 && msg.contains("vol-delete --pool agent-vms tpl@t-img.qcow2")
                 && !msg.contains("tpl@t-img.meta --")
                 && !msg.contains("vol-delete --pool agent-vms tpl@t-img.meta"),
+            "{msg}"
+        );
+    }
+
+    fn with_delete_on() -> Config {
+        let mut config = config();
+        config.manage.delete = true;
+        config
+    }
+
+    #[test]
+    fn where_template_delete_is_offered_the_messages_name_it_for_a_record_that_stays() {
+        let on = with_delete_on();
+        for left in [
+            RecordLeft::Failed("the pool is busy".into()),
+            RecordLeft::Unreadable("the connection was reset".into()),
+        ] {
+            let note = left_note(&on, "t-img", &left);
+            assert!(
+                note.contains("template_delete")
+                    && note.contains("'t-img'")
+                    && !note.contains("vol-delete"),
+                "{left:?}: {note}"
+            );
+        }
+        // A record that is another import's is left, and no tool or command removes it.
+        let note = left_note(&on, "t-img", &RecordLeft::NotMine("another's".into()));
+        assert!(
+            !note.contains("template_delete") && !note.contains("vol-delete"),
+            "{note}"
+        );
+        // Without the tool the commands stay.
+        let note = left_note(
+            &config(),
+            "t-img",
+            &RecordLeft::Failed("the pool is busy".into()),
+        );
+        assert!(
+            note.contains("vol-delete --pool agent-vms tpl@t-img.meta"),
+            "{note}"
+        );
+        // A read-only server hides the tool.
+        let mut read_only = with_delete_on();
+        read_only.read_only = true;
+        let note = left_note(&read_only, "t-img", &RecordLeft::Failed("busy".into()));
+        assert!(
+            note.contains("vol-delete") && !note.contains("template_delete"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn where_template_delete_is_offered_an_unpublished_record_points_to_it_and_other_cases_keep_virsh()
+     {
+        let mut fake = Fake::failing(&["publish"]);
+        let err = run_steps(&mut fake, &with_delete_on(), "t-img", "tpl@t-img.qcow2").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("remove its volumes with: template_delete")
+                && msg.contains("'t-img'")
+                && !msg.contains("vol-delete"),
+            "{msg}"
+        );
+        // A record of another import: template_delete would delete that import's template, so the command for the
+        // one volume this import made stays.
+        let mut fake = Fake {
+            not_mine: vec!["publish"],
+            ..Fake::default()
+        };
+        let err = run_steps(&mut fake, &with_delete_on(), "t-img", "tpl@t-img.qcow2").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("vol-delete --pool agent-vms tpl@t-img.qcow2")
+                && !msg.contains("template_delete"),
+            "{msg}"
+        );
+        // A volume without a record has no template for the tool to delete.
+        let leftover = facts(vec![vol("tpl@t-img.qcow2", 1)], 50);
+        let msg = plan(&with_delete_on(), &leftover, small());
+        assert!(
+            msg.contains("vol-delete --pool agent-vms tpl@t-img.qcow2")
+                && !msg.contains("template_delete"),
             "{msg}"
         );
     }

@@ -33,6 +33,9 @@ Notable changes for people who run the server and for the agents that use it, ne
   `manage.agent_templates` on, the refusal now advises importing the image with `template_create` and making the VM from
   the template.
 
+- An error of a failed `template_create` that left a record or a volume behind names `template_delete` as the way to
+  remove it where `manage.agent_templates` and `manage.delete` are on, and the `virsh vol-delete` command otherwise.
+
 - `wait_for` takes no `vm` when `transfer_done` is its only condition: the transfer ID finds the copy. A `vm` that is
   given must still be the copy's VM, by name or UUID.
 
