@@ -56,6 +56,40 @@ fn nvram_is_pool_vars(inactive_xml: &str, pool_dir: &Path, vm: &str) -> bool {
     nvram.is_some_and(|p| Path::new(p) == pool_dir.join(volnames::vars_name(vm)))
 }
 
+/// The UEFI variables file the definition's `<nvram>` names when it lies outside `pool_dir`, which a delete must keep
+/// because deletion removes only what is in `manage.disk_pool`. `None` for a VM without `<nvram>`, or with its file
+/// directly in `pool_dir`. An `<nvram>` that names no file, such as one backed by a network source, counts as outside.
+///
+/// # Errors
+///
+/// Fails when the definition is not XML.
+pub fn nvram_outside_pool(inactive_xml: &str, pool_dir: Option<&Path>) -> Result<Option<String>> {
+    let doc = roxmltree::Document::parse(inactive_xml)
+        .context("reading the <nvram> of the definition")?;
+    let Some(nvram) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("os"))
+        .and_then(|os| os.children().find(|n| n.has_tag_name("nvram")))
+    else {
+        return Ok(None);
+    };
+    let path = nvram
+        .children()
+        .find(|n| n.has_tag_name("source"))
+        .and_then(|s| s.attribute("file"))
+        .or_else(|| nvram.text())
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    match path {
+        Some(p) if pool_dir.is_some_and(|dir| Path::new(p).parent() == Some(dir)) => Ok(None),
+        Some(p) => Ok(Some(p.to_owned())),
+        None => Ok(Some(
+            "(a variables store the definition names by no file path)".to_owned(),
+        )),
+    }
+}
+
 /// The firmware code file a running VM's live definition names in `<loader>`.
 ///
 /// # Errors
@@ -148,6 +182,47 @@ mod tests {
 
     fn owner() -> Owner {
         Owner::default()
+    }
+
+    #[test]
+    fn a_variables_file_in_the_pool_or_no_nvram_needs_no_keeping() {
+        let pool = Some(Path::new(POOL));
+        assert_eq!(nvram_outside_pool(&uefi_definition(), pool).unwrap(), None);
+        assert_eq!(
+            nvram_outside_pool(&definition("<type>hvm</type>"), pool).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_variables_file_outside_the_pool_is_named_for_keeping() {
+        let pool = Some(Path::new(POOL));
+        let libvirt = "/var/lib/libvirt/qemu/nvram/v_VARS.fd";
+        let elsewhere = definition(&format!("<nvram>{libvirt}</nvram>"));
+        assert_eq!(
+            nvram_outside_pool(&elsewhere, pool).unwrap().as_deref(),
+            Some(libvirt)
+        );
+        // A file in a subdirectory of the pool directory is not in the pool.
+        let nested = definition(&format!("<nvram>{POOL}/sub/t-x.vars</nvram>"));
+        assert!(nvram_outside_pool(&nested, pool).unwrap().is_some());
+        // Without a pool directory, every file is outside it.
+        assert!(
+            nvram_outside_pool(&uefi_definition(), None)
+                .unwrap()
+                .is_some()
+        );
+        // The newer form names the file in a <source> child.
+        let source = definition("<nvram type='file'><source file='/srv/v.fd'/></nvram>");
+        assert_eq!(
+            nvram_outside_pool(&source, pool).unwrap().as_deref(),
+            Some("/srv/v.fd")
+        );
+        // A store named by no file path is kept too.
+        let network =
+            definition("<nvram type='network'><source protocol='iscsi' name='x'/></nvram>");
+        assert!(nvram_outside_pool(&network, pool).unwrap().is_some());
+        assert!(nvram_outside_pool("not xml", pool).is_err());
     }
 
     #[test]

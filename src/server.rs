@@ -2100,8 +2100,9 @@ impl VirtServer {
             destructive_hint = true,
             idempotent_hint = true
         ),
-        description = "Delete a shut-off VM with managed: true in list_vms, including its snapshots, NVRAM and TPM \
-        state. Its disks in the server's disk pool are deleted; other disks and ISOs are left in place. Cannot be undone."
+        description = "Delete a shut-off VM with managed: true in list_vms, including its snapshots. Its disks, NVRAM and \
+        TPM state in the server's disk pool are deleted. Disks, NVRAM and TPM state outside the pool are left in place \
+        and named in the reply, and ISOs are left in place. Cannot be undone."
     )]
     async fn delete_vm(
         &self,

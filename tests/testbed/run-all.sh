@@ -39,7 +39,7 @@ readonly UNITS=(
   smoke guest-agent-and-snapshots lifecycle-guardrails write-file-mode exec-args transfer-file transfer-push
   transfer-pull transfer-background addresses console-reopen console-stall
   start-vm-waits-for-agent console-closed-on-power-off console-after-start screenshot-region screen-settled
-  screen-no-models templates-create templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars tpm templates-expiry
+  screen-no-models templates-create templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm templates-expiry
   templates-expiry-command
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
@@ -568,6 +568,28 @@ unit_uefi_vars() {
   has_vol t-lv.vars && record uefi-vars-leftover-after failed "t-lv.vars remains after delete_vm"
   vsh pool-refresh "${POOL}" > /dev/null
   has_vol t-lv.vars && record uefi-vars-leftover-after failed "t-lv.vars remains after delete_vm and a refresh"
+}
+
+# uefi-vars-outside: t-nv, a UEFI VM defined here with its variables file in libvirt's own nvram directory, outside the
+# pool, and never started, so no file exists there to leave behind. The case grants it through manage_vms and deletes it.
+unit_uefi_vars_outside() {
+  local config=${WORK}/config-uefi-vars-outside.toml
+  printf '%s\n' "<domain type='kvm'><name>t-nv</name><memory unit='MiB'>256</memory><vcpu>1</vcpu>" \
+    "<os><type arch='x86_64' machine='q35'>hvm</type>" \
+    "<loader readonly='yes' type='pflash'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader>" \
+    "<nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd'>/var/lib/libvirt/qemu/nvram/t-nv_VARS.fd</nvram>" \
+    "</os><features><acpi/></features></domain>" > "${WORK}/t-nv.xml"
+  vsh define "${WORK}/t-nv.xml" > /dev/null || {
+    record uefi-vars-outside failed "could not define t-nv"
+    return
+  }
+  if ! sed -e 's/^allowed_vms = \[/allowed_vms = ["t-nv", /' -e 's/^manage_vms = \[/manage_vms = ["t-nv", /' \
+    "${TESTBED}/config-templates.toml" > "${config}" || ! grep -qF 'manage_vms = ["t-nv", ' "${config}"; then
+    record uefi-vars-outside failed "could not write ${config}"
+    return
+  fi
+  run_case uefi-vars-outside "${config}"
+  vsh dominfo t-nv > /dev/null 2>&1 && record uefi-vars-outside failed "t-nv is still defined"
 }
 
 # Whether pool volume $1 is owned by the user and group swtpm runs as, with mode 0600, which libvirt needs to start a VM
@@ -1286,6 +1308,7 @@ run_unit() {
     display-password) unit_display_password ;;
     hibernate) unit_hibernate ;;
     uefi-vars) unit_uefi_vars ;;
+    uefi-vars-outside) unit_uefi_vars_outside ;;
     tpm) unit_tpm ;;
     templates-expiry) unit_templates_expiry ;;
     templates-expiry-command) unit_templates_expiry_command ;;

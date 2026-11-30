@@ -35,14 +35,13 @@ Work runs in this order, top to bottom.
 1. **Make the test bed refuse to start beside owned VMs (fix 38).** Owned VMs that other sessions keep, such as
    `t-win11net`, count toward `max_vms` in the test configs, so capped cases fail while they fill it. The next
    template units add capped cases.
-2. **Keep UEFI variables outside the pool when a VM is deleted (fix 39).** It is small, so it lands beside fix 38.
-3. **Give a Windows guest every vCPU (fix 42).** Every Windows VM the server creates runs on two CPUs today. The
+2. **Give a Windows guest every vCPU (fix 42).** Every Windows VM the server creates runs on two CPUs today. The
    change touches the XML of every new VM, so it needs a full test-bed run, Windows included.
-4. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
+3. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
    tool names and documentation.
-5. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
+4. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
    [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
-6. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
+5. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
 ### Waiting
 
@@ -188,11 +187,6 @@ the commit the design cites.
   before the first case. If any exist that the run did not create, it stops and names them, because they count toward
   `manage.max_vms` in the test configs and make capped cases fail with misleading errors. `t-win11net`, kept for the
   Windows network check, is the known case.
-- **39: Delete keeps UEFI variables outside the pool.** `delete_vm` and expiry undefine with
-  `VIR_DOMAIN_UNDEFINE_NVRAM`, so libvirt deletes a VM's variables file wherever its `<nvram>` names it. For a VM in
-  `manage_vms` that the server did not create, that can be a file outside `disk_pool`, against the rule that deletion
-  removes only what lies in the pool. Apply the rule TPM state already follows: when the `<nvram>` path is not in the
-  pool directory, undefine with `VIR_DOMAIN_UNDEFINE_KEEP_NVRAM` and name the kept file in the reply.
 - **41: A config change needs the whole proxy restarted.** The server reads its config only at start, so a template
   added to `[manage.templates]` stays hidden from `list_templates` until the process restarts. Behind an mcpproxy
   started with `--disable-management`, `mcpproxy upstream restart` is refused, and the only way to restart the
@@ -376,6 +370,10 @@ the commit the design cites.
   the same choice for a shut-off VM. libvirt on this host offers no RDP display, so RDP comes from the guest: the
   guest setup guide shows how to enable it in Windows through `exec` and in GNOME, and a test-bed check reaches port
   3389 at the address `vm_addresses` reports. Built after unit 9 of outcome 5 and released as 0.5.1.
+- **39: Delete keeps UEFI variables outside the pool.** `delete_vm` and expiry undefine with
+  `VIR_DOMAIN_UNDEFINE_KEEP_NVRAM` when a VM's `<nvram>` names a file outside the pool directory, or no file, and the
+  reply names it, as TPM state already worked. `uefi-vars-outside.json` deletes a UEFI VM whose variables file is in
+  libvirt's own nvram directory.
 - **45: The documentation is rewritten for a newcomer.** The audit in
   [`2026-11-30-docs-audit.md`](../research/2026-11-30-docs-audit.md) found the docs accurate but hard for a newcomer
   to use. The goals, layout, README, landing files, changelog, example config and every user page are rewritten;

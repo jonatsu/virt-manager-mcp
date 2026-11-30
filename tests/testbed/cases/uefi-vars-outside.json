@@ -1,0 +1,14 @@
+[
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-nv"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-nv'",
+        "; left UEFI variables outside manage.disk_pool in place: /var/lib/libvirt/qemu/nvram/t-nv_VARS.fd"
+      ]
+    }
+  }
+]

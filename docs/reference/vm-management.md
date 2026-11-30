@@ -210,9 +210,10 @@ Ubuntu. Shut the VM down first. BIOS VMs work either way.
 > `delete_vm` cannot be undone. It also discards the saved state of a hibernated VM.
 
 `delete_vm` needs the VM to be shut off. It removes the VM with its snapshots, firmware variables and TPM state, and
-deletes the VM's disks that are volumes in `disk_pool`. It never deletes disks elsewhere or ISOs. It also keeps TPM
-state that the VM's definition keeps in a file or directory outside `disk_pool`, and the reply names it. The same
-applies to VMs in `manage_vms`.
+deletes the VM's disks that are volumes in `disk_pool`. It never deletes disks elsewhere or ISOs. It also keeps a
+UEFI variables file or TPM state that the VM's definition keeps outside `disk_pool`, such as the variables of a VM
+virt-manager made in libvirt's own directory, and the reply names each kept file. Expiry keeps them the same way.
+The same applies to VMs in `manage_vms`.
 
 ## Limits
 

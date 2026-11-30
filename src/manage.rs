@@ -43,25 +43,52 @@ const UNDEFINE_FLAGS: u32 = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
     | sys::VIR_DOMAIN_UNDEFINE_NVRAM
     | sys::VIR_DOMAIN_UNDEFINE_TPM;
 
-/// The flags to undefine a VM whose TPM state outside `manage.disk_pool` is `outside`, as `tpm::state_outside_pool`
-/// lists it: `UNDEFINE_FLAGS`, except that libvirt keeps that state instead of deleting it.
-fn undefine_flags_for(outside: &[String]) -> u32 {
-    if outside.is_empty() {
-        UNDEFINE_FLAGS
-    } else {
-        (UNDEFINE_FLAGS & !sys::VIR_DOMAIN_UNDEFINE_TPM) | sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM
-    }
+/// The host files a VM's definition names outside `manage.disk_pool` that libvirt would delete on undefine: TPM state
+/// and the UEFI variables file. A delete keeps them, because deletion removes only what lies in the pool.
+#[derive(Debug, Default)]
+struct KeptOutside {
+    /// TPM state paths, as `tpm::state_outside_pool` lists them.
+    tpm: Vec<String>,
+    /// The UEFI variables file, as `firmware::nvram_outside_pool` names it.
+    nvram: Option<String>,
 }
 
-/// The report text for TPM state kept outside `manage.disk_pool`, empty when there is none.
-fn tpm_kept_note(outside: &[String]) -> String {
-    if outside.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "; left TPM state outside manage.disk_pool in place: {}",
-            outside.join(", ")
-        )
+impl KeptOutside {
+    /// What `inactive_xml` names outside `pool_dir`.
+    fn of(inactive_xml: &str, pool_dir: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            tpm: tpm::state_outside_pool(inactive_xml, pool_dir)?,
+            nvram: firmware::nvram_outside_pool(inactive_xml, pool_dir)?,
+        })
+    }
+
+    /// The flags to undefine the VM: `UNDEFINE_FLAGS`, except that libvirt keeps each kind of file listed here.
+    fn undefine_flags(&self) -> u32 {
+        let mut flags = UNDEFINE_FLAGS;
+        if !self.tpm.is_empty() {
+            flags = (flags & !sys::VIR_DOMAIN_UNDEFINE_TPM) | sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM;
+        }
+        if self.nvram.is_some() {
+            flags = (flags & !sys::VIR_DOMAIN_UNDEFINE_NVRAM) | sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM;
+        }
+        flags
+    }
+
+    /// The report text naming the kept files, empty when there are none.
+    fn note(&self) -> String {
+        let mut note = String::new();
+        if !self.tpm.is_empty() {
+            note.push_str(&format!(
+                "; left TPM state outside manage.disk_pool in place: {}",
+                self.tpm.join(", ")
+            ));
+        }
+        if let Some(nvram) = &self.nvram {
+            note.push_str(&format!(
+                "; left UEFI variables outside manage.disk_pool in place: {nvram}"
+            ));
+        }
+        note
     }
 }
 
@@ -1334,8 +1361,8 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
             .filter(|d| d.device == "disk")
             .collect();
         let pool = disk_pool(conn, m)?;
-        // libvirt deletes the TPM state its definition names, so state outside the pool is kept.
-        let tpm_outside = tpm::state_outside_pool(&xml, pool_dir(&pool)?.as_deref())?;
+        // libvirt deletes the TPM state and UEFI variables its definition names, so files outside the pool are kept.
+        let kept = KeptOutside::of(&xml, pool_dir(&pool)?.as_deref())?;
         let outcomes = delete_disks_boot_last(&disks, |d| {
             match pool_volume(conn, &pool, &m.disk_pool, d) {
                 Some(vol) => match vol.delete(0) {
@@ -1346,8 +1373,8 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
             }
         });
         // A volume left behind keeps the domain, so the next sweep finds the VM again and retries it.
-        let msg = expiry_report(&name, uuid, &outcomes, &tpm_outside)?;
-        match dom.undefine_flags(undefine_flags_for(&tpm_outside)) {
+        let msg = expiry_report(&name, uuid, &outcomes, &kept)?;
+        match dom.undefine_flags(kept.undefine_flags()) {
             Ok(_) => Ok(Some(msg)),
             Err(e) if gone(&e) => Ok(None),
             Err(e) => bail!("cannot undefine '{name}': {}", e.message()),
@@ -1392,7 +1419,7 @@ fn expiry_report(
     name: &str,
     uuid: &str,
     outcomes: &[(String, DiskDeletion)],
-    tpm_outside: &[String],
+    kept: &KeptOutside,
 ) -> Result<String> {
     let failed: Vec<String> = outcomes
         .iter()
@@ -1408,7 +1435,7 @@ fn expiry_report(
         );
     }
     let mut msg = format!("expired VM '{name}' ({uuid}) deleted");
-    msg.push_str(&tpm_kept_note(tpm_outside));
+    msg.push_str(&kept.note());
     for (source, o) in outcomes {
         match o {
             DiskDeletion::Deleted => msg.push_str(&format!("; deleted disk {source}")),
@@ -1462,13 +1489,13 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
                 None => kept.push(d.source()),
             }
         }
-        // libvirt deletes the TPM state its definition names, so state outside the pool is kept.
+        // libvirt deletes the TPM state and UEFI variables its definition names, so files outside the pool are kept.
         let dir = match &pool {
             Some(p) => pool_dir(p)?,
             None => None,
         };
-        let tpm_outside = tpm::state_outside_pool(&xml, dir.as_deref())?;
-        dom.undefine_flags(undefine_flags_for(&tpm_outside))
+        let outside = KeptOutside::of(&xml, dir.as_deref())?;
+        dom.undefine_flags(outside.undefine_flags())
             .map_err(|e| anyhow!("cannot undefine '{name}': {}", e.message()))?;
 
         let mut msg = format!("deleted VM '{name}'");
@@ -1485,7 +1512,7 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
                 kept.join(", ")
             ));
         }
-        msg.push_str(&tpm_kept_note(&tpm_outside));
+        msg.push_str(&outside.note());
         Ok(msg)
     })
 }
@@ -5139,7 +5166,7 @@ mod tests {
                 DiskDeletion::Failed("Permission denied".into()),
             ),
         ];
-        let err = expiry_report("t", "u-1", &outcomes, &[])
+        let err = expiry_report("t", "u-1", &outcomes, &KeptOutside::default())
             .unwrap_err()
             .to_string();
         assert!(
@@ -5196,7 +5223,7 @@ mod tests {
             ["/pool/t-vdc.qcow2"],
             "the seed and the boot disk stay"
         );
-        assert!(expiry_report("t", "u-1", &outcomes, &[]).is_err());
+        assert!(expiry_report("t", "u-1", &outcomes, &KeptOutside::default()).is_err());
     }
 
     #[test]
@@ -5205,7 +5232,7 @@ mod tests {
             ("/pool/t-g1.qcow2".to_string(), DiskDeletion::Deleted),
             ("/home/u/extra.img".to_string(), DiskDeletion::NotInPool),
         ];
-        let msg = expiry_report("t", "u-1", &outcomes, &[]).unwrap();
+        let msg = expiry_report("t", "u-1", &outcomes, &KeptOutside::default()).unwrap();
         assert!(msg.starts_with("expired VM 't' (u-1) deleted; deleted disk /pool/t-g1.qcow2"));
         assert!(msg.contains("disk /home/u/extra.img is not a volume in manage.disk_pool"));
         assert!(msg.ends_with("so it was not deleted"));
@@ -5213,40 +5240,77 @@ mod tests {
 
     #[test]
     fn expiry_report_names_tpm_state_kept_outside_the_pool() {
-        let outside = ["/home/u/other.tpm".to_string()];
+        let outside = KeptOutside {
+            tpm: vec!["/home/u/other.tpm".to_string()],
+            nvram: None,
+        };
         let msg = expiry_report("t", "u-1", &[], &outside).unwrap();
         assert!(msg.contains("/home/u/other.tpm"), "{msg}");
         assert!(msg.contains("TPM state"), "{msg}");
         assert!(msg.contains("outside manage.disk_pool"), "{msg}");
-        let none = expiry_report("t", "u-1", &[], &[]).unwrap();
+        let none = expiry_report("t", "u-1", &[], &KeptOutside::default()).unwrap();
         assert!(!none.contains("TPM"), "{none}");
     }
 
     #[test]
     fn state_outside_the_pool_is_kept_by_the_undefine_flags() {
-        let delete = sys::VIR_DOMAIN_UNDEFINE_TPM;
-        let keep = sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM;
-        // Nothing outside the pool: today's flags, which delete the pool file.
-        assert_eq!(undefine_flags_for(&[]), UNDEFINE_FLAGS);
-        assert_ne!(UNDEFINE_FLAGS & delete, 0);
-        assert_eq!(UNDEFINE_FLAGS & keep, 0);
-        // Outside the pool: libvirt keeps the state, and every other cleanup stays.
-        let flags = undefine_flags_for(&["/home/u/x.tpm".to_string()]);
-        assert_ne!(flags & keep, 0);
-        assert_eq!(flags & delete, 0);
-        assert_eq!(flags & !keep, UNDEFINE_FLAGS & !delete);
+        let (del_tpm, keep_tpm) = (
+            sys::VIR_DOMAIN_UNDEFINE_TPM,
+            sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM,
+        );
+        let (del_nvram, keep_nvram) = (
+            sys::VIR_DOMAIN_UNDEFINE_NVRAM,
+            sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM,
+        );
+        // Nothing outside the pool: today's flags, which delete the pool files.
+        assert_eq!(KeptOutside::default().undefine_flags(), UNDEFINE_FLAGS);
+        assert_ne!(UNDEFINE_FLAGS & del_tpm, 0);
+        assert_ne!(UNDEFINE_FLAGS & del_nvram, 0);
+        assert_eq!(UNDEFINE_FLAGS & (keep_tpm | keep_nvram), 0);
+        // TPM state outside the pool: libvirt keeps it, and every other cleanup stays.
+        let tpm = KeptOutside {
+            tpm: vec!["/home/u/x.tpm".to_string()],
+            nvram: None,
+        }
+        .undefine_flags();
+        assert_eq!(tpm, (UNDEFINE_FLAGS & !del_tpm) | keep_tpm);
+        // A variables file outside the pool: libvirt keeps it, and every other cleanup stays.
+        let nvram = KeptOutside {
+            tpm: vec![],
+            nvram: Some("/var/lib/libvirt/qemu/nvram/v_VARS.fd".to_string()),
+        }
+        .undefine_flags();
+        assert_eq!(nvram, (UNDEFINE_FLAGS & !del_nvram) | keep_nvram);
+        // Both outside: both kept.
+        let both = KeptOutside {
+            tpm: vec!["/home/u/x.tpm".to_string()],
+            nvram: Some("/elsewhere/v.vars".to_string()),
+        }
+        .undefine_flags();
+        assert_eq!(
+            both,
+            (UNDEFINE_FLAGS & !del_tpm & !del_nvram) | keep_tpm | keep_nvram
+        );
     }
 
     #[test]
-    fn a_kept_tpm_note_lists_every_path_and_is_empty_without_any() {
-        assert_eq!(tpm_kept_note(&[]), "");
-        let note = tpm_kept_note(&["/a/x.tpm".to_string(), "/b/y.tpm".to_string()]);
+    fn a_kept_note_lists_every_path_and_is_empty_without_any() {
+        assert_eq!(KeptOutside::default().note(), "");
+        let note = KeptOutside {
+            tpm: vec!["/a/x.tpm".to_string(), "/b/y.tpm".to_string()],
+            nvram: Some("/c/v_VARS.fd".to_string()),
+        }
+        .note();
         assert!(note.starts_with("; "), "{note}");
         assert!(
             note.contains("TPM state outside manage.disk_pool"),
             "{note}"
         );
         assert!(note.contains("/a/x.tpm, /b/y.tpm"), "{note}");
+        assert!(
+            note.contains("; left UEFI variables outside manage.disk_pool in place: /c/v_VARS.fd"),
+            "{note}"
+        );
     }
 
     #[test]
