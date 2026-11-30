@@ -16,16 +16,28 @@ Notable changes for people who run the server and for the agents that use it, ne
   the copy ends, `list_templates` shows the template under `incomplete`; then it shows it as `imported`, with the
   transfer ID as its ID. A failed copy deletes its volume and its record.
 
+- `template_create` with `vm` captures a shut-off VM that the server created as a template, in the background: the boot
+  disk as one standalone qcow2, a copy of the VM's UEFI variables, and a record that takes the hardware, firmware and
+  Secure Boot mode from the VM's definition. It takes `name`, `vm` and optionally `seed`, and refuses `image` and the
+  hardware parameters beside `vm`. It refuses a VM the server did not create, one that is running, a UEFI VM without
+  variables in the pool or without the firmware record of its first start, a second writable disk, a raw boot disk that
+  begins with the qcow2 magic, and a copy that would pass `manage.max_templates`, `manage.max_template_gib`,
+  `manage.max_disk_gib` or the free space. While the capture runs, every call that changes the VM names the template
+  and refuses. A copy that finishes within `limits.max_wait_secs` replies with the template; a longer one replies with
+  a transfer ID that `wait_for`'s `transfer_done` reports. Hardware the record cannot hold, such as a host device, is
+  left out and named in the reply. `list_templates` shows the template as `captured`, with the transfer ID as its ID.
+
 - `template_delete` deletes an agent-made template: its disk, its firmware variables and, last, its record. It is shown
   while `manage.agent_templates` and `manage.delete` are on. Any agent may delete any agent-made template, a half-built
   or damaged one included. The call is refused, with nothing deleted, while a volume in any active storage pool backs
   onto the template's disk (the reply gives the count and the server log names the volumes), while a volume cannot be
-  read, while the template's import still runs, and for a template from the config.
+  read, while the template's import or capture still runs, and for a template from the config.
 
 - `manage.max_templates`, 4 by default, caps how many agent-made templates the pool holds, finished or not.
   `manage.max_template_gib`, 100 by default, caps the space they occupy together, counted as allocated on disk. An
-  import that would pass either is refused with the numbers. An import counts toward neither `manage.max_vms` nor
-  `limits.max_disk_image_gib`, and it shares the pool's free space with `create_vm` copies of `disk_image`.
+  import or capture that would pass either is refused with the numbers. An import or a capture counts toward neither
+  `manage.max_vms` nor `limits.max_disk_image_gib`, and it shares the pool's free space with `create_vm` copies of
+  `disk_image`.
 
 ### Changed
 

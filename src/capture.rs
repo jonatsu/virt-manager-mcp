@@ -12,8 +12,9 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{File, TryLockError};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -26,6 +27,10 @@ use crate::manage::import::{
     check_template_space, check_virtual_size, usage_of,
 };
 use crate::tpm;
+
+mod gather;
+
+pub use gather::{Definition, Stamps, disk_bus, gather, volume_mtime};
 
 /// How long a process that cannot see the capture lock honours a mark.
 pub const FOREIGN_MARK_SECS: u64 = 24 * 60 * 60;
@@ -202,6 +207,65 @@ impl LockProbe for HostProbe {
     }
 }
 
+/// The capture lock of one template, held for as long as the capture runs. It is an exclusive `flock` on the lock file
+/// at `path`, which `HostProbe::held` and `template_delete` probe. The release is explicit, as the management lock's
+/// is: a child that another thread forks meanwhile shares the open file, and closing ours alone would leave the lock
+/// held until that child execs.
+#[derive(Debug)]
+pub struct CaptureLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl CaptureLock {
+    /// Creates the lock file and its directory for this account only, and takes the lock at once, without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be made, and when another capture of the same template holds the lock.
+    pub fn take(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("opening the capture lock file {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file,
+                path: path.to_path_buf(),
+            }),
+            Err(TryLockError::WouldBlock) => bail!(
+                "another capture holds the capture lock {}; try again once it has finished",
+                path.display()
+            ),
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    /// The lock file's path, which the capture mark repeats.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CaptureLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// The refusal for a VM under a live capture, which a caller can tell from any other failure by downcasting.
 #[derive(Debug)]
 pub struct Captured {
@@ -224,7 +288,6 @@ impl std::error::Error for Captured {}
 
 /// The state of the VM to capture, as libvirt reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub enum VmState {
     ShutOff,
     /// Any other state, as a word for the refusal, such as "running" or "paused".
@@ -233,7 +296,6 @@ pub enum VmState {
 
 /// The VM's boot disk, as its definition and its volume describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub struct BootDisk {
     /// The disk's target in the definition, such as `vda`.
     pub target: String,
@@ -253,7 +315,6 @@ pub struct BootDisk {
 /// What `check` needs to know to decide on one capture. Unit 19's `gather` reads it from libvirt, under the manage
 /// lock and the capture lock, with the pool refreshed first.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub struct CaptureFacts {
     /// The VM's name, for the messages.
     pub vm: String,
@@ -288,7 +349,6 @@ pub struct CaptureFacts {
 
 /// The firmware code file a captured UEFI VM started with, which the template's record repeats.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub struct FirmwareRecord {
     pub code: String,
     pub sha256: String,
@@ -296,7 +356,6 @@ pub struct FirmwareRecord {
 
 /// What a capture that passed `check` may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub struct Plan {
     /// The boot disk's target.
     pub boot_target: String,
@@ -319,6 +378,14 @@ fn check_libvirt(version: u32) -> Result<()> {
     Ok(())
 }
 
+/// The refusal for a VM that no create tool of this server made, which includes one that only `manage_vms` lists.
+pub fn not_owned(vm: &str) -> anyhow::Error {
+    anyhow!(
+        "VM '{vm}' was not created by this server, so it cannot be captured; import its disk, or capture a copy that a \
+         create tool made"
+    )
+}
+
 /// Decides whether the VM in `facts` may be captured, and what the capture may take.
 ///
 /// # Errors
@@ -329,15 +396,11 @@ fn check_libvirt(version: u32) -> Result<()> {
 /// no boot disk; the boot disk's format differs between definition and volume, or a raw boot disk starts with the
 /// qcow2 magic; the name is no hostname, a config template's, or in use; or `manage.max_templates`,
 /// `manage.max_disk_gib`, `manage.max_template_gib` or the free space would be passed. A live mark fails with `Captured`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
 pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     check_libvirt(facts.libvirt_version)?;
     let vm = &facts.vm;
     let Some(owner) = &facts.owner else {
-        bail!(
-            "VM '{vm}' was not created by this server, so it cannot be captured; import its disk, or capture a copy \
-             that a create tool made"
-        );
+        return Err(not_owned(vm));
     };
     if let Some(mark) = &facts.live_mark {
         return Err(Captured {
@@ -664,6 +727,39 @@ mod tests {
         holder.unlock().unwrap();
         assert!(!HostProbe.held(&path).unwrap());
         holder.try_lock().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_take_of_the_capture_lock_is_refused_and_a_dropped_one_is_free_again() {
+        let dir = std::env::temp_dir().join(format!(
+            "virtmanager-mcp-capture-take-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The directory does not exist yet: `take` makes it, for this account only.
+        let path = dir.join("cache").join("capture-t-x.lock");
+        let first = CaptureLock::take(&path).unwrap();
+        assert_eq!(first.path(), path);
+        assert!(HostProbe.held(&path).unwrap());
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o700
+        );
+        let err = CaptureLock::take(&path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another capture holds"),
+            "{err:#}"
+        );
+        // Another template's lock is another file.
+        let other = CaptureLock::take(&dir.join("cache").join("capture-t-y.lock")).unwrap();
+        drop(first);
+        assert!(!HostProbe.held(&path).unwrap());
+        let again = CaptureLock::take(&path).unwrap();
+        drop((again, other));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

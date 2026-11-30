@@ -37,9 +37,11 @@ use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
 pub(crate) mod import;
+mod template_capture;
 mod template_delete;
 
 pub use import::{NewTemplate, PreparedImport, prepare_import};
+pub use template_capture::{NewCapture, PreparedCapture, prepare_capture};
 pub use template_delete::delete_template;
 
 /// XML namespace of the metadata element that marks VMs created by this server.
@@ -266,6 +268,31 @@ enum CaptureState {
     Stale,
 }
 
+/// The capture mark in `owner`, with the refusals every reader shares: a mark that cannot be read fails, because it
+/// cannot be called stale, and so does one whose lock cannot be probed. `None` for an element without a mark. The
+/// `bool` says whether the mark is live at `now`.
+///
+/// # Errors
+///
+/// Fails when the attribute is unreadable or the probe cannot tell whether the lock is held.
+pub(crate) fn read_mark(
+    name: &str,
+    owner: &Owner,
+    now: u64,
+    probe: &impl LockProbe,
+) -> Result<Option<(Mark, bool)>> {
+    let Some(mark) = owner
+        .mark()
+        .with_context(|| format!("VM '{name}' has an unreadable capture mark and is refused; remove the capturing attribute from its owner element once no capture runs"))?
+    else {
+        return Ok(None);
+    };
+    let live = mark.live(now, probe).with_context(|| {
+        format!("cannot tell whether the capture of VM '{name}' is still running")
+    })?;
+    Ok(Some((mark, live)))
+}
+
 /// Reads the capture mark of `vm` at `now`. A live mark is the refusal `Captured`; an unreadable one fails too.
 fn capture_state(
     vm: &impl CaptureSubject,
@@ -276,24 +303,16 @@ fn capture_state(
         return Ok(CaptureState::Unowned);
     };
     let name = vm.name();
-    let Some(mark) = owner
-        .mark()
-        .with_context(|| format!("VM '{name}' has an unreadable capture mark and is refused; remove the capturing attribute from its owner element once no capture runs"))?
-    else {
-        return Ok(CaptureState::Unmarked);
-    };
-    let live = mark.live(now, probe).with_context(|| {
-        format!("cannot tell whether the capture of VM '{name}' is still running")
-    })?;
-    if live {
-        return Err(Captured {
+    match read_mark(&name, &owner, now, probe)? {
+        None => Ok(CaptureState::Unmarked),
+        Some((mark, true)) => Err(Captured {
             vm: name,
             template: mark.template,
             capture_id: mark.capture_id,
         }
-        .into());
+        .into()),
+        Some((_, false)) => Ok(CaptureState::Stale),
     }
-    Ok(CaptureState::Stale)
 }
 
 /// What a call that changes a VM does with a stale capture mark, one that no longer claims the VM.
@@ -400,7 +419,6 @@ fn redefine_with_capturing(hv: &Hypervisor, dom: &Domain, mark: Option<&Mark>) -
 /// # Errors
 ///
 /// Fails as `with_capturing` does, or when libvirt refuses the redefinition.
-#[expect(dead_code, reason = "first caller: unit 19")]
 pub fn set_mark(hv: &Hypervisor, _held: &Held, dom: &Domain, mark: &Mark) -> Result<()> {
     redefine_with_capturing(hv, dom, Some(mark))
 }
@@ -410,7 +428,6 @@ pub fn set_mark(hv: &Hypervisor, _held: &Held, dom: &Domain, mark: &Mark) -> Res
 /// # Errors
 ///
 /// Fails when the VM has no owner element or libvirt refuses the redefinition.
-#[expect(dead_code, reason = "first caller: unit 19")]
 pub fn clear_mark(hv: &Hypervisor, _held: &Held, dom: &Domain) -> Result<()> {
     redefine_with_capturing(hv, dom, None)
 }
@@ -2001,7 +2018,7 @@ pub fn disk_pool_dir(hv: &Hypervisor) -> Option<PathBuf> {
 }
 
 /// The directory `pool` keeps its volumes in, from its XML target path; `None` when the pool has none.
-fn pool_dir(pool: &StoragePool) -> Result<Option<PathBuf>> {
+pub(crate) fn pool_dir(pool: &StoragePool) -> Result<Option<PathBuf>> {
     hypervisor::pool_target(&pool.get_xml_desc(0)?)
 }
 
@@ -2724,7 +2741,7 @@ fn check_disk(m: &Manage, gib: u64) -> Result<()> {
 /// A secure loader alone cannot tell setup from on. The mode the owner element records (`recorded`) settles that;
 /// without one, the variables template's file name does (`template_without_keys`), as for a VM made before the mode
 /// was recorded. The record never overrides what the definition says about Secure Boot being off.
-fn secure_boot_state(
+pub(crate) fn secure_boot_state(
     os: roxmltree::Node<'_, '_>,
     recorded: Option<SecureBoot>,
 ) -> Option<SecureBoot> {
@@ -2761,7 +2778,7 @@ fn template_without_keys(os: roxmltree::Node<'_, '_>) -> bool {
 }
 
 /// Whether a domain's `<pm>` enables suspend to disk.
-fn suspends_to_disk(root: roxmltree::Node<'_, '_>) -> bool {
+pub(crate) fn suspends_to_disk(root: roxmltree::Node<'_, '_>) -> bool {
     child(root, "pm")
         .and_then(|pm| child(pm, "suspend-to-disk"))
         .and_then(|n| n.attribute("enabled"))
@@ -3231,7 +3248,7 @@ fn running_hint(dom: &Domain) -> &'static str {
     }
 }
 
-fn inactive_xml(dom: &Domain) -> Result<String> {
+pub(crate) fn inactive_xml(dom: &Domain) -> Result<String> {
     Ok(dom.get_xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)?)
 }
 
@@ -3278,7 +3295,7 @@ fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::
 }
 
 /// Value of a top-level memory element (`memory`, `currentMemory`) in KiB.
-fn kib_text(xml: &str, tag: &str) -> Option<u64> {
+pub(crate) fn kib_text(xml: &str, tag: &str) -> Option<u64> {
     let doc = roxmltree::Document::parse(xml).ok()?;
     let n = child(doc.root_element(), tag)?;
     let v: u64 = n.text()?.trim().parse().ok()?;

@@ -85,7 +85,7 @@ pub struct Source {
 const COMPRESSED: [&str; 5] = [".zst", ".gz", ".xz", ".bz2", ".zip"];
 
 /// The magic a qcow2 file starts with.
-const QCOW2_MAGIC: [u8; 4] = *b"QFI\xfb";
+pub(crate) const QCOW2_MAGIC: [u8; 4] = *b"QFI\xfb";
 
 /// A format that is neither raw nor qcow2, told by its first bytes.
 struct Foreign {

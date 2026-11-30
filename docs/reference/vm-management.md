@@ -206,8 +206,8 @@ each value:
 `manage.agent_templates`, which needs `manage.create`, is the switch for templates that agents make. While it is on,
 the template tools are shown and expiry runs even when the config has no template, and the server reads the records of
 agent-made templates from `disk_pool`. A record is the volume `tpl@<name>.meta`, a 64 KiB JSON document with its own
-checksum, beside the template's disk `tpl@<name>.qcow2` or `tpl@<name>.img`. `template_create` writes them for an
-imported image, as the next section describes.
+checksum, beside the template's disk `tpl@<name>.qcow2` or `tpl@<name>.img`. `template_create` writes them, for an
+imported image and for a captured VM, as the next two sections describe.
 
 ### Import an image as a template
 
@@ -281,6 +281,56 @@ volume. A config template, which has no record, keeps the volume it names.
   reasons appear in `incomplete`;
 - its seed is `nocloud` and its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
 
+### Capture a VM as a template
+
+`template_create` with `vm` instead of `image` captures a VM that this server created, as a template that
+`create_vm_from_template` makes VMs from. It needs `manage.create` and `manage.agent_templates`, and read-only mode
+hides it. The call takes the `name` of the new template, by the rules of an import, the `vm`, and optionally `seed`,
+which defaults to `"nocloud"` for a Linux guest and `"none"` for a Windows one. It refuses `image`, `format`, `os`,
+`firmware`, `secure_boot`, `tpm`, `memory_mib`, `vcpus` and `hibernate` beside `vm`, because the template takes the
+operating system (Windows when the definition has Hyper-V enlightenments), firmware, Secure Boot mode, TPM, memory,
+vCPUs, hibernation, machine type and disk bus from the VM's definition.
+
+The template holds the boot disk as one standalone qcow2, with its backing chain merged and its internal snapshots
+dropped, and, for a UEFI VM, a copy of the VM's own `<vm>.vars` as `tpl@<name>.vars`. It holds no seed disk, no CD-ROM
+and no TPM state. Hardware that a record cannot hold, such as a `<hostdev>`, is left out, and the reply names it. A
+hibernated guest carries its hibernation image in its swap, and a capture copies it, so shut such a guest down first.
+
+The call refuses, with nothing changed, in these cases:
+
+- the VM is not one that a create tool made, which includes a VM that only `manage_vms` lists, or it is not shut off;
+- a live capture mark claims the VM, or a mark on it cannot be read;
+- the VM is a UEFI one without a `<vm>.vars` volume in the pool, without the firmware record that the server writes at
+  the VM's first start, or whose firmware code file no longer has the recorded SHA-256;
+- the VM has a writable disk besides the boot disk, or a boot disk whose format in its definition differs from the
+  format libvirt reports for the volume, or a raw boot disk whose first 4 KiB begin with the qcow2 magic, because
+  libvirt would read such a disk as a qcow2 that names a backing file of the guest's choosing, or a boot disk outside
+  `manage.disk_pool` or above `manage.max_disk_gib`;
+- the name is in use, `manage.max_templates` or `manage.max_template_gib` would be passed, counting the space of the
+  imports and captures that run, or the copy does not fit the pool's free space for an ordinary user. The estimate is
+  the boot disk's allocated size with its backing chain;
+- libvirt is older than 10.10.
+
+Under the management lock the call takes the capture lock `~/.cache/virtmanager-mcp/capture-<name>.lock`, reads and
+checks the facts after a rescan of the pool, reserves the copy's space and the name, marks the VM with a `capturing`
+attribute on its owner element, and writes the record in state `building`. The copy then runs in the background on its
+own libvirt connection and holds the lock. It copies the boot disk and the variables, and confirms that the VM is
+still shut off and that the modification times of its disk and variables are those it read when it marked the VM. Only
+then does the record say `ready`. The mark goes, and the lock is let go. The call waits up to `limits.max_wait_secs`
+and replies with the template, or with a transfer ID that `wait_for`'s `transfer_done` reports; the ID is also the
+template's ID in `list_templates`. A capture takes one of `limits.max_transfers`, and a call that finds none free
+undoes the mark and the record before it refuses.
+
+While the mark is live, every call that changes the VM, including `start_vm` and `stop_vm`, and the expiry sweep,
+refuses and names the template. A mark whose capture lock is free, in a process of the same account, is stale, and the
+next call on the VM clears it. A process that cannot see the lock honours a mark for 24 hours. Other libvirt clients
+ignore the mark, and the confirm step catches what they change.
+
+A failed copy deletes the volumes it made and the record, and clears the mark. When the server cannot delete a volume,
+the record stays so that `template_delete` finds the volume, and the error names both. A record that cannot be written
+as `ready` stays with the volumes as an incomplete template, and the error says how to remove them. A copy that hangs
+inside libvirt holds the capture lock until the server ends, and there is no cancel.
+
 ### Delete a template
 
 `template_delete` deletes an agent-made template, finished, half-built or damaged. It needs `manage.agent_templates` and
@@ -295,10 +345,11 @@ can be made from the template while the call checks and deletes. It then refuses
   reply gives the count, and the server log names the volumes. Delete the VMs made from the template first.
 - A volume of an active pool cannot be read, so the server cannot tell whether it backs onto the template. The reply
   names the volume and why.
-- The record does not say `ready`, and an import of the template is under way in this server: its transfer runs, or the
-  `template_create` call that started it holds the name and has not started the transfer yet. Wait for it with
-  `wait_for` and a lone `transfer_done` condition. Once no import runs, the same call deletes a template whose record
-  says `building` or does not parse, and a template with no disk volume at all.
+- The record does not say `ready`, and an import or a capture of the template is under way: the transfer of an import
+  runs, the `template_create` call that started the import or the capture holds the name and has not started the
+  transfer yet, or the capture lock of the template is held. Wait for it with `wait_for` and a lone `transfer_done`
+  condition. Once nothing runs, the same call deletes a template whose record says `building` or does not parse, and a
+  template with no disk volume at all.
 - The pool has no record `tpl@<name>.meta` for the name. Volumes that carry a template's name but have no record are no
   template: the reply names them and the `virsh vol-delete` commands that remove them.
 

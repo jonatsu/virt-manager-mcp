@@ -154,7 +154,8 @@ the directories that their paths imply. [`config.example.toml`](../../config.exa
 Every copy waits up to `limits.max_wait_secs`. A longer copy goes on in the background and replies with a transfer ID.
 Call `wait_for` with a lone `transfer_done` condition to learn how it ended. A template import from `template_create`
 runs the same way, with the template's name as its owner; see [Import an image as a
-template](vm-management.md#import-an-image-as-a-template).
+template](vm-management.md#import-an-image-as-a-template). A capture of a VM runs the same way, with the VM as its
+owner; see [Capture a VM as a template](vm-management.md#capture-a-vm-as-a-template).
 
 At most `limits.max_transfers` copies run at once, and the server keeps the newest 64 results. A background copy lives
 in the server process, so it ends when the server does.

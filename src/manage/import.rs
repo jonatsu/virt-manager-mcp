@@ -323,6 +323,14 @@ fn plan_import(
     })
 }
 
+/// The seed a template gets when its maker names none: a seed disk for Linux, none for Windows.
+pub(super) fn default_seed(os: GuestOs) -> Seed {
+    match os {
+        GuestOs::Linux => Seed::Nocloud,
+        GuestOs::Windows => Seed::None,
+    }
+}
+
 /// The record of a template in state `building`, which claims its name until the upload ends.
 fn building_record(t: &NewTemplate, id: &str, now: u64) -> Record {
     Record {
@@ -340,25 +348,16 @@ fn building_record(t: &NewTemplate, id: &str, now: u64) -> Record {
         tpm: t.tpm,
         memory_mib: t.memory_mib,
         vcpus: t.vcpus,
-        seed: t.seed.unwrap_or(match t.os {
-            GuestOs::Linux => Seed::Nocloud,
-            GuestOs::Windows => Seed::None,
-        }),
+        seed: t.seed.unwrap_or(default_seed(t.os)),
         hibernate: t.hibernate,
         created: now,
     }
 }
 
-/// The reply of a finished import.
-fn import_reply(name: &str, record: &Record, format: Format, size: ImageSize) -> String {
-    let mut out = format!(
-        "imported template '{name}' (id {}): a {} GiB {} disk holding {} GiB of data",
-        record.capture_id,
-        image::gib_text(size.virtual_size),
-        format.as_str(),
-        image::gib_text(size.data_len),
-    );
-    out.push_str(match (record.firmware, record.secure_boot) {
+/// The firmware, Secure Boot mode, TPM and hibernation a record holds, as the words that follow a template's size in a
+/// reply, each led by a comma.
+pub(super) fn hardware_words(record: &Record) -> String {
+    let mut out = String::from(match (record.firmware, record.secure_boot) {
         (Firmware::Bios, _) => ", BIOS",
         (Firmware::Uefi, SecureBoot::On) => ", UEFI",
         (Firmware::Uefi, SecureBoot::Off) => ", UEFI without Secure Boot",
@@ -370,6 +369,19 @@ fn import_reply(name: &str, record: &Record, format: Format, size: ImageSize) ->
     if record.hibernate {
         out.push_str(", hibernation on");
     }
+    out
+}
+
+/// The reply of a finished import.
+fn import_reply(name: &str, record: &Record, format: Format, size: ImageSize) -> String {
+    let mut out = format!(
+        "imported template '{name}' (id {}): a {} GiB {} disk holding {} GiB of data",
+        record.capture_id,
+        image::gib_text(size.virtual_size),
+        format.as_str(),
+        image::gib_text(size.data_len),
+    );
+    out.push_str(&hardware_words(record));
     out.push_str(&format!(
         ", seed {}; make VMs from it with create_vm_from_template",
         record.seed.as_str()
@@ -431,7 +443,7 @@ pub(super) fn check_owner(
     };
     if found.capture_id != id {
         return Err(RecordLeft::NotMine(format!(
-            "the record '{meta}' belongs to another import (id {}), not to this one (id {id}), so it was left as it \
+            "the record '{meta}' belongs to another import or capture (id {}), not to this one (id {id}), so it was left as it \
              is",
             found.capture_id
         )));
@@ -440,7 +452,7 @@ pub(super) fn check_owner(
 }
 
 /// Writes `ready` as the record of template `name` once the record there is the import `id`'s own.
-fn publish_record(
+pub(super) fn publish_record(
     store: &dyn RecordStore,
     name: &str,
     id: &str,
@@ -467,7 +479,7 @@ fn remove_record(
 /// How to remove the leftovers of template `name`, whose record still exists: the tool `template_delete` where agents
 /// may use it, and otherwise the `virsh` commands for `volumes`. A volume with no record is no template, so a caller
 /// with one gives the commands itself.
-fn removal(config: &Config, name: &str, volumes: &[&str]) -> String {
+pub(super) fn removal(config: &Config, name: &str, volumes: &[&str]) -> String {
     if templates::delete_offered(config) {
         format!("template_delete, with the name '{name}'")
     } else {
@@ -481,7 +493,7 @@ fn removal(config: &Config, name: &str, volumes: &[&str]) -> String {
 
 /// What a failed import tells about a record it left: the tool or command that removes one it could not delete, or why
 /// it was not touched.
-fn left_note(config: &Config, name: &str, left: &RecordLeft) -> String {
+pub(super) fn left_note(config: &Config, name: &str, left: &RecordLeft) -> String {
     let meta = volnames::template_meta_name(name);
     match left {
         RecordLeft::NotMine(why) => why.clone(),
@@ -492,7 +504,7 @@ fn left_note(config: &Config, name: &str, left: &RecordLeft) -> String {
         ),
         RecordLeft::Failed(cause) => orphan_note(config, &meta, cause),
         RecordLeft::Unreadable(cause) => format!(
-            "the record '{meta}' could not be read ({cause}), so it was left as it is; if it is this import's, remove it \
+            "the record '{meta}' could not be read ({cause}), so it was left as it is; if it is this one's, remove it \
              with: {}",
             removal(config, name, &[&meta])
         ),
@@ -693,7 +705,11 @@ impl ImportSteps for LibvirtImport<'_> {
 }
 
 /// Deletes the record of template `name` through the shared connection, once it is the import `id`'s own.
-fn delete_record(hv: &Hypervisor, name: &str, id: &str) -> std::result::Result<(), RecordLeft> {
+pub(super) fn delete_record(
+    hv: &Hypervisor,
+    name: &str,
+    id: &str,
+) -> std::result::Result<(), RecordLeft> {
     hv.with_conn(|conn| {
         let pool = disk_pool(conn, &hv.config.manage)?;
         Ok(remove_record(&PoolStore { conn, pool: &pool }, name, id))
@@ -704,7 +720,10 @@ fn delete_record(hv: &Hypervisor, name: &str, id: &str) -> std::result::Result<(
 /// Deletes whatever record volume template `name` has, through the shared connection. Only `prepare_import` calls it,
 /// under the manage lock and right after it found the name free, when the failed write of its own record may have left
 /// a damaged one that no ownership check could read.
-fn discard_claimed_record(hv: &Hypervisor, name: &str) -> std::result::Result<(), RecordLeft> {
+pub(super) fn discard_claimed_record(
+    hv: &Hypervisor,
+    name: &str,
+) -> std::result::Result<(), RecordLeft> {
     hv.with_conn(|conn| {
         let pool = disk_pool(conn, &hv.config.manage)?;
         let store = PoolStore { conn, pool: &pool };
@@ -720,7 +739,7 @@ fn discard_claimed_record(hv: &Hypervisor, name: &str) -> std::result::Result<()
 
 /// Reads what the pool holds of templates and what an ordinary user can still write there, after a rescan whose
 /// failure fails the read: a listing that could not be refreshed may hide a template.
-fn read_pool(hv: &Hypervisor, conn: &Connect) -> Result<PoolFacts> {
+pub(crate) fn read_pool(hv: &Hypervisor, conn: &Connect) -> Result<PoolFacts> {
     let pool = disk_pool(conn, &hv.config.manage)?;
     hypervisor::refresh_pool(&pool).map_err(|message| {
         anyhow!(
@@ -1516,7 +1535,7 @@ mod tests {
             self.calls.push(step);
             if self.not_mine.contains(&step) {
                 return Err(RecordLeft::NotMine(
-                    "the record 'tpl@t-img.meta' belongs to another import (id other), not to this one (id mine), so \
+                    "the record 'tpl@t-img.meta' belongs to another import or capture (id other), not to this one (id mine), so \
                      it was left as it is"
                         .into(),
                 ));
@@ -1607,7 +1626,7 @@ mod tests {
         assert_eq!(fake.calls, ["stage", "delete_record"]);
         assert!(
             msg.starts_with("the upload broke; ")
-                && msg.contains("belongs to another import (id other)")
+                && msg.contains("belongs to another import or capture (id other)")
                 && !msg.contains("vol-delete"),
             "{msg}"
         );
@@ -1619,7 +1638,7 @@ mod tests {
         let msg = format!("{:#}", run(&mut fake).unwrap_err());
         assert_eq!(fake.calls, ["stage", "publish"]);
         assert!(
-            msg.contains("belongs to another import (id other)")
+            msg.contains("belongs to another import or capture (id other)")
                 && msg.contains("vol-delete --pool agent-vms tpl@t-img.qcow2")
                 && !msg.contains("tpl@t-img.meta --")
                 && !msg.contains("vol-delete --pool agent-vms tpl@t-img.meta"),

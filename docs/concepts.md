@@ -48,8 +48,9 @@ The documentation uses these words in one sense each:
 - **Volume:** a file in a libvirt storage pool. The VMs the server creates keep their disks as volumes in
   `manage.disk_pool`.
 - **Template:** a qcow2 or raw volume in `manage.disk_pool`, registered under a name, that the server makes VMs from.
-  Each VM gets a thin overlay on it, so the template itself never changes. An image becomes a template in one of two
-  ways. The operator copies it into the pool and registers it with a `[manage.templates.<name>]` entry in the config.
-  Or, with `manage.agent_templates` on, an agent imports it with `template_create`, and the server records the
-  template in the pool. `template_delete` removes a template that agents made.
+  Each VM gets a thin overlay on it, so the template itself never changes. A template comes from one of three routes.
+  The operator copies an image into the pool and registers it with a `[manage.templates.<name>]` entry in the config.
+  Or, with `manage.agent_templates` on, an agent imports an image with `template_create` and `image`, or captures a
+  shut-off VM that the server created with `template_create` and `vm`, which copies the VM's boot disk and, for a UEFI
+  VM, its variables; the server records either one in the pool. `template_delete` removes a template that agents made.
 - **Screenshot:** a picture of a VM's screen. It is never called an image.
