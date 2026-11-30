@@ -1,47 +1,14 @@
 # virtmanager-mcp
 
-virtmanager-mcp is a server for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), which lets AI
-agents call tools. It gives coding agents guarded access to virtual machines on a Linux host that runs QEMU/KVM
-through libvirt, with Linux and Windows guests. Agents can create disposable test VMs from templates or installer
-ISOs, snapshot, reset and delete them, and fully control them. They can also work in other VMs on the host that the
-operator opts in. Inside a VM, agents run commands and long jobs, read and write files, and copy files and
-directories to and from the host. They also read the serial console, take screenshots, type and click, and see
-crashes and resource use. The operator's config decides which VMs and host directories an agent can reach, and
-every default denies, so the operator's other VMs stay out of reach.
+virtmanager-mcp gives AI agents the tools to manage and control VMs on a libvirt/QEMU host. An agent can create,
+configure, run, snapshot and delete VMs, and work inside them: run commands, move files, read the console, see the
+screen and type, and find out what happened. The operator grants which VMs and which operations an agent may use, and
+nothing outside that grant is reachable. The host is Linux, and the guests are Linux and Windows.
 
-This repository is a GPL-2.0 fork of
-[KubeRl/MCP-Server-For-VirtManager-AI](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI) that diverges from
-upstream and takes upstream changes case by case. The host is Linux, and the guests are Linux and Windows.
-
-## Goals
-
-### Purpose
-
-virtmanager-mcp gives coding agents access to deploy and manage virtual machines on a QEMU/KVM host managed by libvirt.
-It gives agents tools to create, manage and fully control disposable test VMs, and also lets them control any other VM
-on that same host that the operator opts in, when asked to. It does both without putting the operator's other VMs at
-risk.
-
-Safety and usability both count. Guardrails default to deny, and each one stays proportionate to the risk it
-covers. A guardrail that makes an ordinary agent task impractical is a defect, just as a gap in one is. When the
-two truly conflict, safety wins, and the design that settles the conflict shows how safety still holds.
-
-### Scope
-
-In scope:
-
-- a Linux host running QEMU/KVM through libvirt, with Linux and Windows guests;
-- the outcomes in the [roadmap](docs/plans/fork-roadmap.md);
-- upstream changes, taken case by case.
-
-Out of scope:
-
-- other hypervisors and other libvirt drivers, such as Xen or LXC, and cloud providers;
-- a replacement for virt-manager's graphical interface;
-- keeping up with upstream as an aim of its own;
-- the roadmap's parked ideas, until an outcome takes them up.
-
-The success signals, the method and the rules for changing these goals are on the [project goals](docs/goals.md) page.
+It is a server for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), which lets AI agents call
+tools. The project's goals, constraints and scope are on the [project goals](docs/goals.md) page. It began as a GPL-2.0
+fork of [KubeRl/MCP-Server-For-VirtManager-AI](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI) and has
+diverged from it.
 
 ## What agents can do
 
@@ -205,5 +172,5 @@ Only `qemu:///system` is tested.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to send a change, the version rules and the release steps.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability.
-- [docs/goals.md](docs/goals.md): the success signals, method and rules for changing the goals.
+- [docs/goals.md](docs/goals.md): the purpose, goals, constraints, success signals and scope.
 - [docs/plans/fork-roadmap.md](docs/plans/fork-roadmap.md): planned work.

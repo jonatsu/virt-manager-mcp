@@ -1,10 +1,10 @@
 # Fork roadmap
 
 This fork, `jonatsu/virt-manager-mcp`, adapts
-[`KubeRl/MCP-Server-For-VirtManager-AI`](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI) so that coding
-agents can create, snapshot and destroy throwaway test VMs on a libvirt host. It branched from upstream commit
-`f47d3c3`, does not merge upstream regularly, and takes upstream changes case by case. The project's purpose, success
-signals and scope are in the [README's goals](../../README.md#goals). The evidence behind the plan is
+[`KubeRl/MCP-Server-For-VirtManager-AI`](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI) so that AI
+agents can manage and control VMs on a libvirt host. It branched from upstream commit `f47d3c3` and takes no upstream
+change by default, only a good feature case by case. The project's purpose, goals, constraints, success signals and
+scope are in the [project goals](../goals.md). The evidence behind the plan is
 in [`2026-11-09-vm-management-mcp-evaluation.md`](../research/2026-11-09-vm-management-mcp-evaluation.md), and the
 test bed is in [`tests/testbed/`](../../tests/testbed/README.md).
 

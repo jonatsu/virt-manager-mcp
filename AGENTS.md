@@ -1,13 +1,13 @@
 # virtmanager-mcp
 
-This repository is a Rust MCP server that gives AI agents guarded access to libvirt VMs. It is a GPL-2.0 fork of
-`KubeRl/MCP-Server-For-VirtManager-AI` that diverges from upstream and takes upstream changes case by case.
+This repository is a Rust MCP server that gives AI agents the tools to manage and control libvirt VMs. It began as a
+GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream change by default.
 
 ## Ground rules
 
-- Work within the project's goals: purpose and scope are in the `## Goals` section of `README.md`, and the success
-  signals, method and rules for changing them are in `docs/goals.md`. A change to them needs the project owner's
-  approval, so stop and ask before work that would break a goal or widen the scope.
+- Work within the project's goals in `docs/goals.md`: its purpose, goals, constraints, success signals and scope. A
+  change to them needs the user's approval, so stop and ask before work that would break a goal or a constraint, or
+  widen the scope.
 - Track planned work in `docs/plans/fork-roadmap.md`, and mark each item done in the commit that lands it.
 - Keep dated evidence in `docs/research/`. Cite it from the roadmap rather than copying it.
 - Treat `example-global-CLAUDE.md` and `example-global-AGENTS.md` as example instruction files for the server's users.
