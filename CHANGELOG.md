@@ -6,6 +6,8 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
 ### Added
 
 - `manage.agent_templates`, off by default and refused unless `manage.create` is on, is the switch for templates that
@@ -321,4 +323,5 @@ The first release of this fork. It covers every change since upstream's `v1.0`, 
 [0.4.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.3.0...v0.4.0
 [0.5.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.4.0...v0.5.0
 [0.5.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.0...v0.5.1
-[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.1...HEAD
+[0.6.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.1...v0.6.0
+[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.0...HEAD
