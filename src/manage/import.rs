@@ -623,17 +623,47 @@ fn read_pool(hv: &Hypervisor, conn: &Connect) -> Result<PoolFacts> {
     })?;
     let dir = pool_dir(&pool)?.context("the disk pool has no directory to measure")?;
     let free = image::unprivileged_free_bytes(&dir)?;
-    let mut template_volumes = Vec::new();
-    for vol in pool.list_all_volumes(0)? {
-        let name = vol.get_name()?;
-        if template_of(&name).is_some() {
-            template_volumes.push((name, vol.get_info()?.allocation));
-        }
-    }
+    let failure = |e: virt::error::Error| (e.code(), e.message().to_string());
+    let template_volumes = template_volumes_of(
+        pool.list_all_volumes(0)?,
+        |vol| vol.get_name().map_err(failure),
+        |vol| vol.get_info().map(|info| info.allocation).map_err(failure),
+    )?;
     Ok(PoolFacts {
         template_volumes,
         free,
     })
+}
+
+/// A lookup's failure as libvirt's error number and message.
+type LookupFailure = (ErrorNumber, String);
+
+/// The name and allocated bytes of each template volume among `volumes`. A volume that vanished since the listing, which
+/// libvirt reports as no such volume, is left out: a template's own import or delete can remove one at any time. Any
+/// other failure fails the read, because the caps and the free space would then rest on a guess.
+fn template_volumes_of<V>(
+    volumes: Vec<V>,
+    name_of: impl Fn(&V) -> std::result::Result<String, LookupFailure>,
+    allocation_of: impl Fn(&V) -> std::result::Result<u64, LookupFailure>,
+) -> Result<Vec<(String, u64)>> {
+    let gone = |failure: &LookupFailure| failure.0 == ErrorNumber::NoStorageVolume;
+    let mut found = Vec::new();
+    for volume in &volumes {
+        let name = match name_of(volume) {
+            Ok(name) => name,
+            Err(failure) if gone(&failure) => continue,
+            Err(failure) => bail!("cannot read a volume of the disk pool: {}", failure.1),
+        };
+        if template_of(&name).is_none() {
+            continue;
+        }
+        match allocation_of(volume) {
+            Ok(bytes) => found.push((name, bytes)),
+            Err(failure) if gone(&failure) => {}
+            Err(failure) => bail!("cannot read volume '{name}': {}", failure.1),
+        }
+    }
+    Ok(found)
 }
 
 /// Checks an import and claims its name and its space.
@@ -718,6 +748,47 @@ mod tests {
             seed: None,
             hibernate: false,
         }
+    }
+
+    fn gone() -> LookupFailure {
+        (ErrorNumber::NoStorageVolume, "no storage vol".into())
+    }
+
+    #[test]
+    fn a_template_volume_that_vanished_mid_listing_is_skipped_and_any_other_failure_fails_the_read()
+    {
+        let name = |v: &(&str, Option<u64>)| Ok(v.0.to_string());
+        let size = |v: &(&str, Option<u64>)| v.1.ok_or_else(gone);
+        let vols = vec![
+            ("tpl@t-a.qcow2", Some(3 * MIB)),
+            ("some-vm.qcow2", Some(9 * MIB)),
+            ("tpl@t-b.qcow2", None),
+            ("tpl@t-a.meta", Some(MIB)),
+        ];
+        assert_eq!(
+            template_volumes_of(vols, name, size).unwrap(),
+            [
+                ("tpl@t-a.qcow2".to_string(), 3 * MIB),
+                ("tpl@t-a.meta".to_string(), MIB)
+            ]
+        );
+        // The same volume vanishing at the name lookup is skipped too.
+        let no_name = |_: &(&str, Option<u64>)| Err(gone());
+        assert!(
+            template_volumes_of(vec![("tpl@t-b.qcow2", None)], no_name, size)
+                .unwrap()
+                .is_empty()
+        );
+        // Any other failure fails the read, and says what failed.
+        let busy = || (ErrorNumber::InternalError, "pool is busy".to_string());
+        let broken_size = |_: &(&str, Option<u64>)| Err(busy());
+        let broken_name = |_: &(&str, Option<u64>)| Err(busy());
+        let err =
+            template_volumes_of(vec![("tpl@t-b.qcow2", Some(MIB))], name, broken_size).unwrap_err();
+        assert!(format!("{err:#}").contains("pool is busy"), "{err:#}");
+        let err =
+            template_volumes_of(vec![("tpl@t-b.qcow2", Some(MIB))], broken_name, size).unwrap_err();
+        assert!(format!("{err:#}").contains("pool is busy"), "{err:#}");
     }
 
     fn refusal(config: &Config, t: &NewTemplate) -> String {
