@@ -134,6 +134,7 @@ firmware = "bios"             # or "uefi"; os = "linux" (default) or "windows"
 # secure_boot = "off"                                # UEFI only: "on" (default), "off" or "setup"
 description = "Debian 13 with qemu-guest-agent"
 # user_data = "/etc/virtmanager-mcp/debian13.yaml"   # optional cloud-config for every new VM
+# memory_mib = 2048                                  # optional hardware: also vcpus, tpm and hibernate
 ```
 
 `create = true` and `disk_pool` are required: the template tools appear only while `manage.create` is on and at least
@@ -166,10 +167,16 @@ A template table takes these keys:
 | `secure_boot` | UEFI only. `"on"`, `"off"` for a boot loader that is not signed, or `"setup"` for firmware with no keys enrolled. `true` and `false` also work, as `"on"` and `"off"`. | `"on"` |
 | `description` | The text `list_templates` shows. | Empty |
 | `user_data` | The path of a cloud-config file that goes into the seed of every new VM. Its first line must be `#cloud-config`, and it must not exceed 1 MiB. | Only the `#cloud-config` line |
+| `memory_mib` | The memory of a new VM in MiB, at least 256. | 1024, or `max_memory_mib` if lower |
+| `vcpus` | The vCPUs of a new VM. | 2, or `max_vcpus` if lower |
+| `tpm` | Gives a new VM an emulated TPM 2.0. Windows 11 needs one. | `false` |
+| `hibernate` | Lets a new VM hibernate, as `hibernate` does for `create_vm`. | `false` |
 
 The template name is the table name. It uses lowercase letters, digits and hyphens, starts with a letter, does not end
 with a hyphen, and has at most 63 characters, the rule for a hostname. The server refuses to start when a name or a
-`volume` breaks these rules, or when `secure_boot` is `"off"` or `"setup"` with `firmware = "bios"`.
+`volume` breaks these rules, when `secure_boot` is `"off"` or `"setup"` with `firmware = "bios"`, or when `vcpus` is 0
+or `memory_mib` is below 256. A `vcpus` or `memory_mib` above the limits is not refused at start-up, because the
+limits may change: the call that makes a VM from the template is refused and names the limit.
 
 `networks` is optional for templates. Without `manage.networks`, a VM made from a template gets no network interface.
 Its guest agent still works, because the agent talks to the host over its own virtio channel, not over a network. With
@@ -184,7 +191,8 @@ With another client, restart the client, or the proxy that starts the server.
 ## Check it
 
 Ask an agent to call `list_templates`. It lists each usable template with its description, `os`, `firmware`,
-`secure_boot_mode` and the number of VMs made from it.
+`secure_boot_mode`, `tpm`, `hibernate`, `memory_mib` and `vcpus` (null where the template records none) and the number
+of VMs made from it.
 
 The server checks a template every time it uses it, and hides one that fails. A template is hidden when:
 

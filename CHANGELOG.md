@@ -13,6 +13,13 @@ Notable changes for people who run the server and for the agents that use it, ne
   `manage.create` and `manage.delete` rules as before, and the expiry sweep runs although the config has no template.
   No tool makes a template yet, so `list_templates` returns an empty list when the config has none.
 
+- A config template may record hardware: `memory_mib`, `vcpus`, `tpm` and `hibernate`. A VM made from it takes those
+  values, and `create_vm_from_template` has new parameters `tpm`, `hibernate`, `firmware` and `secure_boot`, besides
+  the existing `vcpus` and `memory_mib`, to override them. A recorded or chosen value above `manage.max_vcpus`,
+  `manage.max_memory_mib` or `manage.max_total_memory_mib` refuses the call and names the limit. The template's disk
+  may still grow and never shrinks. `list_templates` now also shows `tpm`, `hibernate`, `memory_mib` and `vcpus`, and
+  the reply of `create_vm_from_template` names UEFI, TPM and hibernation when the VM has them.
+
 ### Fixed
 
 - A Windows VM the server creates uses every vCPU it is given. New VMs present their vCPUs as the cores of one

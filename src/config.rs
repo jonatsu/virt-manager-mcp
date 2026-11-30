@@ -110,6 +110,18 @@ pub struct Template {
     pub description: String,
     /// cloud-config file put into each new VM's seed. It must start with a `#cloud-config` line.
     pub user_data: Option<PathBuf>,
+    /// Memory of a new VM, at least 256 MiB. Without it, a VM gets the default. A value above `manage.max_memory_mib`
+    /// refuses the create and names the limit.
+    pub memory_mib: Option<u64>,
+    /// vCPUs of a new VM. Without it, a VM gets the default. A value above `manage.max_vcpus` refuses the create and
+    /// names the limit.
+    pub vcpus: Option<u32>,
+    /// Gives a new VM an emulated TPM 2.0, which a Windows 11 template needs.
+    #[serde(default)]
+    pub tpm: bool,
+    /// Lets a new VM hibernate, as `hibernate` does for `create_vm`.
+    #[serde(default)]
+    pub hibernate: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -436,6 +448,12 @@ impl Config {
                 bail!(
                     "manage.templates.{name}.volume must name a volume in manage.disk_pool, not a path"
                 );
+            }
+            if t.vcpus == Some(0) {
+                bail!("manage.templates.{name}.vcpus must be positive");
+            }
+            if t.memory_mib.is_some_and(|mib| mib < 256) {
+                bail!("manage.templates.{name}.memory_mib must be at least 256, the smallest VM");
             }
             if t.firmware == Firmware::Bios && t.secure_boot != SecureBoot::On {
                 bail!(
@@ -820,6 +838,75 @@ mod tests {
             uefi.user_data.as_deref(),
             Some(Path::new("/etc/virtmanager-mcp/debian13.yaml"))
         );
+    }
+
+    #[test]
+    fn a_template_may_record_hardware() {
+        let config = parse(
+            r#"
+            [manage]
+            create = true
+            disk_pool = "agent-vms"
+            [manage.templates.plain]
+            volume = "tpl.qcow2"
+            [manage.templates.win]
+            volume = "tpl-win.qcow2"
+            os = "windows"
+            firmware = "uefi"
+            memory_mib = 4096
+            vcpus = 4
+            tpm = true
+            hibernate = true
+            "#,
+        )
+        .unwrap();
+        let t = &config.manage.templates;
+        assert_eq!(
+            (
+                t["plain"].memory_mib,
+                t["plain"].vcpus,
+                t["plain"].tpm,
+                t["plain"].hibernate
+            ),
+            (None, None, false, false)
+        );
+        assert_eq!(
+            (
+                t["win"].memory_mib,
+                t["win"].vcpus,
+                t["win"].tpm,
+                t["win"].hibernate
+            ),
+            (Some(4096), Some(4), true, true)
+        );
+    }
+
+    #[test]
+    fn a_template_with_hardware_that_no_vm_could_have_is_refused() {
+        let table = |extra: &str| {
+            format!(
+                "[manage]\ndisk_pool = \"p\"\n[manage.templates.debian13]\nvolume = \"t.qcow2\"\n{extra}"
+            )
+        };
+        for (extra, named) in [
+            ("vcpus = 0", "manage.templates.debian13.vcpus"),
+            ("memory_mib = 255", "manage.templates.debian13.memory_mib"),
+            ("memory_mib = 0", "manage.templates.debian13.memory_mib"),
+        ] {
+            let err = parse(&table(extra)).unwrap_err().to_string();
+            assert!(err.contains(named), "{extra}: {err}");
+        }
+        // A value above the limit is not refused at load: the limit may change, and the call that uses it names the
+        // limit.
+        assert!(parse(&table("vcpus = 64\nmemory_mib = 999999")).is_ok());
+        for bad in [
+            "tpm = \"yes\"",
+            "hibernate = 1",
+            "vcpus = -1",
+            "memory_mib = 1.5",
+        ] {
+            assert!(parse(&table(bad)).is_err(), "{bad} was accepted");
+        }
     }
 
     #[test]

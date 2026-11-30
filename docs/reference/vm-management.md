@@ -148,11 +148,26 @@ A template is a qcow2 volume in `disk_pool` that you register under a name, as [
 `reset_vm` raises. cloud-init reads the seed disk for the VM's identity, and the VM's name is also its hostname. By
 default the call starts the VM and waits for the guest agent.
 
+A VM takes the hardware its template records, which `list_templates` shows: memory, vCPUs, a TPM and hibernation.
+Where the template records nothing, it gets 1024 MiB and 2 vCPUs, or the limit if that is lower. The call may override
+each value:
+
+- `vcpus` and `memory_mib` within `manage.max_vcpus`, `manage.max_memory_mib` and `manage.max_total_memory_mib`. A
+  template that records more than a limit refuses the call and names the template and the limit, and the call can pass
+  a lower value to make the VM anyway.
+- `tpm` and `hibernate`, either way. A TPM needs libvirt 10.10 or later and the host set-up that `create_vm` with `tpm`
+  needs, and the VM's TPM state is deleted with the VM, as for `create_vm`.
+- `firmware` and `secure_boot`, with the values and rules `create_vm` has. `secure_boot` `"off"` or `"setup"` needs
+  UEFI. The template's disk must boot under the firmware you choose.
+- `disk_gib`, which may grow the disk and never shrinks it below the template's size.
+
 `manage.agent_templates`, which needs `manage.create`, is the switch for templates that agents make. While it is on,
 the template tools are shown and expiry runs even when the config has no template. No tool makes a template yet, so
 `list_templates` returns an empty list when the config has none.
 
-`list_templates` shows the usable templates. It hides a template in these cases, and the server log says why:
+`list_templates` shows each usable template's description, OS, firmware, Secure Boot mode, TPM, hibernation, memory and
+vCPUs, with how many VMs this server made from it. Memory and vCPUs are null where the template records none. It
+hides a template in these cases, and the server log says why:
 
 - its volume is missing, is not qcow2, or is attached to any VM;
 - its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.

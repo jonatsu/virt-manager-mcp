@@ -772,7 +772,7 @@ fn make_tpm_volume(
         .transpose()
 }
 
-/// Parameters of a new VM made from a template; `None` takes the default.
+/// Parameters of a new VM made from a template; `None` takes the template's value, or the default.
 pub struct NewTemplateVm {
     pub name: String,
     pub template: String,
@@ -781,11 +781,14 @@ pub struct NewTemplateVm {
     pub disk_gib: Option<u64>,
     pub network: Option<String>,
     pub lifetime_minutes: Option<u32>,
+    /// Adds or drops the TPM the template records.
+    pub tpm: Option<bool>,
+    /// Turns hibernation on or off, whatever the template records.
+    pub hibernate: Option<bool>,
+    /// Firmware and Secure Boot mode of a VM from a config template.
+    pub firmware: Option<Firmware>,
+    pub secure_boot: Option<SecureBoot>,
 }
-
-/// Default vCPUs and memory of a VM made from a template, within the configured limits.
-const TEMPLATE_VCPUS: u32 = 2;
-const TEMPLATE_MEMORY_MIB: u64 = 1024;
 
 /// Lists the templates that pass their checks, with how many VMs this server made from each. A template that
 /// fails is left out, and its reason is logged.
@@ -800,7 +803,7 @@ pub fn list_templates(hv: &Hypervisor) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for name in templates::names(m) {
             let t = match templates::resolve(conn, m, name) {
-                Ok(resolved) => resolved.spec,
+                Ok(resolved) => resolved,
                 Err(e) => {
                     tracing::warn!("template '{name}' is hidden: {e:#}");
                     continue;
@@ -810,15 +813,7 @@ pub fn list_templates(hv: &Hypervisor) -> Result<Vec<Value>> {
                 .iter()
                 .filter(|o| o.template.as_deref() == Some(name))
                 .count();
-            out.push(json!({
-                "name": name,
-                "description": t.description,
-                "os": match t.os { GuestOs::Linux => "linux", GuestOs::Windows => "windows" },
-                "firmware": match t.firmware { Firmware::Bios => "bios", Firmware::Uefi => "uefi" },
-                "secure_boot": t.firmware == Firmware::Uefi && t.secure_boot == SecureBoot::On,
-                "secure_boot_mode": if t.firmware == Firmware::Uefi { t.secure_boot.as_str() } else { "off" },
-                "vms_using_it": used_by,
-            }));
+            out.push(templates::describe(name, &t.spec, &t.hardware, used_by));
         }
         Ok(out)
     })
@@ -888,8 +883,9 @@ pub fn now_epoch() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Defines a VM made from a template: an overlay on the template volume, a seed disk with the VM's identity, and
-/// the owner element. Volumes created before a failing step are deleted. The VM is left shut off.
+/// Defines a VM made from a template: an overlay on the template volume, a seed disk with the VM's identity, the TPM
+/// state when the VM has a TPM, and the owner element. Volumes created before a failing step are deleted. The VM is
+/// left shut off.
 pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String> {
     let m = &hv.config.manage;
     if !is_hostname(&vm.name) {
@@ -899,14 +895,12 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         );
     }
     check_vm_name(&vm.name, "VM name")?;
-    let vcpus = vm.vcpus.unwrap_or(TEMPLATE_VCPUS.min(m.max_vcpus));
-    let memory_mib = vm.memory_mib.unwrap_or(
-        TEMPLATE_MEMORY_MIB
-            .min(m.max_memory_mib)
-            .min(m.max_total_memory_mib.unwrap_or(u64::MAX)),
-    );
-    check_vcpus(m, vcpus)?;
-    check_memory(m, memory_mib)?;
+    if let Some(n) = vm.vcpus {
+        check_vcpus(m, n)?;
+    }
+    if let Some(mib) = vm.memory_mib {
+        check_memory(m, mib)?;
+    }
     if let Some(gib) = vm.disk_gib {
         check_disk(m, gib)?;
     }
@@ -921,76 +915,132 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         if Domain::lookup_by_name(conn, &vm.name).is_ok() {
             bail!("a VM named '{}' already exists", vm.name);
         }
-        let owned = conn.list_all_domains(0)?.iter().filter(|d| is_owned(d)).count();
+        let owned = conn
+            .list_all_domains(0)?
+            .iter()
+            .filter(|d| is_owned(d))
+            .count();
         if owned >= m.max_vms as usize {
-            bail!("this server already has {owned} VMs (manage.max_vms = {}); delete one first", m.max_vms);
+            bail!(
+                "this server already has {owned} VMs (manage.max_vms = {}); delete one first",
+                m.max_vms
+            );
         }
         let template = templates::resolve(conn, m, &vm.template)?;
         let t = &template.spec;
-        let capacity = vm
-            .disk_gib
-            .map_or(0, |gib| gib << 30)
-            .max(template.capacity);
+        let hw = templates::choose(
+            m,
+            &vm.template,
+            t,
+            &template.hardware,
+            &templates::Overrides {
+                vcpus: vm.vcpus,
+                memory_mib: vm.memory_mib,
+                firmware: vm.firmware,
+                secure_boot: vm.secure_boot,
+                tpm: vm.tpm,
+                hibernate: vm.hibernate,
+            },
+        )?;
+        let capacity = templates::disk_capacity(vm.disk_gib, template.capacity);
         let pool = disk_pool(conn, m)?;
-        if t.firmware == Firmware::Uefi {
+        if hw.uefi {
             check_no_leftover_vars(hv, &pool, &vm.name)?;
         }
+        // The TPM state is made before anything is created in the pool, so a missing swtpm-tools or swtpm user fails
+        // a create that has nothing to undo.
+        let tpm_state = if hw.tpm {
+            tpm::check_libvirt(conn.get_lib_version()?)?;
+            check_no_leftover_tpm(hv, &pool, &vm.name)?;
+            Some((tpm::swtpm_ids()?, tpm::generate_state()?))
+        } else {
+            None
+        };
         let uuid = new_uuid();
         let generation = 1;
         let (overlay_name, seed_name) = generation_volumes(&vm.name, generation);
-        let seed_image = seed::build(&format!("{uuid}-{generation}"), &vm.name, &template.user_data)?;
+        let seed_image = seed::build(
+            &format!("{uuid}-{generation}"),
+            &vm.name,
+            &template.user_data,
+        )?;
 
-        let overlay = create_overlay(&pool, &overlay_name, capacity, &template.path)?;
-        let seed_vol = match create_raw_volume(conn, &pool, &seed_name, &seed_image) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = overlay.delete(0);
-                return Err(e);
+        // Dropping `made` deletes what it holds, so each `?` below leaves nothing behind.
+        let mut made = templates::Made::new();
+        let overlay_path = made
+            .add(create_overlay(
+                &pool,
+                &overlay_name,
+                capacity,
+                &template.path,
+            )?)
+            .get_path()?;
+        let seed_path = made
+            .add(create_raw_volume(conn, &pool, &seed_name, &seed_image)?)
+            .get_path()?;
+        let tpm_file = match make_tpm_volume(conn, &pool, &vm.name, tpm_state.as_ref())? {
+            Some(vol) => {
+                made.add(vol);
+                Some(tpm_path(&overlay_path, &vm.name))
             }
+            None => None,
         };
-        let defined = (|| -> Result<()> {
-            let (overlay_path, seed_path) = (overlay.get_path()?, seed_vol.get_path()?);
-            let nvram = (t.firmware == Firmware::Uefi).then(|| vars_path(&overlay_path, &vm.name));
-            let xml = domain_xml(&DomainSpec {
+        let nvram = hw.uefi.then(|| vars_path(&overlay_path, &vm.name));
+        let spec = DomainSpec {
+            name: &vm.name,
+            windows: t.os == GuestOs::Windows,
+            vcpus: hw.vcpus,
+            memory_mib: hw.memory_mib,
+            uefi: hw.uefi,
+            tpm: tpm_file.as_deref(),
+            secure_boot: hw.secure_boot,
+            hibernate: hw.hibernate,
+            display: DisplayKind::Spice,
+            pinned: None,
+            nvram: nvram.as_deref(),
+            on_crash: m.on_crash,
+            disks: vec![Disk::Qcow2(&overlay_path), Disk::ReadOnlyRaw(&seed_path)],
+            network: network.as_deref(),
+            uuid: Some(&uuid),
+            mac: None,
+            owner: Owner {
+                template: Some(vm.template.clone()),
+                generation: Some(generation),
+                expires,
+                ..Owner::for_new_vm(hw.uefi, hw.secure_boot)
+            },
+        };
+        // `made` deletes the volumes, so the definer holds none.
+        define_new_vm(
+            &spec,
+            &mut LibvirtDefiner {
+                conn,
                 name: &vm.name,
-                windows: t.os == GuestOs::Windows,
-                vcpus,
-                memory_mib,
-                uefi: t.firmware == Firmware::Uefi,
-                tpm: None,
-                secure_boot: t.secure_boot,
-                hibernate: false,
-                display: DisplayKind::Spice,
-                pinned: None,
-                nvram: nvram.as_deref(),
-                on_crash: m.on_crash,
-                disks: vec![Disk::Qcow2(&overlay_path), Disk::ReadOnlyRaw(&seed_path)],
-                network: network.as_deref(),
-                uuid: Some(&uuid),
-                mac: None,
-                owner: Owner {
-                    template: Some(vm.template.clone()),
-                    generation: Some(generation),
-                    expires,
-                    ..Owner::for_new_vm(t.firmware == Firmware::Uefi, t.secure_boot)
-                },
-            });
-            Domain::define_xml(conn, &xml)
-                .map_err(|e| anyhow!("cannot define VM '{}': {}", vm.name, e.message()))?;
-            Ok(())
-        })();
-        if let Err(e) = defined {
-            let _ = seed_vol.delete(0);
-            let _ = overlay.delete(0);
-            return Err(e);
-        }
+                volumes: Vec::new(),
+            },
+        )?;
+        made.keep();
         let mut message = format!(
-            "created VM '{}' from template '{}' ({vcpus} vCPUs, {memory_mib} MiB, {} GiB disk {}/{overlay_name})",
+            "created VM '{}' from template '{}' ({} vCPUs, {} MiB, {} GiB disk {}/{overlay_name})",
             vm.name,
             vm.template,
+            hw.vcpus,
+            hw.memory_mib,
             capacity >> 30,
             m.disk_pool,
         );
+        message.push_str(match (hw.uefi, hw.secure_boot) {
+            (false, _) => "",
+            (true, SecureBoot::On) => "; UEFI",
+            (true, SecureBoot::Off) => "; UEFI without Secure Boot",
+            (true, SecureBoot::Setup) => "; UEFI with Secure Boot in setup mode, no keys enrolled",
+        });
+        if hw.tpm {
+            message.push_str("; TPM");
+        }
+        if hw.hibernate {
+            message.push_str("; hibernation on");
+        }
         if let Some(n) = &network {
             message.push_str(&format!("; network '{n}'"));
         }
@@ -2068,7 +2118,7 @@ pub(crate) fn check_vm_name(name: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_vcpus(m: &Manage, n: u32) -> Result<()> {
+pub(crate) fn check_vcpus(m: &Manage, n: u32) -> Result<()> {
     if n == 0 || n > m.max_vcpus {
         bail!(
             "vcpus must be between 1 and {} (manage.max_vcpus)",
@@ -2078,7 +2128,7 @@ fn check_vcpus(m: &Manage, n: u32) -> Result<()> {
     Ok(())
 }
 
-fn check_memory(m: &Manage, mib: u64) -> Result<()> {
+pub(crate) fn check_memory(m: &Manage, mib: u64) -> Result<()> {
     if !(256..=m.max_memory_mib).contains(&mib) {
         bail!(
             "memory_mib must be between 256 and {} (manage.max_memory_mib)",
@@ -2540,7 +2590,7 @@ fn reset_flags(xml: &str) -> Result<u32> {
     })
 }
 
-fn check_secure_boot(uefi: bool, secure_boot: SecureBoot) -> Result<()> {
+pub(crate) fn check_secure_boot(uefi: bool, secure_boot: SecureBoot) -> Result<()> {
     if !uefi && secure_boot != SecureBoot::On {
         bail!("secure_boot \"off\" and \"setup\" need firmware \"uefi\"");
     }

@@ -575,12 +575,23 @@ pub struct CreateFromTemplateParams {
     pub name: String,
     /// Template name, from list_templates.
     pub template: String,
-    /// Default 2, or the limit if lower.
+    /// The template's value, else 2 (or the limit if lower). Above the limit is refused, and so is a template
+    /// that records more than the limit; list_templates shows what a template records.
     pub vcpus: Option<u32>,
-    /// Default 1024, or the limit if lower.
+    /// The template's value, else 1024 (or the limit if lower). Above the limit is refused.
     pub memory_mib: Option<u64>,
     /// Size of the system disk; never smaller than the template's. Default: the template's size.
     pub disk_gib: Option<u64>,
+    /// Add (`true`) or drop (`false`) the emulated TPM 2.0. Default: the template's value, shown by list_templates.
+    pub tpm: Option<bool>,
+    /// Let the guest hibernate (`true`) or not (`false`). Default: the template's value. The guest needs swap and
+    /// resume settings of its own, and a Linux guest with Secure Boot `"on"` refuses to hibernate.
+    pub hibernate: Option<bool>,
+    /// `"uefi"` or `"bios"`. Default: the template's firmware. The disk must boot under the firmware you pick.
+    pub firmware: Option<Firmware>,
+    /// UEFI only: `"on"` (or `true`), `"off"` (or `false`) or `"setup"`, as for create_vm. Default: the template's
+    /// mode.
+    pub secure_boot: Option<SecureBoot>,
     /// libvirt network to connect to (default: the first allowed network).
     pub network: Option<String>,
     /// Delete the VM this many minutes after creation. Omit for no expiry. The limit is in the server instructions.
@@ -1982,8 +1993,9 @@ impl VirtServer {
             destructive_hint = false,
             idempotent_hint = true
         ),
-        description = "List the templates create_vm_from_template can make VMs from, with how many VMs this server \
-        made from each."
+        description = "List the templates create_vm_from_template can make VMs from, with each one's OS, firmware, \
+        Secure Boot mode, TPM, hibernation, memory and vCPUs (null where the template records none and the default \
+        applies) and how many VMs this server made from it."
     )]
     async fn list_templates(&self) -> Result<CallToolResult, ErrorData> {
         self.blocking(|s| Ok(vec![json_block(&manage::list_templates(&s.hv)?)?]))
@@ -1998,7 +2010,9 @@ impl VirtServer {
         ),
         description = "Create a disposable VM from a template in seconds: a thin copy-on-write disk on the template, \
         the guest agent already installed, and the VM's name as its hostname. By default it starts the VM and waits \
-        for the guest agent. With lifetime_minutes the server deletes the VM, disks included, when it expires. \
+        for the guest agent. The VM takes the template's memory, vCPUs, TPM and hibernation unless the call sets \
+        them, within the limits; a template that records more than a limit is refused. firmware and secure_boot \
+        may be chosen per VM. With lifetime_minutes the server deletes the VM, disks included, when it expires. \
         delete_vm removes it earlier."
     )]
     async fn create_vm_from_template(
@@ -2017,6 +2031,13 @@ impl VirtServer {
                     disk_gib: p.disk_gib,
                     network: p.network,
                     lifetime_minutes: p.lifetime_minutes,
+                    tpm: p.tpm,
+                    hibernate: p.hibernate,
+                    firmware: p.firmware.map(|f| match f {
+                        Firmware::Uefi => crate::config::Firmware::Uefi,
+                        Firmware::Bios => crate::config::Firmware::Bios,
+                    }),
+                    secure_boot: p.secure_boot,
                 },
             )?;
             if !p.start.unwrap_or(true) {
@@ -2627,7 +2648,9 @@ fn manage_instructions(m: &crate::config::Manage) -> String {
     if m.create && templates::has_source(m) {
         out.push_str(&format!(
             " If list_templates shows a template, use create_vm_from_template for a fresh VM in seconds instead of \
-             create_vm; such a VM may be given a lifetime of at most {} minutes, after which the server deletes it.",
+             create_vm; such a VM may be given a lifetime of at most {} minutes, after which the server deletes it. \
+             A template may record memory, vCPUs, TPM and hibernation, which list_templates shows and the call may \
+             override within the limits above.",
             m.max_lifetime_minutes
         ));
         if m.delete {
@@ -3128,7 +3151,7 @@ mod tests {
     #[test]
     fn no_tool_parameter_takes_a_tpm_path_or_a_volume_name_for_tpm_state() {
         // The server builds the TPM state's path, in the pool next to the disk volume. The only TPM parameter is
-        // create_vm's boolean `tpm`, and no parameter of any tool names a `.tpm` file.
+        // the boolean `tpm` of create_vm and, optional, of create_vm_from_template, and no parameter of any tool names a `.tpm` file.
         let tools = VirtServer::tool_router().list_all();
         let mut tpm_parameters = Vec::new();
         for tool in &tools {
@@ -3162,9 +3185,17 @@ mod tests {
                 }
             }
         }
+        tpm_parameters.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             tpm_parameters,
-            [("create_vm".into(), "tpm".into(), json!("boolean"))]
+            [
+                ("create_vm".into(), "tpm".into(), json!("boolean")),
+                (
+                    "create_vm_from_template".into(),
+                    "tpm".into(),
+                    json!(["boolean", "null"])
+                ),
+            ]
         );
     }
 
@@ -3315,6 +3346,10 @@ mod tests {
         let text = manage_instructions(&m);
         assert!(
             text.contains("list_templates") && text.contains("reset_vm"),
+            "{text}"
+        );
+        assert!(
+            text.contains("memory, vCPUs, TPM and hibernation"),
             "{text}"
         );
     }

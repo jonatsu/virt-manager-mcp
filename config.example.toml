@@ -78,6 +78,12 @@ agent_templates = false
 # that is not signed, or "setup" for firmware with no keys enrolled
 # description = "Debian 13 with qemu-guest-agent"
 # user_data = "/etc/virtmanager-mcp/debian13.yaml" # optional; must start with a #cloud-config line
+# Hardware a VM from this template gets, which the create call may override within the limits above. A value
+# above max_vcpus or max_memory_mib refuses the create and names the limit.
+# memory_mib = 2048                                # at least 256; without it, 1024 or the limit if lower
+# vcpus = 2                                        # without it, 2 or the limit if lower
+# tpm = true                                       # an emulated TPM 2.0, which Windows 11 needs
+# hibernate = true                                 # the guest may hibernate; start_vm resumes it
 
 [limits]
 exec_timeout_secs = 60              # default per-call exec timeout
