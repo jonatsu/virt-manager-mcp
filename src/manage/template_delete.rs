@@ -720,6 +720,75 @@ mod tests {
         assert!(backs_onto("<volume><name>", "/pool/a").is_err());
     }
 
+    /// A scratch directory that goes with the test, under the system's temporary directory.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "virtmanager-mcp-tdel-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_backing_path_reached_by_a_symlink_dotdot_or_a_second_directory_is_the_same_file() {
+        let scratch = Scratch::new("same-file");
+        let root = scratch.0.clone();
+        let (real, other_dir) = (root.join("real"), root.join("a"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let disk = real.join("tpl@t-x.qcow2");
+        std::fs::write(&disk, b"qcow2").unwrap();
+        std::fs::write(real.join("tpl@t-y.qcow2"), b"qcow2").unwrap();
+        // A symlinked directory, and a symlink to the file itself in a second directory.
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&disk, other_dir.join("alias.qcow2")).unwrap();
+        let backs = |backing: &Path| {
+            backs_onto(
+                &overlay_xml(&backing.display().to_string()),
+                &disk.display().to_string(),
+            )
+            .unwrap()
+        };
+        for same in [
+            disk.clone(),
+            root.join("link/tpl@t-x.qcow2"),
+            root.join("a/../real/tpl@t-x.qcow2"),
+            root.join("link/../real/./tpl@t-x.qcow2"),
+            other_dir.join("alias.qcow2"),
+        ] {
+            assert!(
+                backs(&same),
+                "{} was not read as the template's disk",
+                same.display()
+            );
+        }
+        // A different file, a file of that name that does not exist, and a directory with the same tail are no match.
+        for different in [
+            real.join("tpl@t-y.qcow2"),
+            root.join("link/tpl@t-x.qcow2.bak"),
+            other_dir.join("tpl@t-x.qcow2"),
+            root.join("a/../tpl@t-x.qcow2"),
+        ] {
+            assert!(
+                !backs(&different),
+                "{} was read as the template's disk",
+                different.display()
+            );
+        }
+    }
+
     #[test]
     fn the_scan_counts_the_backers_and_names_the_volumes_it_cannot_read() {
         let path = "/pool/tpl@t-x.qcow2";
