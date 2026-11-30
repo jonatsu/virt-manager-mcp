@@ -5,6 +5,10 @@
 //! of the same account, with the same `HOME`, sees that lock, so a mark is live while the lock is held and stale when
 //! it is free. Any other process cannot see the lock and honours the mark for 24 hours. Nothing writes a mark yet;
 //! `manage::set_mark` is the writer the capture will use.
+//!
+//! `check` is the first step of a capture (`docs/plans/custom-templates-design.md`, "Capturing a VM"): a pure function
+//! from the facts about the VM and the pool to a plan or a refusal. It shares the name and cap checks with the import
+//! in `manage::import`, so a capture and an import cannot claim one name or pass the caps together.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -13,6 +17,15 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+
+use crate::config::Config;
+use crate::image;
+use crate::manage::Owner;
+use crate::manage::import::{
+    PoolFacts, check_name_free, check_pool_free, check_template_count, check_template_name,
+    check_template_space, usage_of,
+};
+use crate::tpm;
 
 /// How long a process that cannot see the capture lock honours a mark.
 pub const FOREIGN_MARK_SECS: u64 = 24 * 60 * 60;
@@ -208,6 +221,238 @@ impl fmt::Display for Captured {
 }
 
 impl std::error::Error for Captured {}
+
+/// The state of the VM to capture, as libvirt reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
+pub enum VmState {
+    ShutOff,
+    /// Any other state, as a word for the refusal, such as "running" or "paused".
+    Other(String),
+}
+
+/// The VM's boot disk, as its definition and its volume describe it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
+pub struct BootDisk {
+    /// The disk's target in the definition, such as `vda`.
+    pub target: String,
+    /// The driver type the definition names, such as `qcow2` or `raw`.
+    pub definition_format: String,
+    /// The format libvirt reports for the volume, after the pool was refreshed.
+    pub volume_format: String,
+    /// Whether the first 4 KiB of the disk begin with the qcow2 magic. Read only for a raw disk; false for any other.
+    pub qcow2_magic: bool,
+    /// The bytes allocated to the volume and every volume of its backing chain, which is what a standalone copy may
+    /// take at most.
+    pub allocated: u64,
+}
+
+/// What `check` needs to know to decide on one capture. Unit 19's `gather` reads it from libvirt, under the manage
+/// lock and the capture lock, with the pool refreshed first.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
+pub struct CaptureFacts {
+    /// The VM's name, for the messages.
+    pub vm: String,
+    /// The name the template would get.
+    pub name: String,
+    /// The persistent owner element, from `manage::owner_of`: `None` for a VM this server did not create, which
+    /// includes every VM that only `manage_vms` lists.
+    pub owner: Option<Owner>,
+    /// The owner's capture mark when `Mark::live` calls it live, `None` for no mark or a stale one. A mark that cannot
+    /// be read is a refusal of the gatherer, because it cannot be called stale.
+    pub live_mark: Option<Mark>,
+    pub state: VmState,
+    pub uefi: bool,
+    /// Whether the pool holds `<vm>.vars`.
+    pub vars_present: bool,
+    /// The SHA-256 of the file the owner's firmware record names, as `firmware::sha256_file` reads it now; `None`
+    /// when the file cannot be read.
+    pub code_sha256: Option<String>,
+    /// The targets of every disk the definition marks writable and that is no CD-ROM, the boot disk included.
+    pub writable_disks: Vec<String>,
+    /// `None` when the definition has no boot disk.
+    pub boot: Option<BootDisk>,
+    /// The template volumes in the pool and the free space, as the import reads them.
+    pub pool: PoolFacts,
+    /// Whether an import in this process holds the name (`Reservations::imports_template`).
+    pub import_holds_name: bool,
+    /// The bytes the imports in flight may still write (`Reservations::import_bytes`).
+    pub import_bytes: u64,
+    /// `Connect::get_lib_version`.
+    pub libvirt_version: u32,
+}
+
+/// The firmware code file a captured UEFI VM started with, which the template's record repeats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
+pub struct FirmwareRecord {
+    pub code: String,
+    pub sha256: String,
+}
+
+/// What a capture that passed `check` may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
+pub struct Plan {
+    /// The boot disk's target.
+    pub boot_target: String,
+    /// The bytes the copy may take at most: the boot disk's allocation with its chain. The caps and the free space were
+    /// checked against it.
+    pub space: u64,
+    /// The firmware record of a UEFI VM, from the owner element and never from a fresh match; `None` for BIOS.
+    pub firmware: Option<FirmwareRecord>,
+}
+
+/// Refuses a libvirt older than 10.10, whose volumes take no `templateFormat`.
+fn check_libvirt(version: u32) -> Result<()> {
+    if version < tpm::MIN_LIBVIRT {
+        bail!(
+            "capturing a VM needs libvirt 10.10 or later, for the variables template a VM from the template starts \
+             with; this host runs {}",
+            tpm::version_text(version)
+        );
+    }
+    Ok(())
+}
+
+/// Decides whether the VM in `facts` may be captured, and what the capture may take.
+///
+/// # Errors
+///
+/// Fails, with nothing changed and a message that names the cause, when: libvirt is older than 10.10; the VM is not
+/// owned by this server; a live capture mark claims it; it is not shut off; it is UEFI without `<vm>.vars` or without
+/// a firmware record, or the code file changed; it has a second writable disk or no boot disk; the boot disk's format
+/// differs between definition and volume, or a raw boot disk starts with the qcow2 magic; the name is no hostname, a
+/// config template's, or in use; or `manage.max_templates`, `manage.max_template_gib` or the free space would be
+/// passed. A live mark fails with `Captured`.
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 19"))]
+pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
+    check_libvirt(facts.libvirt_version)?;
+    let vm = &facts.vm;
+    let Some(owner) = &facts.owner else {
+        bail!(
+            "VM '{vm}' was not created by this server, so it cannot be captured; import its disk, or capture a copy \
+             that a create tool made"
+        );
+    };
+    if let Some(mark) = &facts.live_mark {
+        return Err(Captured {
+            vm: vm.clone(),
+            template: mark.template.clone(),
+            capture_id: mark.capture_id.clone(),
+        }
+        .into());
+    }
+    if let VmState::Other(state) = &facts.state {
+        bail!(
+            "VM '{vm}' is {state}, not shut off; shut it down before capturing it, because a capture copies a stopped disk"
+        );
+    }
+    let firmware = check_firmware(facts, owner)?;
+    let boot = check_disks(facts)?;
+    // The name and the caps are the import's own checks, so that a capture and an import refuse the same.
+    let m = &config.manage;
+    let name = &facts.name;
+    check_template_name(m, name)?;
+    check_name_free(config, &facts.pool.template_volumes, name)?;
+    if facts.import_holds_name {
+        bail!(
+            "an import of a template named '{name}' is under way in this server; wait for it to finish, or choose \
+             another name"
+        );
+    }
+    let used = usage_of(&facts.pool.template_volumes);
+    check_template_count(m, &used)?;
+    let holds = format!(
+        "the boot disk, with its backing chain, holds {} GiB",
+        image::gib_text(boot.allocated)
+    );
+    check_template_space(m, &used, facts.import_bytes, boot.allocated, &holds)?;
+    check_pool_free(boot.allocated, facts.pool.free, &holds)?;
+    Ok(Plan {
+        boot_target: boot.target.clone(),
+        space: boot.allocated,
+        firmware,
+    })
+}
+
+/// The firmware record of a UEFI VM, or `None` for BIOS.
+///
+/// # Errors
+///
+/// Fails for a UEFI VM without `<vm>.vars` in the pool, without a complete firmware record in its owner element, or
+/// whose code file no longer has the recorded hash.
+fn check_firmware(facts: &CaptureFacts, owner: &Owner) -> Result<Option<FirmwareRecord>> {
+    if !facts.uefi {
+        return Ok(None);
+    }
+    let vm = &facts.vm;
+    if !facts.vars_present {
+        bail!(
+            "UEFI VM '{vm}' has no {vars} in the pool, as a VM made before the variables moved there has not, so its \
+             variables cannot be copied",
+            vars = crate::volnames::vars_name(vm)
+        );
+    }
+    let (Some(code), Some(recorded)) = (&owner.firmware_code, &owner.firmware_sha256) else {
+        bail!(
+            "UEFI VM '{vm}' has no firmware record in its owner element: the server records the code file at a VM's \
+             first start and did not make this VM's first start"
+        );
+    };
+    match &facts.code_sha256 {
+        Some(now) if now == recorded => Ok(Some(FirmwareRecord {
+            code: code.clone(),
+            sha256: recorded.clone(),
+        })),
+        Some(_) => bail!(
+            "the firmware code file {code} of UEFI VM '{vm}' has changed since its first start, so the variables might \
+             not match it"
+        ),
+        None => bail!(
+            "the firmware code file {code} of UEFI VM '{vm}' cannot be read, so its hash cannot be compared with the \
+             record"
+        ),
+    }
+}
+
+/// The boot disk, once the disks pass.
+///
+/// # Errors
+///
+/// Fails for a second writable disk, for no boot disk, for a format that differs between the definition and the
+/// volume, and for a raw disk that starts with the qcow2 magic.
+fn check_disks(facts: &CaptureFacts) -> Result<&BootDisk> {
+    let vm = &facts.vm;
+    if facts.writable_disks.len() > 1 {
+        bail!(
+            "VM '{vm}' has a second writable disk ({}); a template takes one disk, so detach the others first",
+            facts.writable_disks.join(", ")
+        );
+    }
+    let Some(boot) = &facts.boot else {
+        bail!("VM '{vm}' has no boot disk to capture");
+    };
+    if boot.definition_format != boot.volume_format {
+        bail!(
+            "the boot disk {} of VM '{vm}' is '{}' in its definition and '{}' as libvirt reports the volume; the \
+             formats differ, so the copy would read it wrongly",
+            boot.target,
+            boot.definition_format,
+            boot.volume_format
+        );
+    }
+    if boot.definition_format == "raw" && boot.qcow2_magic {
+        bail!(
+            "the raw boot disk {} of VM '{vm}' starts with the qcow2 magic; libvirt would read it as a qcow2 image \
+             that names a backing file of the guest's choosing, so it is not captured",
+            boot.target
+        );
+    }
+    Ok(boot)
+}
 
 #[cfg(test)]
 mod tests {
@@ -421,5 +666,399 @@ mod tests {
             text.contains("'t-a'") && text.contains("'t-base'") && text.contains("0b9f"),
             "{text}"
         );
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn config() -> Config {
+        let mut config = Config::default();
+        config.manage.disk_pool = "agent-vms".into();
+        config.manage.agent_templates = true;
+        config.manage.create = true;
+        config
+    }
+
+    fn vol(name: &str, gib: u64) -> (String, u64) {
+        (name.to_string(), gib * GIB)
+    }
+
+    fn bios_owner() -> Owner {
+        Owner::default()
+    }
+
+    fn uefi_owner() -> Owner {
+        Owner {
+            firmware_code: Some("/usr/share/OVMF/OVMF_CODE_4M.fd".into()),
+            firmware_sha256: Some("ab".repeat(32)),
+            ..Owner::default()
+        }
+    }
+
+    /// A VM that passes every check: owned, shut off, BIOS, one 10 GiB writable disk, a free name and room.
+    fn bios() -> CaptureFacts {
+        CaptureFacts {
+            vm: "t-src".into(),
+            name: "t-new".into(),
+            owner: Some(bios_owner()),
+            live_mark: None,
+            state: VmState::ShutOff,
+            uefi: false,
+            vars_present: false,
+            code_sha256: None,
+            writable_disks: vec!["vda".into()],
+            boot: Some(BootDisk {
+                target: "vda".into(),
+                definition_format: "qcow2".into(),
+                volume_format: "qcow2".into(),
+                qcow2_magic: false,
+                allocated: 10 * GIB,
+            }),
+            pool: PoolFacts {
+                template_volumes: vec![],
+                free: 500 * GIB,
+            },
+            import_holds_name: false,
+            import_bytes: 0,
+            libvirt_version: 12_000_000,
+        }
+    }
+
+    fn uefi() -> CaptureFacts {
+        CaptureFacts {
+            owner: Some(uefi_owner()),
+            uefi: true,
+            vars_present: true,
+            code_sha256: Some("ab".repeat(32)),
+            ..bios()
+        }
+    }
+
+    /// The refusal's whole chain as text.
+    fn refusal(facts: &CaptureFacts, config: &Config) -> String {
+        format!("{:#}", check(facts, config).unwrap_err())
+    }
+
+    #[test]
+    fn a_bios_vm_passes_with_a_plan_that_holds_the_space_estimate_and_no_firmware() {
+        let plan = check(&bios(), &config()).unwrap();
+        assert_eq!(
+            plan,
+            Plan {
+                boot_target: "vda".into(),
+                space: 10 * GIB,
+                firmware: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_uefi_vm_passes_with_its_firmware_record_taken_from_the_owner_element() {
+        let plan = check(&uefi(), &config()).unwrap();
+        assert_eq!(
+            plan,
+            Plan {
+                boot_target: "vda".into(),
+                space: 10 * GIB,
+                firmware: Some(FirmwareRecord {
+                    code: "/usr/share/OVMF/OVMF_CODE_4M.fd".into(),
+                    sha256: "ab".repeat(32),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn a_vm_without_an_owner_element_is_refused_even_when_manage_vms_lists_it() {
+        let facts = CaptureFacts {
+            owner: None,
+            ..bios()
+        };
+        let mut config = config();
+        config.manage.manage_vms = vec!["t-src".into()];
+        let msg = refusal(&facts, &config);
+        assert!(
+            msg.contains("'t-src'") && msg.contains("not created by this server"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_vm_under_a_live_capture_mark_is_refused_naming_the_template_and_the_capture() {
+        let facts = CaptureFacts {
+            live_mark: Some(mark()),
+            ..bios()
+        };
+        let err = check(&facts, &config()).unwrap_err();
+        let captured = err.downcast_ref::<Captured>().expect("a Captured refusal");
+        assert_eq!(captured.template, "t-base");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("being captured into template 't-base'") && msg.contains("0b9f6c2e"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_vm_that_is_not_shut_off_is_refused_naming_its_state() {
+        let facts = CaptureFacts {
+            state: VmState::Other("running".into()),
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("is running") && msg.contains("shut off"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_uefi_vm_without_a_variables_file_in_the_pool_is_refused() {
+        let facts = CaptureFacts {
+            vars_present: false,
+            ..uefi()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("t-src.vars") && msg.contains("made before"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_uefi_vm_without_a_complete_firmware_record_is_refused() {
+        let none = Owner::default();
+        let code_only = Owner {
+            firmware_sha256: None,
+            ..uefi_owner()
+        };
+        let hash_only = Owner {
+            firmware_code: None,
+            ..uefi_owner()
+        };
+        for owner in [none, code_only, hash_only] {
+            let facts = CaptureFacts {
+                owner: Some(owner),
+                ..uefi()
+            };
+            let msg = refusal(&facts, &config());
+            assert!(
+                msg.contains("no firmware record") && msg.contains("first start"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_uefi_vm_whose_firmware_code_file_changed_or_cannot_be_read_is_refused() {
+        let changed = CaptureFacts {
+            code_sha256: Some("cd".repeat(32)),
+            ..uefi()
+        };
+        let msg = refusal(&changed, &config());
+        assert!(
+            msg.contains("OVMF_CODE_4M.fd") && msg.contains("has changed since"),
+            "{msg}"
+        );
+        let unreadable = CaptureFacts {
+            code_sha256: None,
+            ..uefi()
+        };
+        let msg = refusal(&unreadable, &config());
+        assert!(
+            msg.contains("OVMF_CODE_4M.fd") && msg.contains("cannot be read"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_bios_vm_needs_no_firmware_record_and_no_variables_file() {
+        // A stray record or hash on a BIOS VM changes nothing.
+        let facts = CaptureFacts {
+            owner: Some(uefi_owner()),
+            code_sha256: Some("cd".repeat(32)),
+            ..bios()
+        };
+        assert_eq!(check(&facts, &config()).unwrap().firmware, None);
+    }
+
+    #[test]
+    fn a_second_writable_disk_is_refused_naming_the_disks() {
+        let facts = CaptureFacts {
+            writable_disks: vec!["vda".into(), "vdb".into()],
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("second writable disk") && msg.contains("vda, vdb"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_vm_without_a_boot_disk_is_refused() {
+        let facts = CaptureFacts {
+            boot: None,
+            writable_disks: vec![],
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(msg.contains("no boot disk"), "{msg}");
+    }
+
+    #[test]
+    fn a_boot_disk_whose_format_differs_between_definition_and_volume_is_refused() {
+        let mut facts = bios();
+        facts.boot.as_mut().unwrap().definition_format = "raw".into();
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("'raw'") && msg.contains("'qcow2'") && msg.contains("differ"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_raw_boot_disk_that_starts_with_the_qcow2_magic_is_refused() {
+        let mut facts = bios();
+        let boot = facts.boot.as_mut().unwrap();
+        boot.definition_format = "raw".into();
+        boot.volume_format = "raw".into();
+        check(&facts, &config()).unwrap();
+        facts.boot.as_mut().unwrap().qcow2_magic = true;
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("raw") && msg.contains("qcow2 magic") && msg.contains("backing file"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_no_hostname_or_that_a_config_template_uses_is_refused() {
+        let facts = CaptureFacts {
+            name: "T_new".into(),
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("lowercase letters") && msg.contains("'T_new'"),
+            "{msg}"
+        );
+        let mut with_config = config();
+        with_config.manage.templates.insert(
+            "t-new".into(),
+            toml::from_str("volume = \"tpl-debian.qcow2\"").unwrap(),
+        );
+        let msg = refusal(&bios(), &with_config);
+        assert!(
+            msg.contains("'t-new'") && msg.contains("template in the server's config"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_name_whose_record_or_volume_is_in_the_pool_is_refused_as_the_import_would() {
+        let mut facts = bios();
+        facts.pool.template_volumes = vec![vol("tpl@t-new.meta", 0)];
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("'t-new' exists already") && !msg.contains("vol-delete"),
+            "{msg}"
+        );
+        for volume in ["tpl@t-new.qcow2", "tpl@t-new.img", "tpl@t-new.vars"] {
+            facts.pool.template_volumes = vec![vol(volume, 1)];
+            let msg = refusal(&facts, &config());
+            assert!(
+                msg.contains(volume)
+                    && msg.contains("vol-delete")
+                    && msg.contains("without a record"),
+                "{volume}: {msg}"
+            );
+        }
+        // Another template's volumes leave the name free.
+        facts.pool.template_volumes = vec![vol("tpl@t-news.meta", 1), vol("tpl@t-ne.qcow2", 1)];
+        check(&facts, &config()).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_an_import_in_flight_holds_is_refused() {
+        let facts = CaptureFacts {
+            import_holds_name: true,
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("'t-new'") && msg.contains("import") && msg.contains("under way"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_template_count_is_refused_at_max_templates_and_not_below() {
+        let mut config = config();
+        config.manage.max_templates = 2;
+        let mut facts = bios();
+        facts.pool.template_volumes = vec![vol("tpl@a.meta", 0)];
+        check(&facts, &config).unwrap();
+        // A record-less volume and a building record count as templates too.
+        facts.pool.template_volumes = vec![vol("tpl@a.meta", 0), vol("tpl@b.img", 1)];
+        let msg = refusal(&facts, &config);
+        assert!(
+            msg.contains("holds 2 agent-made templates")
+                && msg.contains("manage.max_templates = 2"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_space_cap_counts_templates_on_disk_imports_in_flight_and_the_boot_disk_with_its_chain() {
+        let mut config = config();
+        config.manage.max_template_gib = 20;
+        let mut facts = bios();
+        facts.pool.template_volumes = vec![vol("tpl@a.qcow2", 6), vol("tpl@a.meta", 0)];
+        facts.import_bytes = 4 * GIB;
+        // 6 on disk, 4 in flight and 10 for the copy make exactly the cap, which passes.
+        check(&facts, &config).unwrap();
+        facts.boot.as_mut().unwrap().allocated = 10 * GIB + 1;
+        let msg = refusal(&facts, &config);
+        assert!(
+            msg.contains("occupy 6.00 GiB")
+                && msg.contains("imports that are running have reserved 4.00 GiB")
+                && msg.contains("boot disk")
+                && msg.contains("10.00 GiB")
+                && msg.contains("manage.max_template_gib = 20"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_copy_must_fit_the_free_space_for_an_ordinary_user() {
+        let mut facts = bios();
+        facts.pool.free = 10 * GIB;
+        check(&facts, &config()).unwrap();
+        facts.pool.free = 10 * GIB - 1;
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("boot disk")
+                && msg.contains("free for an ordinary user")
+                && msg.contains("10.00 GiB"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_libvirt_older_than_10_10_is_refused_naming_the_version() {
+        let facts = CaptureFacts {
+            libvirt_version: 10_009_999,
+            ..bios()
+        };
+        let msg = refusal(&facts, &config());
+        assert!(
+            msg.contains("libvirt 10.10 or later") && msg.contains("10.9.999"),
+            "{msg}"
+        );
+        let edge = CaptureFacts {
+            libvirt_version: 10_010_000,
+            ..bios()
+        };
+        check(&edge, &config()).unwrap();
     }
 }

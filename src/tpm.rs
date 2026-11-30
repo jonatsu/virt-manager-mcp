@@ -112,13 +112,21 @@ pub fn swtpm_ids() -> Result<SwtpmIds> {
 pub fn check_libvirt(version: u32) -> Result<()> {
     if version < MIN_LIBVIRT {
         bail!(
-            "tpm: true needs libvirt 10.10 or later, for a TPM state file in the pool; this host runs {}.{}.{}",
-            version / 1_000_000,
-            version / 1000 % 1000,
-            version % 1000
+            "tpm: true needs libvirt 10.10 or later, for a TPM state file in the pool; this host runs {}",
+            version_text(version)
         );
     }
     Ok(())
+}
+
+/// A libvirt version as `Connect::get_lib_version` reads it, written as `major.minor.release`.
+pub fn version_text(version: u32) -> String {
+    format!(
+        "{}.{}.{}",
+        version / 1_000_000,
+        version / 1000 % 1000,
+        version % 1000
+    )
 }
 
 /// The `swtpm_setup` arguments that make fresh state in `state`, an empty file.

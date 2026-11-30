@@ -53,11 +53,11 @@ pub struct NewTemplate {
 
 /// What an import needs to know about the pool, read under the manage lock.
 #[derive(Debug, Default)]
-struct PoolFacts {
+pub(crate) struct PoolFacts {
     /// Every volume named `tpl@…` in the pool, with the bytes allocated to it.
-    template_volumes: Vec<(String, u64)>,
+    pub(crate) template_volumes: Vec<(String, u64)>,
     /// What an unprivileged user can still write on the pool's filesystem.
-    free: u64,
+    pub(crate) free: u64,
 }
 
 /// What the image is, as `image::open_source` measured it.
@@ -106,12 +106,12 @@ fn template_of(volume: &str) -> Option<&str> {
 /// What the agent-made templates in the pool take: how many there are, finished or not, and the bytes allocated to
 /// their volumes.
 #[derive(Debug, PartialEq, Eq)]
-struct Usage {
-    templates: usize,
-    bytes: u64,
+pub(crate) struct Usage {
+    pub(crate) templates: usize,
+    pub(crate) bytes: u64,
 }
 
-fn usage_of(volumes: &[(String, u64)]) -> Usage {
+pub(crate) fn usage_of(volumes: &[(String, u64)]) -> Usage {
     let mut names = BTreeSet::new();
     let mut bytes = 0u64;
     for (volume, allocated) in volumes {
@@ -126,6 +126,25 @@ fn usage_of(volumes: &[(String, u64)]) -> Usage {
     }
 }
 
+/// Refuses a template name that is no hostname or that a template in the server's config uses. An import and a
+/// capture share it, so that neither can claim a name the other would refuse.
+///
+/// # Errors
+///
+/// Fails on a name that is no hostname, and on one that is a config template's.
+pub(crate) fn check_template_name(m: &Manage, name: &str) -> Result<()> {
+    if !is_hostname(name) {
+        bail!(
+            "a template name uses lowercase letters, digits and hyphens, starts with a letter, does not end with a \
+             hyphen and has at most 63 characters; '{name}' does not"
+        );
+    }
+    if m.templates.contains_key(name) {
+        bail!("'{name}' is the name of a template in the server's config; choose another name");
+    }
+    Ok(())
+}
+
 /// Checks what the request says before anything is opened: the name, the hardware and the switch.
 ///
 /// # Errors
@@ -136,19 +155,7 @@ fn check_request(m: &Manage, t: &NewTemplate) -> Result<()> {
     if !m.agent_templates {
         bail!("agents may not make templates: manage.agent_templates is off");
     }
-    if !is_hostname(&t.name) {
-        bail!(
-            "a template name uses lowercase letters, digits and hyphens, starts with a letter, does not end with a \
-             hyphen and has at most 63 characters; '{}' does not",
-            t.name
-        );
-    }
-    if m.templates.contains_key(&t.name) {
-        bail!(
-            "'{}' is the name of a template in the server's config; choose another name",
-            t.name
-        );
-    }
+    check_template_name(m, &t.name)?;
     check_secure_boot(t.firmware == Firmware::Uefi, t.secure_boot)?;
     if let Some(mib) = t.memory_mib {
         check_memory(m, mib)?;
@@ -165,7 +172,11 @@ fn check_request(m: &Manage, t: &NewTemplate) -> Result<()> {
 /// # Errors
 ///
 /// Fails when the pool holds a volume of the template's name.
-fn check_name_free(config: &Config, volumes: &[(String, u64)], name: &str) -> Result<()> {
+pub(crate) fn check_name_free(
+    config: &Config,
+    volumes: &[(String, u64)],
+    name: &str,
+) -> Result<()> {
     let meta = volnames::template_meta_name(name);
     let has = |volume: &str| volumes.iter().any(|(v, _)| v == volume);
     if has(&meta) {
@@ -179,6 +190,68 @@ fn check_name_free(config: &Config, volumes: &[(String, u64)], name: &str) -> Re
             "volume '{volume}' is in the disk pool '{pool}' without a record, and the template '{name}' would claim \
              its name; nothing was created. A volume left by an earlier crash is neither reused nor deleted here: \
              remove it with: virsh -c {uri} vol-delete --pool {pool} {volume}"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses another template when the pool holds `manage.max_templates` already. Every template with a volume counts,
+/// a half-built one and one with no record included.
+///
+/// # Errors
+///
+/// Fails, with the numbers, when `used` reaches the cap.
+pub(crate) fn check_template_count(m: &Manage, used: &Usage) -> Result<()> {
+    if used.templates >= m.max_templates as usize {
+        bail!(
+            "the pool already holds {} agent-made templates (manage.max_templates = {}); delete one first",
+            used.templates,
+            m.max_templates
+        );
+    }
+    Ok(())
+}
+
+/// Refuses `send` more bytes when the templates on disk, the imports in flight and `send` pass
+/// `manage.max_template_gib`. `holds` says what the new template holds, as one phrase for the message.
+///
+/// The cap counts the reservations of the imports in flight too, so two imports that start together cannot each
+/// pass it on what is on disk. An import that has written some of its data is counted twice, once in `used` and once in
+/// `in_flight`, which errs on the safe side.
+///
+/// # Errors
+///
+/// Fails, with the numbers, when the sum is above the cap.
+pub(crate) fn check_template_space(
+    m: &Manage,
+    used: &Usage,
+    in_flight: u64,
+    send: u64,
+    holds: &str,
+) -> Result<()> {
+    let cap = m.max_template_gib.saturating_mul(GIB);
+    if used.bytes.saturating_add(in_flight).saturating_add(send) > cap {
+        bail!(
+            "the agent-made templates occupy {} GiB, imports that are running have reserved {} GiB, and {holds}, \
+             together above manage.max_template_gib = {}",
+            image::gib_text(used.bytes),
+            image::gib_text(in_flight),
+            m.max_template_gib
+        );
+    }
+    Ok(())
+}
+
+/// Refuses `send` bytes that do not fit the `free` bytes an ordinary user can still write on the pool's filesystem.
+///
+/// # Errors
+///
+/// Fails, with the numbers, when `send` is above `free`.
+pub(crate) fn check_pool_free(send: u64, free: u64, holds: &str) -> Result<()> {
+    if send > free {
+        bail!(
+            "{holds}, and the disk pool's filesystem has {} GiB free for an ordinary user",
+            image::gib_text(free)
         );
     }
     Ok(())
@@ -215,13 +288,7 @@ fn plan_import(
     let m = &config.manage;
     check_name_free(config, &facts.template_volumes, name)?;
     let used = usage_of(&facts.template_volumes);
-    if used.templates >= m.max_templates as usize {
-        bail!(
-            "the pool already holds {} agent-made templates (manage.max_templates = {}); delete one first",
-            used.templates,
-            m.max_templates
-        );
-    }
+    check_template_count(m, &used)?;
     if size.virtual_size > m.max_disk_gib.saturating_mul(GIB) {
         bail!(
             "the image's virtual size is {} GiB, above manage.max_disk_gib = {}",
@@ -229,30 +296,15 @@ fn plan_import(
             m.max_disk_gib
         );
     }
-    let cap = m.max_template_gib.saturating_mul(GIB);
     // What the upload may send: the data the check found, and the start of a qcow2 image that goes as data whatever
     // it holds.
     let send = size.data_len.saturating_add(size.dense);
-    // The cap counts the reservations of the imports in flight too, so two imports that start together cannot each
-    // pass it on what is on disk. An import that has written some of its data is counted twice, once in `used` and
-    // once in `in_flight`, which errs on the safe side.
-    if used.bytes.saturating_add(in_flight).saturating_add(send) > cap {
-        bail!(
-            "the agent-made templates occupy {} GiB, imports that are running have reserved {} GiB, and the image \
-             holds {} GiB of data, together above manage.max_template_gib = {}",
-            image::gib_text(used.bytes),
-            image::gib_text(in_flight),
-            image::gib_text(size.data_len),
-            m.max_template_gib
-        );
-    }
-    if send > facts.free {
-        bail!(
-            "the image holds {} GiB of data, and the disk pool's filesystem has {} GiB free for an ordinary user",
-            image::gib_text(size.data_len),
-            image::gib_text(facts.free)
-        );
-    }
+    let holds = format!(
+        "the image holds {} GiB of data",
+        image::gib_text(size.data_len)
+    );
+    check_template_space(m, &used, in_flight, send, &holds)?;
+    check_pool_free(send, facts.free, &holds)?;
     Ok(ImportPlan {
         budget: size.data_len,
         reserve: send,

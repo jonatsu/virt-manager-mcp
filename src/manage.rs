@@ -36,7 +36,7 @@ use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
-mod import;
+pub(crate) mod import;
 mod template_delete;
 
 pub use import::{NewTemplate, PreparedImport, prepare_import};
