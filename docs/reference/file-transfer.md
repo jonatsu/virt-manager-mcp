@@ -1,109 +1,236 @@
 # File transfer
 
+This page covers `copy_to_vm`, `copy_dir_to_vm`, `copy_from_vm` and `copy_dir_from_vm`, and the host directories they
+use. A push copies from the host into a guest. A pull copies from a guest onto the host. The copy tools move the data
+directly, without passing it through the conversation. To move files another way, such as with `scp`, get the guest's
+address from [`vm_addresses`](tools.md#vm_addresses).
+
 ## Host directories
 
-Copies read and write only in host directories that the config file lists.
+Copies read and write only in host directories that the config file lists. The server hides a copy tool while its
+directories are not configured, and read-only mode hides all four.
 
-- Pushes: list the host directories the AI may copy files from in `host_share_dirs`. To allow copying only from the
-  project you are working in, set `share_project_dir = true` instead: Claude Code starts the server in the session's
-  project directory, and that directory becomes the only share. It is ignored when that directory is `/` or your home
-  directory. In HTTP mode there is one shared server, so the "project" is wherever you started it.
-- Pulls: list the host directories that pulls from a guest may write into in `host_pull_dirs`. Keep them apart from
-  anything else: the server refuses to start when a pull directory equals, contains or lies inside a share
-  directory, the shared project directory, an ISO directory, or the target of any libvirt storage pool, because a
-  guest controls what a pull writes. The check compares resolved paths, so it cannot see a bind mount that shows
-  the same directory at two places; do not bind-mount a pull directory elsewhere, and mount nothing inside one,
-  because an overwrite deletes the replaced tree with whatever is mounted in it. Pull directories may nest: a pull
-  never writes to a pull directory itself or to a path that holds one, and a path inside nested pull directories
-  belongs to the innermost. Each pull directory gets a private `.vmm-staging/` directory, where pulls build their
-  copies; its filesystem must support `renameat2` with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`, as local
-  filesystems such as ext4, xfs, btrfs and tmpfs do. The first pull directory also holds the server's console logs
-  in `console/`, and a pull into or onto that directory is refused, so no pull can replace or delete a log.
+### Push directories
 
-## Moving files
+List the host directories that an agent may push files from in `host_share_dirs`. A push reads only from there.
 
-Four tools move files between the host and a guest without passing the data through the conversation. Pushes read
-only from `host_share_dirs` (or the shared project directory), and pulls write only into `host_pull_dirs`, set up as
-[Host directories](#host-directories) describes. The server hides each tool while its directories are not configured,
-and read-only mode hides all four.
+To allow pushes only from the project you are working in, set `share_project_dir = true` instead. Claude Code starts
+the server in the session's project directory, and that directory becomes the only share. The server ignores the
+setting when that directory is `/`, your home directory or a parent of it. In HTTP mode there is one shared server, so
+the project is wherever you started it.
 
-- `copy_to_vm` streams one file in 64 KiB guest-agent requests. The host path is resolved (symlinks, `..`) before the
-  share check, so a link pointing outside a share is refused. On a Linux guest a new file gets mode 644 and an existing
-  one keeps its mode; run `chmod +x` through `exec` for scripts. The parent directory must exist.
-- `copy_from_vm` copies one guest file into a pull directory. The file arrives with mode 644 and appears only once
-  complete. Missing parent directories are created with mode 755, symlinks on the host side are never followed, and
-  an existing file is replaced only with `overwrite: true`. A pull never replaces a directory with a file.
-- `copy_dir_to_vm` pushes a host directory into a guest, for example a checkout. It follows the
-  `.gitignore` rules in the tree and in its parent directories inside the share (`respect_gitignore`, on by default),
-  leaves `.git` out unless `include_git` is set, and takes more `exclude` patterns. A symlink goes along only when it
-  stays inside the tree; other links, FIFOs, sockets and devices are skipped and named in the reply. A Linux guest
-  unpacks the archive beside the target as `.vmm-<random>.d`, and a Windows guest as
-  [Directory transfers on Windows](#directory-transfers-on-windows) describes. Files keep their host modes without
-  setuid and setgid bits, and belong to the user the guest agent runs as. An existing target is replaced as a whole
-  only with
-  `replace: true`, never `/` or a directory directly below it, and a failed push leaves the old target in place.
-- `copy_dir_from_vm` pulls a directory from a guest. A Linux guest packs it in `/var/tmp`, or `/tmp` when that is
-  missing, and the server deletes the archive afterwards. The server unpacks the archive itself, because
-  the guest controls it: files arrive with mode 644 and directories with 755, and links, devices and FIFOs are
-  skipped and named. An archive with absolute or `..` paths, paths over 4096 bytes or 256 levels, repeated paths or
-  sparse files fails the pull, which then writes nothing. `exclude` takes gitignore patterns, applied on the host. An
-  existing directory is replaced as a whole only with `overwrite: true`. A file that changed while `tar` read it
-  gives a warning, not a failure.
+### Pull directories
 
-`limits.max_pull_bytes` (default 1 GiB) caps one pull: the archive while the guest builds it, and the files written.
-`limits.max_pull_entries` (default 100,000) caps the entries of a directory pull, counting the directories their
-paths imply. The server stops a guest `tar` whose archive grows past the byte cap.
+> [!CAUTION]
+> Do not bind-mount a pull directory at a second place, and mount nothing inside one. An overwrite deletes the
+> replaced tree together with whatever is mounted in it.
 
-Every copy waits up to `limits.max_wait_secs`. A longer copy goes on in the background and replies with a transfer
-ID, and `wait_for` with a lone `transfer_done` condition reports how it ended. At most `limits.max_transfers`
-(default 4) copies run at once, and the server keeps the newest 64 results. A background copy lives in the server
-process, so it ends when the server does. A push cut short, for example by the VM stopping, can leave `.vmm-*`
-entries in the guest, beside its target on Linux and in `%SystemRoot%\Temp` on Windows; delete them through `exec`.
+List the host directories that a pull may write into in `host_pull_dirs`. A pull writes only there. A guest controls
+what a pull writes, so keep pull directories apart from everything else:
 
-`vm_addresses` tells an agent where to reach a guest for other ways of moving files, such as `scp`. For each
-interface it takes libvirt's DHCP lease, then the guest agent's answer, then the host's ARP table, and names the
-source. Only a lease comes from outside the guest. The agent's answer and the ARP table are the guest's own claims,
-so a compromised guest can name another VM's address or a host address. When a VM has a network interface without a
-host-side device name, such as a passed-through device, the server skips the lease and ARP sources, and only the
-guest agent can answer.
+```toml
+host_share_dirs = ["/home/me/projects/app"]
+host_pull_dirs = ["/home/me/vm-pulls"]
+```
 
-### Directory transfers on Windows
+A pull directory must not overlap a share directory, the shared project directory, an ISO directory or the target of any
+libvirt storage pool. It overlaps when it equals, contains or lies inside one of them. The check compares resolved
+paths, so it cannot see a bind mount that shows the same directory at two places.
+
+Pull directories may nest. A pull never writes to a pull directory itself or to a path that holds one. A path inside
+nested pull directories belongs to the innermost.
+
+The first pull directory also holds the server's [console logs](console-and-waits.md#console-logs) in `console/`. A
+pull into or onto that directory is refused, so no pull can replace or delete a log.
+
+Each pull directory gets a private staging directory, `.vmm-staging/`, where pulls build their copies before they move
+them into place. Its filesystem must support `renameat2` with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`. `renameat2` is
+the Linux call that renames a file without replacing an existing one, or swaps two names in one step. Local filesystems
+such as ext4, xfs, btrfs and tmpfs support it.
+
+### Start-up refusals
+
+The server checks the pull directories at start-up and refuses to start when one fails. The message names the
+directory. These are the causes and the fixes:
+
+| Cause | The message says | Fix |
+| -- | -- | -- |
+| A pull directory overlaps a share directory, the shared project directory, an ISO directory or a storage pool. | `host_pull_dirs: <dir> overlaps <dir> in <setting>; a guest could write there` | Choose a pull directory that none of those contain or lie in. |
+| A pull directory is missing or is not a directory. | `host_pull_dirs: cannot access <dir>` or `host_pull_dirs: <dir> is not a directory` | Create the directory, or correct the path. |
+| The filesystem lacks `renameat2` support. | `the filesystem does not support renameat2 with <flag>` | Choose a pull directory on a local filesystem such as ext4, xfs, btrfs or tmpfs. |
+| `.vmm-staging` exists but is not a directory, or belongs to another user. | `<path> is not a directory` or `<path> belongs to another user` | Remove it, or choose a pull directory of the account that runs the server. |
+
+## The four tools
+
+### `copy_to_vm`
+
+`copy_to_vm` pushes one host file into a guest. It streams the file in 64 KiB guest agent requests. The server resolves
+the host path, including symlinks and `..`, before it checks the share, so a link that points outside a share is
+refused. The parent directory in the guest must exist.
+
+On a Linux guest, a new file gets mode 644 and an existing file keeps its mode. Run `chmod +x` through `exec` for
+scripts.
+
+### `copy_dir_to_vm`
+
+`copy_dir_to_vm` pushes a host directory into a guest, for example a checkout. A Linux guest needs `tar`. The server
+sends the directory as a `tar` archive. A Linux guest unpacks it beside the target as `.vmm-<random>.d`. [Directory
+transfers on Windows](#directory-transfers-on-windows) describes a Windows guest.
+
+A symlink goes along only when it stays inside the tree. The server skips other links, FIFOs, sockets and devices, and
+names them in the reply. Files keep their host modes, without setuid and setgid bits, and belong to the user that the
+guest agent runs as. A failed push leaves the old target in place.
+
+### `copy_from_vm`
+
+`copy_from_vm` pulls one guest file into a pull directory. The file arrives with mode 644 and appears only once it is
+complete. The server creates missing parent directories with mode 755. It never follows symlinks on the host side. A
+pull never replaces a directory with a file.
+
+### `copy_dir_from_vm`
+
+`copy_dir_from_vm` pulls a directory from a guest. A Linux guest packs it into a `tar` archive in `/var/tmp`, or in
+`/tmp` when `/var/tmp` is missing, and the server deletes the archive afterwards.
+
+The guest controls the archive, so the server unpacks it itself. Files arrive with mode 644, and directories arrive with
+mode 755. The server skips links, devices and FIFOs, and names them in the reply.
+
+The pull fails, and writes nothing, for an archive with any of these:
+
+- absolute paths or `..` paths;
+- paths over 4096 bytes or 256 levels;
+- repeated paths;
+- sparse files.
+
+A file that changed while `tar` read it gives a warning, not a failure.
+
+## Arguments that change what a copy replaces
+
+> [!CAUTION]
+> `replace: true` and `overwrite: true` delete the existing target as a whole when the new tree takes its
+> place. Check the target path first.
+
+| Argument | Tool | Default | Effect |
+| -- | -- | -- | -- |
+| `replace` | `copy_dir_to_vm` | `false` | Without it, an existing target is refused. With it, the push swaps the whole new tree in, so files deleted on the host do not linger. It never replaces `/` or a directory directly below it. |
+| `overwrite` | `copy_from_vm` | `false` | Without it, the pull is refused when a file exists at the host path. With it, the pull replaces the file. It never replaces a directory, a symlink or a special file. |
+| `overwrite` | `copy_dir_from_vm` | `false` | Without it, the pull is refused when a directory exists at the host path. With it, the pull replaces the directory as a whole. It never replaces a file. |
+| `respect_gitignore` | `copy_dir_to_vm` | `true` | Leaves out what `.gitignore` and `.git/info/exclude` rules ignore, in the tree and in its parent directories inside the share. |
+| `include_git` | `copy_dir_to_vm` | `false` | Sends `.git` directories too. |
+| `exclude` | both directory tools | none | Leaves out more paths, as gitignore patterns. A pull applies them on the host, so excluded files still cross the channel and count towards the limits. |
+
+This `copy_dir_to_vm` call pushes a checkout and leaves out its `target/` directory:
+
+```json
+{
+  "vm": "debian-test",
+  "host_path": "/home/me/projects/app",
+  "guest_path": "/home/user/app",
+  "exclude": [
+    "target/"
+  ]
+}
+```
+
+This `copy_dir_from_vm` call pulls the build output back and replaces an earlier pull of it:
+
+```json
+{
+  "vm": "debian-test",
+  "guest_path": "/home/user/app/out",
+  "host_path": "/home/me/vm-pulls/out",
+  "overwrite": true
+}
+```
+
+## Limits
+
+`limits.max_pull_bytes` caps one pull: the archive while the guest builds it, and the files written. The server stops a
+guest `tar` whose archive grows past the cap. `limits.max_pull_entries` caps the entries of a directory pull, counting
+the directories that their paths imply. [`config.example.toml`](../../config.example.toml) holds the defaults.
+
+## Background copies
+
+Every copy waits up to `limits.max_wait_secs`. A longer copy goes on in the background and replies with a transfer ID.
+Call `wait_for` with a lone `transfer_done` condition to learn how it ended.
+
+At most `limits.max_transfers` copies run at once, and the server keeps the newest 64 results. A background copy lives
+in the server process, so it ends when the server does.
+
+A push that is cut short, for example by the VM stopping, can leave `.vmm-*` entries in the guest. They sit beside the
+target on Linux and in `%SystemRoot%\Temp` on Windows. Delete them through `exec`.
+
+## Directory transfers on Windows
 
 A Linux guest needs `tar`. A Windows guest uses its own `%SystemRoot%\System32\tar.exe`, which Windows 10 1803 and
-later ship; the server runs it directly through the guest agent and runs PowerShell only for the steps around it.
-The guest agent fails a command whose arguments are not ASCII, so a pull from such a path, such as
-`C:\Windows\Temp\vmm-été`, runs `tar.exe` from PowerShell instead.
+later ship. The server runs it directly through the guest agent, and runs PowerShell only for the steps around it.
 
-- A Windows `guest_path` is a drive path such as `C:\work\app`, with `\` or `/` between components. The
-  server refuses relative and drive-relative paths (`C:work`), UNC and device paths (`\\server\share`, `\\?\C:\`),
-  `..`, control characters and `< > " | ? *`, and a component that ends in a dot or a space. A push never replaces a
-  drive root, and `replace` also refuses the directories directly below one, compared without regard to case.
-- `tar.exe` unpacks some names without an error but onto a device, another file or
-  another name, so a push to Windows skips and names them: reserved device names such as `CON` or `nul.txt`, names
-  with a control character or one of `< > : " | ? * \`, names ending in a dot or a space, names that are not valid
-  UTF-8, names shaped like 8.3 short names such as `LONGFI~1.TXT`, and a name that differs from an earlier one in its
-  directory only in case. It also skips every symlink, because the archive cannot say whether a link points to a
-  file or a directory. A name outside the guest's code page, such as a Japanese name on a Western guest, fails the
-  push in `tar.exe`.
-- Every pushed file and directory arrives writable; host modes do not carry over. A push writes its archive and
-  unpacks it in `%SystemRoot%\Temp`, so the system drive needs room for both. Only `SYSTEM` and `Administrators` can
-  write those directories, and no other guest user may rename or delete them. A helper that the push compiles in the
-  guest then does everything in the target's parent in one step: it creates missing parents, moves the tree in,
-  gives it the access list its parent passes on, and deletes a replaced tree. It holds each directory on the way open
-  and acts only on open handles, so a guest user who may rename entries in the parent, such as its owner, cannot
-  redirect the push.
-- A push refuses a target whose path passes through a junction, a symbolic link or a mount point, and a reserved
-  device name such as `CON` as the target or one of its parents. A folder of a cloud-file provider, such as OneDrive,
-  is no such link and works. A target on another drive than `%SystemRoot%` is copied there instead of moved, which
-  is slower. A guest whose PowerShell runs in Constrained Language Mode cannot load the helper, and its pushes fail.
-- Windows refuses to rename a directory while a file in it is open, so a `replace` of a tree in
-  use fails after one retry and leaves the old tree in place.
-- The guest packs in `%SystemRoot%\Temp`, usually `C:\Windows\Temp`, where only `SYSTEM` and `Administrators` can
-  read the archive. `tar.exe` follows junctions, so a junction in the pulled tree brings its target's content along
-  until a cap stops it; a junction to the tree itself fails the pull. Any non-zero exit of `tar.exe`, including a
-  file another program holds open, fails the pull, as does a name in the tree outside the guest's code page, for
-  which `tar.exe` prints no reason and the pull's error names that cause. The server polls the archive's size
-  through PowerShell, so an archive can pass `max_pull_bytes` by about a second of writing before `tar.exe` stops;
-  the host still writes nothing past the cap.
-- `tar.exe` creates paths over 260 characters, which programs without long-path support, such as
-  Explorer, cannot open.
+The guest agent fails a command whose arguments are not ASCII. A pull from such a path, for example
+`C:\Windows\Temp\vmm-été`, therefore runs `tar.exe` from PowerShell instead.
+
+### Windows paths
+
+A Windows `guest_path` is a drive path such as `C:\work\app`, with `\` or `/` between components. The server refuses
+these:
+
+- relative and drive-relative paths (`C:work`);
+- UNC and device paths (`\\server\share`, `\\?\C:\`);
+- `..`, control characters, and any of `< > " | ? *`;
+- a component that ends in a dot or a space.
+
+A push never replaces a drive root, and `replace` also refuses the directories directly below one, compared without
+regard to case.
+
+### Names that a push skips
+
+`tar.exe` unpacks some names without an error, but onto a device, another file or another name. A push to Windows skips
+these names and names them in the reply:
+
+- reserved device names such as `CON` or `nul.txt`;
+- names with a control character or one of `< > : " | ? * \`;
+- names that end in a dot or a space;
+- names that are not valid UTF-8;
+- names shaped like 8.3 short names, such as `LONGFI~1.TXT`;
+- a name that differs from an earlier one in its directory only in case.
+
+A push also skips every symlink, because the archive cannot say whether a link points to a file or a directory. A name
+outside the guest's code page, such as a Japanese name on a Western guest, fails the push in `tar.exe`.
+
+### How a push places files
+
+Every pushed file and directory arrives writable. Host modes do not carry over.
+
+A push writes its archive and unpacks it in `%SystemRoot%\Temp`, so the system drive needs room for both. Only `SYSTEM`
+and `Administrators` can write those directories, and no other guest user may rename or delete them.
+
+A helper that the push compiles in the guest then does everything in the target's parent in one step. It creates
+missing parents, moves the tree in, gives it the access list its parent passes on, and deletes a replaced tree. The
+helper holds each directory on the way open and acts only on open handles. A guest user who may rename entries in the
+parent, such as its owner, therefore cannot redirect the push.
+
+### Targets that a push refuses
+
+A push refuses a target whose path passes through a junction, a symbolic link or a mount point. It also refuses a
+reserved device name such as `CON` as the target or as one of its parents. A folder of a cloud-file provider, such as
+OneDrive, is no such link and works.
+
+A target on another drive than `%SystemRoot%` is copied there instead of moved, which is slower. A guest whose
+PowerShell runs in Constrained Language Mode cannot load the helper, and its pushes fail.
+
+Windows refuses to rename a directory while a file in it is open. A `replace` of a tree in use therefore fails after
+one retry and leaves the old tree in place.
+
+### How a pull reads files
+
+The guest packs in `%SystemRoot%\Temp`, usually `C:\Windows\Temp`, where only `SYSTEM` and `Administrators` can read the
+archive.
+
+`tar.exe` follows junctions, so a junction in the pulled tree brings its target's content along until a cap stops it. A
+junction to the tree itself fails the pull. Any non-zero exit of `tar.exe` fails the pull, including a file that
+another program holds open. A name in the tree outside the guest's code page fails it too. `tar.exe` prints no reason
+for that case, and the pull's error names the cause.
+
+The server polls the archive's size through PowerShell. An archive can pass `limits.max_pull_bytes` by about a second
+of writing before `tar.exe` stops. The host still writes nothing past the cap.
+
+`tar.exe` creates paths over 260 characters, which programs without long-path support, such as Explorer, cannot open.

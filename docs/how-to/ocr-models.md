@@ -8,9 +8,8 @@ work.
 
 ## Where the models run
 
-The models run on the host, inside the MCP server process, on the CPU. The server uses pure-Rust inference (`ocrs`
-0.14 on `rten` 0.28): there is no GPU, Python or separate service, and OCR itself makes no network calls. Nothing
-runs in the guest. The server reads frames from libvirt screenshots.
+The models run on the host, inside the MCP server process, on the CPU. There is no GPU, Python or separate service,
+and OCR itself makes no network calls. Nothing runs in the guest. The server reads frames from libvirt screenshots.
 
 The first `screen_text` wait loads both files, and the process keeps them in memory until it exits. If a load fails,
 the server does not keep the failure, and the next `screen_text` wait tries again. Each server process loads its own
@@ -26,8 +25,12 @@ You need `curl` on the host.
 2. Add the variable to the server's environment. For Claude Code, register the server with it:
 
    ```sh
-   claude mcp add virtmanager -e VIRTMANAGER_OCR_DOWNLOAD=1 -- /path/to/virtmanager-mcp
+   claude mcp add virtmanager -e VIRTMANAGER_OCR_DOWNLOAD=1 -- virtmanager-mcp
    ```
+
+   If a server named `virtmanager` is already registered in the same scope, this command fails. Run
+   `claude mcp remove virtmanager` first, then run it again. For another client, add the variable to the `env` entry of
+   the server in its configuration. [Connect an MCP client](connect-an-mcp-client.md) shows both.
 
 3. Restart the MCP server, or start a new Claude Code session.
 
@@ -41,17 +44,17 @@ downloads nothing.
 
 ### How the server checks the files
 
-The `ocrs` project publishes no checksums. The server therefore pins the SHA-256 sums recorded in
-[`2026-11-10-ocr-probe.md`](../research/2026-11-10-ocr-probe.md), the same sums as the fetch script. At every start,
-it keeps a file whose sum matches. It downloads a missing file, and a file with another sum, again. Each download
-goes to a temporary name in the directory and is renamed into place only when its sum matches. So several servers
-that start at once never leave a partial file under a model's name. A server that exits mid-download can leave a
-temporary file behind, and the next start removes it once it is 15 minutes old.
+The `ocrs` project publishes no checksums. The server therefore pins SHA-256 sums for both files, the same sums as the
+fetch script. They live in `scripts/fetch-ocr-models.sh` and, for the download, in `src/ocrfetch.rs`. At every start,
+the server keeps a file whose sum matches. It downloads a missing file, and a file with another sum, again. Each
+download goes to a temporary name in the directory and is renamed into place only when its sum matches. So several
+servers that start at once never leave a partial file under a model's name. A server that exits mid-download can leave
+a temporary file behind, and a later start removes it once it is stale.
 
 If the download fails, the server keeps running, and `screen_text` replies with the cause. Fix the cause and restart
 the server to try again. You can also run the fetch script into the download directory: the next `screen_text`
 finds the models without a restart. A sum mismatch means the upstream file changed. Do not work around it: report it
-on the project's issue tracker.
+on the project's [issue tracker](https://github.com/jonatsu/virt-manager-mcp/issues).
 
 ## Install the models yourself
 
@@ -60,7 +63,7 @@ choice. You need `curl` and `sha256sum` on the host.
 
 1. Choose a directory owned by the account that runs the server, such as `~/.local/share/virtmanager-mcp/ocr`.
 
-2. Run the fetch script from a checkout of this repository:
+2. Run the fetch script from a release directory or a checkout of this repository:
 
    ```sh
    scripts/fetch-ocr-models.sh ~/.local/share/virtmanager-mcp/ocr
@@ -88,13 +91,14 @@ directory.
 
 ## Update the models
 
-The pinned sums decide which models you get, so the models change only when a commit to this repository changes the
-pins. A test keeps the server's pins equal to the script's.
+The pinned sums decide which models you get, so the models change only when a new version of the server and the script
+changes the pins. Both pin the same sums.
 
 - With the download on, install the new server version and restart it. It replaces each file whose sum no longer
   matches.
-- With the script, pull the repository, run the script into the same directory, and restart the server. The script
-  keeps a file whose sum still matches and replaces one whose sum does not.
+- With the script, take the script from the new release or pull the repository, run the script into the same
+  directory, and restart the server. The script keeps a file whose sum still matches and replaces one whose sum does
+  not.
 
 A running server keeps the models it already loaded until it restarts.
 

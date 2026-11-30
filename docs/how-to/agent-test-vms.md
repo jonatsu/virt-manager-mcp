@@ -2,16 +2,31 @@
 
 This guide sets up the server so that agents can create, install, run and delete their own VMs, while every VM you
 already have stays hidden from them. The agents boot installer ISOs that you or they place in one directory, under
-UEFI. You need a libvirt storage pool of type `dir` for the agents' disks, and sudo once to create the ISO directory.
+UEFI.
 
-The server marks each VM it creates as its own, in the VM's libvirt metadata. While any management operation is on,
-it treats its own VMs as if they were listed in `allowed_vms` and `power_vms`. So you do not need to know the names
-of the agents' VMs in advance, and `allowed_vms` can stay empty. No tool can add that mark to a VM the server did
-not create.
+The server marks each VM it creates as its own, in the VM's libvirt metadata. While any management operation is on, it
+treats its own VMs as if they were listed in `allowed_vms` and `power_vms`. So you do not need to know the names of the
+agents' VMs in advance, and `allowed_vms` can stay empty. No tool can add that mark to a VM the server did not create.
+
+> [!CAUTION]
+> Every agent that reaches this server shares the VMs it creates. Through a shared MCP proxy, any session can stop or
+> delete a VM that another session made. The config below sets `delete = true`. Leave it off if sessions must not delete
+> each other's VMs; a VM with a lifetime is still deleted when its lifetime ends.
+
+## What you need
+
+- A Linux host with libvirt and QEMU/KVM, the server installed, and your user in the `libvirt` group. That group is
+  effectively root on the host. [Before you start](../../README.md#before-you-start) in the README says more.
+- `virsh`, which is in the `libvirt-clients` package on Debian and Ubuntu.
+- `sudo`, once, to create the ISO directory.
+- A libvirt storage pool of type `dir` for the agents' disks. Step 1 below creates one.
+- The user and group QEMU runs as. On Debian and Ubuntu they are `libvirt-qemu` and `kvm`, which this guide uses. Other
+  distributions name them differently, and the user can be `qemu`.
 
 ## Prepare the pool and the ISO directory
 
-1. Create a `dir` storage pool for the agents' disks, if you have none. This guide calls it `agent-vms`:
+1. Create a `dir` storage pool for the agents' disks, if you have none. This guide calls it `agent-vms`. If a pool of
+   that name exists, skip this step and use it.
 
    ```sh
    virsh -c qemu:///system pool-define-as agent-vms dir --target /var/lib/libvirt/images/agent-vms
@@ -19,6 +34,8 @@ not create.
    virsh -c qemu:///system pool-start agent-vms
    virsh -c qemu:///system pool-autostart agent-vms
    ```
+
+   `virsh -c qemu:///system pool-info agent-vms` now reports `State: running`.
 
 2. Create a directory for installer ISOs that you own, outside your home directory:
 
@@ -29,15 +46,30 @@ not create.
    QEMU runs as another user under `qemu:///system`. It cannot open an ISO inside a home directory that gives other
    users no access, which is the usual case.
 
-3. Copy each installer ISO into that directory. You and the agents can do so without sudo. For example, copy an ISO
-   that is already a volume in a pool:
+3. Put each installer ISO into that directory. You and the agents can do so without sudo. To download Debian's network
+   installer, run these commands. They read the file name from Debian's checksum list, so they need no version number:
+
+   ```sh
+   cd /var/lib/libvirt/images/vm-isos
+   base=https://cdimage.debian.org/debian-cd/current/amd64/iso-cd
+   curl -fLO "$base/SHA256SUMS"
+   iso=$(awk '$2 ~ /^debian-[0-9.]+-amd64-netinst\.iso$/ { print $2 }' SHA256SUMS)
+   curl -fLO "$base/$iso"
+   sha256sum --check --ignore-missing SHA256SUMS
+   ```
+
+   The last command prints `OK` after the file name. If it prints `FAILED`, delete the ISO and download it again. The
+   check finds a damaged download. [Verifying authenticity of Debian images](https://www.debian.org/CD/verify) shows how
+   to check that the file is Debian's.
+
+   To use an ISO that is already a volume in a pool, copy it out instead:
 
    ```sh
    virsh -c qemu:///system vol-download --pool agent-vms debian-13-netinst.iso \
      /var/lib/libvirt/images/vm-isos/debian-13-netinst.iso
    ```
 
-### Who owns the files
+## Inspect the pool with virsh, not ls
 
 The pool directory belongs to `root` with mode `0711`, the mode `pool-build` gives a `dir` pool, and each volume has
 mode `0600`. `ls` therefore cannot list the pool or read its volumes. Use libvirt's commands instead:
@@ -49,14 +81,21 @@ virsh -c qemu:///system vol-download --pool agent-vms NAME FILE
 virsh -c qemu:///system vol-delete --pool agent-vms NAME
 ```
 
-A new volume belongs to `root`. When a VM starts with it, libvirt gives it to `libvirt-qemu:kvm`, the user QEMU runs
-as, which is why some volumes in the list belong to `root` and others to `libvirt-qemu`.
+A new volume belongs to `root`. When a VM starts with it, libvirt gives it to the user QEMU runs as, so some volumes in
+the list belong to `root` and others to `libvirt-qemu`.
 
-libvirt does the same to an ISO in the ISO directory: at the first start of a VM that uses it, the file goes to
-`libvirt-qemu:kvm`, and it stays that way after the VM stops. You can still read it through the `kvm` group and delete
-it, because you own the directory, but you cannot overwrite it. To replace an ISO, delete it and copy the new file
-under the same name, once no VM holds the old file in a CD-ROM. A copy you make gets the mode your umask allows, such as
-`640` with umask `0027`; QEMU reads it anyway, because libvirt changes its owner first.
+## Replace an ISO
+
+libvirt gives an ISO in the ISO directory to the user QEMU runs as, `libvirt-qemu:kvm` on Debian and Ubuntu, at the
+first start of a VM that uses it. The file stays that way after the VM stops. You can still read it through the `kvm`
+group and delete it, because you own the directory, but you cannot overwrite it. To replace an ISO:
+
+1. Eject the old file from every VM that holds it in a CD-ROM, for example with `set_cdrom`.
+2. Delete the old file from the ISO directory.
+3. Copy the new file in under the same name.
+
+A copy you make gets the mode your umask allows, such as `640` with umask `0027`. QEMU reads it anyway, because libvirt
+changes its owner first.
 
 ## Write the config
 
@@ -83,9 +122,10 @@ under the same name, once no VM holds the old file in a CD-ROM. A copy you make 
    max_disk_gib = 40
    ```
 
-   Set `max_total_memory_mib` to the memory your host can spare for the agents' VMs. It caps the memory of all the
-   VMs the server created that run at once, so one large VM, such as Windows, and one small one can share it. When the
-   server starts, it logs that only VMs it creates will be accessible.
+   Set `max_total_memory_mib` to the memory your host can spare for the agents' VMs. It caps the memory of all the VMs
+   the server created that run at once, so one large VM, such as Windows, and one small one can share it. The
+   `iso_dirs` entry is the directory from step 2 of "Prepare the pool and the ISO directory". Any directory that QEMU
+   can read works.
 
 2. If you want agents to wait for text on a VM's screen, such as an installer's prompt, add
    `VIRTMANAGER_OCR_DOWNLOAD=1` to the server's environment.
@@ -93,69 +133,41 @@ under the same name, once no VM holds the old file in a CD-ROM. A copy you make 
 
 3. Restart the server, or the client or proxy that starts it, so it reads the new file.
 
-## Make disposable VMs from a template
-
-A template gives agents a running VM with the guest agent in seconds, instead of an install from an ISO. Its disk is a
-volume in the pool, so it lives at `/var/lib/libvirt/images/agent-vms/tpl-<name>.qcow2`, and you inspect it with the
-`virsh vol-*` commands above.
-
-1. Build the Debian 13 template volume:
-
-   ```sh
-   scripts/make-template.sh --pool agent-vms --volume tpl-debian13.qcow2
-   ```
-
-   [Building a VM template](create-a-template-by-hand.md) describes the script.
-
-2. Add one entry per boot mode to the config. All three share the volume, because the Debian cloud image boots under
-   both BIOS and UEFI, and its boot loader is signed for Secure Boot:
-
-   ```toml
-   [manage.templates.debian13]
-   volume = "tpl-debian13.qcow2"
-   firmware = "bios"
-   description = "Debian 13 with qemu-guest-agent"
-
-   [manage.templates.debian13-uefi]
-   volume = "tpl-debian13.qcow2"
-   firmware = "uefi"
-   description = "Debian 13, UEFI boot with Secure Boot"
-
-   [manage.templates.debian13-uefi-nosb]
-   volume = "tpl-debian13.qcow2"
-   firmware = "uefi"
-   secure_boot = false
-   description = "Debian 13, UEFI boot without Secure Boot"
-   ```
-
-3. Add `max_lifetime_minutes` to `[manage]` if agents should keep VMs longer than a day; 1440 is the default.
-
-4. Restart the server. Agents create VMs with `create_vm_from_template`, and `lifetime_minutes` deletes each VM when
-   its time is up.
-
-Never change, boot or delete a template volume while VMs use it. To update one, build a new volume under a new name and
-point the config at it.
+When the server starts, it logs that only VMs it creates will be accessible. The server writes its log to standard
+error, and `RUST_LOG` sets how much it writes. Your MCP client decides where that output goes; with
+`--transport http` it appears in the terminal where you started the server. If the log says that no VM will be
+accessible instead, the server did not read this file. Check that the file is at the default path, or name it with
+`--config`. The server refuses to start on a file with an unknown key.
 
 ## Check it
 
 Ask an agent to do each step, and check its answer:
 
-1. `list_vms` shows none of your VMs.
-2. `list_isos` shows the ISOs in `/var/lib/libvirt/images/vm-isos`.
-3. `create_vm` with one of those ISOs, `firmware: "uefi"` and `secure_boot: false` creates a VM that is shut off. Keep
+1. `list_vms` answers with an empty list and the note `No accessible VMs.` If it shows your VMs, `allowed_vms` is not
+   empty.
+2. `list_isos` shows the ISOs in `/var/lib/libvirt/images/vm-isos`. If it shows none, check that `iso_dirs` names the
+   directory exactly and that the files end in `.iso`.
+3. `create_vm` with one of those ISOs, `firmware: "uefi"` and `secure_boot: "off"` creates a VM that is shut off. Keep
    Secure Boot on for an installer that is signed for it.
-4. `start_vm` boots it, and `screenshot` shows the installer.
-5. `delete_vm` removes the VM and its disk.
-6. `list_templates` shows `debian13`, `debian13-uefi` and `debian13-uefi-nosb`, and `create_vm_from_template` with
-   one of them and `lifetime_minutes: 60` reports the guest agent responding.
+4. `start_vm` boots it, and `screenshot` shows the installer. If QEMU cannot open the ISO, check that every directory
+   on its path lets other users in.
+5. `stop_vm` with `force: true` shuts it off, and `delete_vm` removes the VM and its disk. `delete_vm` needs a shut-off
+   VM. Afterwards
+   `virsh -c qemu:///system vol-list agent-vms` no longer lists the VM's volume.
 
-An installer without the QEMU guest agent can only be driven through the screen tools and, where it writes to one,
-the serial console, which [Screen and mouse](../reference/screen-and-input.md) covers. `exec` and the file tools work
-once the running system has the guest agent.
+An installer without the QEMU guest agent can only be driven through the screen tools and, where it writes to one, the
+serial console, which [Screen and input](../reference/screen-and-input.md) covers. `exec` and the file tools work once
+the running system has the guest agent.
+
+## Make disposable VMs from a template
+
+A template gives agents a running VM with the guest agent in seconds, instead of an install from an ISO. Its disk is a
+volume in the pool, such as `/var/lib/libvirt/images/agent-vms/tpl-debian13.qcow2`, and you inspect it with the
+`virsh vol-*` commands above. [Create a template by hand](create-a-template-by-hand.md) builds a template and
+registers it.
 
 ## Know what agents can reach
 
-Agents reach only the VMs this server created, the volumes in `disk_pool`, and the ISOs in `iso_dirs`. Every agent
-that reaches this server shares those VMs: through a shared MCP proxy, any session can stop or delete a VM that
-another session made. Guests on libvirt's `default` network get NAT addresses that the host can reach directly, so
-`vm_addresses` gives an address for SSH from the host.
+Agents reach only the VMs this server created, the volumes in `disk_pool`, and the ISOs in `iso_dirs`. Guests on
+libvirt's `default` network get NAT addresses that the host can reach directly, so `vm_addresses` gives an address for
+SSH from the host.

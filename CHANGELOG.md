@@ -9,7 +9,9 @@ Notable changes for people who run the server and for the agents that use it, ne
 ### Changed
 
 - The example instruction files moved to `examples/global-CLAUDE.md` and `examples/global-AGENTS.md`.
-- The documentation pages moved into `docs/how-to/` and `docs/reference/`.
+- The documentation pages moved into `docs/how-to/` and `docs/reference/`. `docs/limitations.md` is gone: its notes
+  moved to the pages that own each subject, including the new `docs/reference/console-and-waits.md` and
+  `docs/reference/jobs.md`. Enabling RDP has its own guide, `docs/how-to/enable-rdp-in-a-guest.md`.
 - `config.example.toml` grants nothing as written: `allowed_vms` and `power_vms` are empty, and the HTTP token example
   asks for a random secret instead of showing a guessable one.
 - The release tarball holds the documentation, `CONTRIBUTING.md`, `ROADMAP.md`, `SECURITY.md` and the example

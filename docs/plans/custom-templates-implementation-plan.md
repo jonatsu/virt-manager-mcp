@@ -154,7 +154,7 @@ These apply to every unit, which names only its additions.
   needs failure injection, the unit names the trait (a store of records, volumes or journals) and tests drive a fake
   that fails at each step.
 - **Test bed.** Run cases with `tests/testbed/run-all.sh` and `mcp_call.py --check`, and give every call an `expect`.
-  Add each case to `UNITS` or `MEMBERS` in `run-all.sh` and to the case table in `tests/testbed/README.md`. Touch only
+  Add each case to `UNITS` or `MEMBERS` in `run-all.sh` and to the case table in `tests/testbed/cases.md`. Touch only
   `trial-deb13`, and VMs and volumes named `t-*`, `tpl-*` or `tpl@t-*` in the `agent-vms` pool on `qemu:///system`.
   Test templates are named `t-<x>`, so their volumes are `tpl@t-<x>.*`; the cleanup trap in `run-all.sh` learns that
   pattern in unit 13. The cases for agent-made templates use `tests/testbed/config-agent-templates.toml` (unit 10),
@@ -1003,7 +1003,7 @@ repository rules on docs.
 templates, `template_create`, the import and seal flows, `template_delete`, `extra_isos`, `disk_image`, `disk_bus`,
 `secure_boot` modes, `hibernate`, snapshots with variables, journals and `abandon`, and `reset_vm`'s `keep_tpm`;
 `docs/how-to/agent-test-vms.md` gains the switch and the caps; `docs/reference/tools.md` lists the tools;
-`docs/limitations.md` gains the risks that apply; a "Host setup for a TPM" section in `docs/reference/vm-management.md`
+the reference pages gain the risks that apply; a "Host setup for a TPM" section in `docs/reference/vm-management.md`
 documents `swtpm-tools` and the AppArmor rule with its path; `config.example.toml` holds every key;
 `docs/reference/file-transfer.md` mentions the import's use of share directories. The README's Terms entry for template
 says that an agent can also register one, by sealing a VM or importing an image, and its tool table gains the new tools;
@@ -1033,7 +1033,7 @@ the cloudbase-init probe, and the roadmap edit.
 1. **Waiting TPM cases.** With the TPM gate passing, run `templates-tpm.json`, `tpm-state.json`, the TPM parts of
    `snapshot-vars.json`, `snapshot-revert-vars.json` and `reset-vars-tpm.json`, and the third boot of the imported
    image, UEFI in setup mode with a TPM, where `sbctl status` reports setup mode.
-2. **Windows sealed template.** Install a Windows 11 VM fresh through `create_vm` as `tests/testbed/README.md` describes
+2. **Windows sealed template.** Install a Windows 11 VM fresh through `create_vm` as `tests/testbed/guests.md` describes
    for `t-win11net`, with a TPM, every update applied, and a PowerShell check that the firmware database holds the
    Windows UEFI CA 2023 certificate. Shut it down, seal it, and make a VM from the template with Secure Boot on. Start
    it before and after `reset_vm` and read the same certificate. `t-win11` cannot be sealed: its variables are not in

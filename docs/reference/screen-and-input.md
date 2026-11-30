@@ -1,59 +1,106 @@
-# Screen and mouse
+# Screen and input
 
-The graphical display lets an agent drive guests that have no guest agent, such as installers and firmware screens.
-`screenshot`, `send_keys`, `type_text`, `mouse` and the screen conditions of `wait_for` all use it.
+This page covers `screenshot`, `send_keys`, `type_text`, `mouse` and the screen conditions of `wait_for`. They all use
+the VM's graphical display, so an agent can drive guests that have no guest agent, such as installers and firmware
+screens.
 
-Coordinates are pixels of a full-screen image from `screenshot` without a region, or from a wait's screenshot
-attachment. Each call that takes them also takes that image's `image_width` and `image_height`, and refuses a point or
-region outside the image. The server maps them onto the screen proportionally, so a resolution change keeps them at
-the same relative place. A `region` (`x`, `y`, `width`, `height`) on `screenshot` returns only that part, cropped at
-full resolution before downscaling. Its reply gives the region's place in the full-screen image. A region image's
+A display head is one screen of a VM's graphics device. Head 0 is the first and the default. `screenshot` and the screen
+conditions take a `screen` number to pick another head, and `mouse` supports head 0 only.
+
+## Take a screenshot and click
+
+Take a screenshot of the whole screen:
+
+```json
+{
+  "vm": "debian-test"
+}
+```
+
+The reply gives the image's size as `WxH`, for example `1280x720`. To click the middle of that image, call `mouse` with
+a point in the image and pass the size back:
+
+```json
+{
+  "vm": "debian-test",
+  "action": "click",
+  "x": 640,
+  "y": 360,
+  "image_width": 1280,
+  "image_height": 720
+}
+```
+
+The next section explains the coordinates.
+
+## Coordinates
+
+Coordinates are pixels of a full-screen image: one from `screenshot` without a region, or one that a wait attached.
+Each call that takes coordinates also takes that image's `image_width` and `image_height`, and refuses a point or region
+outside the image. The server maps the point onto the screen proportionally, so a change of resolution keeps it at the
+same relative place.
+
+A `region` (`x`, `y`, `width`, `height`) on `screenshot` returns only that part of the screen. The server crops it at
+full resolution before it downscales. The reply gives the region's place in the full-screen image. A region image's
 pixels are not click coordinates.
 
-`wait_for` has two screen conditions, which read a frame captured every 500 ms. All screen conditions of one wait use
-the same display head.
+## Screen conditions
 
-- `screen_settled` holds once no two consecutive frames differ in more than `max_changed_pixels` pixels (default
-  600, which lets a blinking cursor through) for `settle_secs` (default 3, from 0.5 to the timeout less 0.5). It needs
-  no OCR models.
-- `screen_text` matches a `pattern` against the text that OCR reads from the screen, or from a `region`. A time-out
-  returns the last text read as `last_text`, so the agent can loosen its pattern. OCR misreads some text: a console
-  `login:` read as `log in:`. A region or a tolerant pattern such as `log ?in:` helps. Each `screen_text` condition
-  runs its own OCR, so one pattern with alternatives (`a|b`) costs less than several conditions.
+`wait_for` has two screen conditions, `screen_settled` and `screen_text`. They read frames, which are images of the
+screen that the server captures every 500 ms. All screen conditions of one wait use the same display head.
 
-With `screenshot: true`, a match of any condition attaches a PNG downscaled to 1280 pixels wide: the frame a screen
-condition matched, or a new capture of display head 0. Some guests drop input sent too early: the Debian installer
-ignores keys sent within about 2 s of a new screen. Wait for the screen's text and then for `screen_settled` before
-typing.
+`screen_settled` holds once no two consecutive frames differ in more than `max_changed_pixels` pixels for `settle_secs`.
+`max_changed_pixels` defaults to 600, which lets a blinking cursor through. `settle_secs` defaults to 3 and ranges from
+0.5 to the timeout less 0.5. This condition needs no OCR models.
 
-`screen_text` needs the `ocrs` OCR models, about 12 MiB. Start the server with `VIRTMANAGER_OCR_DOWNLOAD=1` in its
-environment, and it downloads them in the background into `~/.local/share/virtmanager-mcp/ocr-models`, or under
-`$XDG_DATA_HOME`. It checks each file against a pinned SHA-256 sum, and it skips files already there. Until the
-download ends, `screen_text` replies that the models are still downloading. A failed download leaves the server
-running, and `screen_text` names the cause. The variable needs `curl` on the host.
+`screen_text` matches a `pattern` against the text that OCR (optical character recognition) reads from the screen, or
+from a `region`. A time-out
+returns the last text read as `last_text`, so the agent can loosen its pattern. Each `screen_text` condition runs its
+own OCR, so one pattern with alternatives (`a|b`) costs less than several conditions.
 
-To keep the models somewhere else, or on a host without network access, fetch them once and name the directory in
-the config:
+With `screenshot: true`, a match of any condition attaches a PNG that the server downscales to 1280 pixels wide. It
+shows the frame that a screen condition matched, or a new capture of display head 0.
 
-```sh
-scripts/fetch-ocr-models.sh ~/.local/share/virtmanager-mcp/ocr   # checks pinned SHA-256 sums
-```
+## Text recognition
 
-```toml
-[display]
-ocr_models = "/home/me/.local/share/virtmanager-mcp/ocr" # absolute path
-```
+`screen_text` needs the `ocrs` OCR models, about 12 MiB. [Install the text recognition models](../how-to/ocr-models.md)
+covers how the server downloads or installs them, where they run, and how to update and remove them. Without the
+models, `screen_text` is refused and `screen_settled` still works.
 
-When `ocr_models` is set, the server refuses to start unless the directory holds both model files, and it ignores
-`VIRTMANAGER_OCR_DOWNLOAD`. With neither, `screen_text` is refused and `screen_settled` still works. OCR runs in a
-pool of 4 threads, so it leaves the host's other cores to its VMs.
-[`docs/how-to/ocr-models.md`](../how-to/ocr-models.md) covers where the models run and how to update and remove
-them.
+OCR misreads some text, such as a console `login:` read as `log in:`. A region or a tolerant pattern such as `log ?in:`
+helps.
 
-`mouse` moves, clicks, double-clicks, drags or scrolls. It needs a USB tablet (`<input type='tablet' bus='usb'/>`),
-which VMs from `create_vm` and `create_vm_from_template` have, and it supports display head 0 only. It sends QEMU
-only `input-send-event` commands that it builds itself, through the QEMU monitor. libvirt then marks the domain as
-tainted (`custom-monitor`).
+## Keyboard
 
-In read-only mode, `screenshot` and `mouse` are hidden, and `wait_for` refuses the screen conditions and the
-screenshot attachment.
+`send_keys` presses key combinations, one after another. Write a combination as key names joined with `+`, such as
+`ctrl+alt+delete`, `win+r` or `enter`. The key names are:
+
+- the letters `a` to `z`, the digits `0` to `9` and `f1` to `f12`;
+- `enter`, `esc`, `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup` and `pagedown`;
+- `up`, `down`, `left` and `right`;
+- `ctrl`, `alt`, `shift`, `win` (also `meta` and `super`), `altgr`, `menu`, `capslock` and `printscreen`;
+- a single punctuation character.
+
+`hold_ms` sets how long each combination is held, 50 ms by default.
+
+`type_text` types printable ASCII on a US keyboard layout into whatever has focus, in a graphical session or on a text
+console. `"\n"` presses Enter and `"\t"` presses Tab. The server checks the whole text first and refuses it, typing
+nothing, when it holds a character that a US layout cannot type. Use `exec`, `write_file` or `console_write` for such
+text. `delay_ms` sets the pause between keystrokes, 20 ms by default.
+
+Some guests drop input sent too early. The Debian installer ignores keys sent within about 2 seconds of a new screen.
+Wait for the screen's text, then for `screen_settled`, before you type.
+
+## Mouse
+
+`mouse` moves the pointer, clicks, double-clicks, drags or scrolls. It needs a USB tablet
+(`<input type='tablet' bus='usb'/>`). VMs from `create_vm` and `create_vm_from_template` have one.
+
+The server sends QEMU only `input-send-event` commands that it builds itself, through the QEMU monitor. libvirt then
+marks the domain as tainted (`custom-monitor`). A taint is libvirt's note that a VM ran outside its normal support, not
+an error. `virsh dominfo` shows it on a `Tainting:` line.
+
+## Read-only mode
+
+In read-only mode the server hides `screenshot`, `send_keys`, `type_text` and `mouse`. `wait_for` refuses the screen
+conditions and the screenshot attachment.

@@ -8,7 +8,7 @@ follows it.
 Basis: roadmap outcome 5 in [`fork-roadmap.md`](fork-roadmap.md). It extends
 [`disposable-vms-design.md`](disposable-vms-design.md), whose overlays, seeds, reset, expiry and invariants still hold
 unless this design changes them. The terms image, volume and template are used as the
-[README's Terms section](../../README.md#terms) defines them.
+[Terms section of the concepts page](../concepts.md#terms) defines them.
 
 ## Summary
 

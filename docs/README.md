@@ -13,6 +13,7 @@ with the [README](../README.md) to install the server and connect a first VM.
 
 - [Set up a guest](how-to/set-up-a-guest.md): install the QEMU guest agent and a serial console in Linux and Windows
   guests.
+- [Enable RDP in a guest](how-to/enable-rdp-in-a-guest.md): reach a Windows or GNOME guest with a remote desktop client.
 - [Connect an MCP client](how-to/connect-an-mcp-client.md): register the server over stdio or HTTP, and give your
   agents instructions.
 - [Create a template by hand](how-to/create-a-template-by-hand.md): build a template volume and register it in the
@@ -27,7 +28,8 @@ with the [README](../README.md) to install the server and connect a first VM.
 - [File transfer](reference/file-transfer.md): host directories and the copy tools, including Windows directories.
 - [Screen and input](reference/screen-and-input.md): screenshots, keyboard and mouse input, and screen text
   recognition.
-- [Notes and limitations](limitations.md): behaviour to know about, such as consoles, waits and jobs.
+- [Console and waits](reference/console-and-waits.md): the serial console, boot capture, console logs and `wait_for`.
+- [Jobs](reference/jobs.md): background commands in a guest, on Linux and Windows.
 - [Configuration](reference/configuration.md): where the config file lives, command-line flags and environment
   variables.
 - [`config.example.toml`](../config.example.toml): every configuration key with its default.

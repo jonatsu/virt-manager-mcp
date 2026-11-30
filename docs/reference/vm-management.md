@@ -1,135 +1,236 @@
 # VM management
 
-All of it is off by default. Enable each operation separately in the `[manage]` section of the
-config file (see `config.example.toml`):
+This page covers the tools that create, change, snapshot and delete VMs. [Tools](tools.md#create-change-and-delete-vms)
+lists them with the setting that enables each.
+
+## Turn management on
+
+Every management operation is off by default. Turn on the ones you need in the `[manage]` section of the config file.
+This example enables creating VMs, with a pool for their disks and a directory for install ISOs:
 
 ```toml
 [manage]
 create = true
-delete = true
-reconfigure = true
-snapshots = true
-manage_vms = []                     # existing VMs (also in allowed_vms) the tools may act on
 disk_pool = "default"               # libvirt pool for new disks, required for create
 iso_dirs = ["/var/lib/libvirt/iso"]
-networks = ["default"]
-max_vms = 2
-max_vcpus = 2
-max_memory_mib = 4096
-max_disk_gib = 32
 ```
 
-- **Which VMs:** the management tools act on VMs this server created and on VMs listed in
-  `manage_vms`. A VM created by the server carries a marker in its libvirt metadata. While any
-  `manage` operation is enabled, such VMs are also treated as if they were in `allowed_vms` and
-  `power_vms`, so the AI can start them, use `exec` and so on. Other VMs stay off limits.
-  `list_vms` shows `managed: true` for VMs the tools may act on.
-  [Give agents their own test VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VMs.
+`create`, `delete`, `reconfigure` and `snapshots` each switch on one group of tools.
+[`config.example.toml`](../../config.example.toml) lists every `[manage]` key with its default, including `manage_vms`,
+`networks` and the `max_*` limits.
 
-- **Creating:** `create_vm` takes a name, `os` (`linux`/`windows`), vCPUs, memory, disk size, `firmware` (`uefi`, the
-  default, or `bios`), an optional TPM 2.0, an install ISO, a second "driver" ISO (e.g. `virtio-win.iso` for Windows),
-  up to four `extra_isos` (such as an answer-file ISO) and a network. The driver ISO and each extra ISO are read-only
-  SATA CD-ROMs after the install drive, which is the only CD-ROM the VM boots from. q35's SATA controller has six
-  ports, one per CD-ROM or SATA disk. A UEFI VM uses the host's firmware with Secure Boot, which refuses an installer
-  that is not signed. `secure_boot` takes `"on"` (the default, or `true`), `"off"` (or `false`), which boots an
-  unsigned installer, and `"setup"`, which has Secure Boot firmware with no keys enrolled so the guest can enrol its
-  own. `"off"` and `"setup"` need `firmware: "uefi"`. The VM gets a q35 machine, a virtio disk (a new qcow2 volume
-  `<name>.qcow2` in `disk_pool`), a SATA CD-ROM it boots from after the disk, a virtio NIC, the guest agent channel, a
-  serial console, SPICE and spare PCIe ports for hot-plugging. Windows guests also get Hyper-V enlightenments and a
-  local-time clock. Every VM the server creates, here or from a template, also gets a panic device (`isa` for Linux,
-  `hyperv` for Windows), so a guest crash becomes libvirt's crashed event, a balloon that reports guest memory every 5
-  s, and `manage.on_crash` as its crash action: `preserve` (the default) keeps a crashed VM stopped in place, holding
-  its memory, until `stop_vm` with `force: true`, and `destroy` stops it. The VM is created shut off. A UEFI VM
-  keeps its firmware variables (boot entries, Secure Boot keys) as `<name>.vars` in `disk_pool`. libvirt creates the
-  file at the VM's first start, so it is absent until then, and the server rescans the pool after each start. A
-  `<name>.vars` that already exists in the pool, a leftover of an earlier VM, makes `create_vm` and
-  `create_vm_from_template` refuse the name, because libvirt would give the new VM the old variables. The error
-  names the command that removes it, `virsh vol-delete --pool <disk_pool> <name>.vars`. UEFI VMs created by an
-  earlier version keep their variables in libvirt's own directory.
+### Which VMs the tools act on
 
-- **Display:** `create_vm` takes `display`: `"spice"` (the default), `"vnc"` or `"both"`. VNC listens on 127.0.0.1
-  only, on a port libvirt picks at each start, and has no password, as SPICE has none. `describe_vm` lists the
-  display types and, while the VM runs, the VNC address and port; `start_vm` names the port in its reply. A desktop
-  client on the host connects to that address and port, also during an OS install. `set_display` changes the display
-  of a shut-off VM the server may manage by rewriting only the `<graphics>` elements of its persistent definition,
-  and, when SPICE goes, the SPICE audio backend that libvirt refuses without it. It refuses a running VM, a VM under a
-  seal, a VM with saved state, and a display the server did not write, naming the setting: another type than SPICE
-  or VNC, a password, a fixed port, a listener other than loopback TCP, or any other setting, such as a SPICE
-  clipboard rule or a keymap. It also refuses to remove SPICE from a VM with a `spicevmc` channel or redirected USB
-  device. One virtio video device serves both displays, and `screenshot`, `send_keys`,
-  `type_text` and `mouse` work with either, a VNC-only VM included. libvirt offers no RDP display, so enable RDP
-  inside the guest instead ([RDP in the guest setup](../how-to/set-up-a-guest.md#remote-desktop-rdp)).
+The management tools act on VMs this server created and on VMs listed in `manage_vms`. A VM that the server created
+carries a marker in its libvirt metadata. While any management operation is on, the server treats such VMs as if they
+were in `allowed_vms` and `power_vms`. An agent can then start them and use `exec` on them. Other VMs stay off limits.
 
-- **Hibernation:** `create_vm` with `hibernate: true` turns suspend to disk on and leaves suspend to memory off. A
-  guest that hibernates (`systemctl hibernate`) ends up shut off, and `start_vm` resumes it from its swap. libvirt
-  keeps no saved state for it, so `vm_events` is where you see it: a `pmsuspended` event with the reason disk comes
-  just before the shutdown, and `reset_vm` or `delete_vm` discards the saved state without a warning. The guest needs
-  swap at least as large as its memory and the `resume` settings of its own. A UEFI VM with `hibernate` has its
-  firmware named by path in its definition, not chosen by libvirt, because libvirt's automatic choice refuses suspend
-  to disk; `describe_vm` still reports the mode. A Linux guest with `secure_boot` `"on"` runs under kernel lockdown,
-  which refuses hibernation, so use `"off"` or `"setup"` for a VM that has to hibernate. The server does not refuse the
-  combination, because another guest may allow it. `describe_vm` shows `hibernate`.
+`list_vms` shows `managed: true` for the VMs that the tools may act on. [Give agents their own test
+VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VMs.
 
-- **Disposable VMs from templates:** `create_vm_from_template` makes a VM in seconds from a template
-  volume the operator prepared, such as a Debian 13 cloud image with the guest agent installed
-  ([docs/how-to/create-a-template-by-hand.md](../how-to/create-a-template-by-hand.md) builds one with
-  `scripts/make-template.sh`). The VM gets a
-  thin qcow2 overlay on the template (`<name>-g1.qcow2`) and a small read-only seed disk
-  (`<name>-g1-seed.img`) that cloud-init reads for the VM's identity; its name is also its hostname.
-  It starts and waits for the guest agent by default. With `lifetime_minutes` (at most
-  `max_lifetime_minutes`), the server deletes the VM and its disks once the time has passed: every
-  running server checks once a minute, and `virtmanager-mcp sweep` does one check, for a systemd timer
-  when no server runs. A running server's `vm_events` records its own expiry as cause `expiry`, and one
-  by `virtmanager-mcp sweep` as `outside`. `reset_vm` returns such a VM to the template's state: new
-  disks, no snapshots, same name, MAC address, hardware and expiry. `list_templates` shows the usable
-  templates; one whose volume is missing, not qcow2 or attached to any VM, or whose user data is
-  unreadable, does not start with a `#cloud-config` line or exceeds 1 MiB, is hidden, and the server
-  log says why. Never change or delete a template volume while VMs use it.
+## Create a VM
 
-  ```toml
-  [manage]
-  create = true
-  delete = true               # also needed for reset_vm
-  disk_pool = "agent-vms"
-  max_lifetime_minutes = 1440
+`create_vm` takes a name, `os` (`linux` or `windows`), vCPUs, memory, disk size, `firmware`, an optional TPM 2.0, an
+install ISO and a network. It also takes a second driver ISO, such as `virtio-win.iso` for Windows, and up to four
+`extra_isos`, such as an answer-file ISO. The VM is created shut off.
 
-  [manage.templates.debian13]
-  volume = "tpl-debian13.qcow2" # qcow2 volume in disk_pool
-  firmware = "bios"             # or "uefi"; os = "linux" (default) or "windows"
-  # secure_boot = "off"                           # UEFI only: "on" (default), "off" or "setup"
-  description = "Debian 13 with qemu-guest-agent"
-  # user_data = "/etc/virtmanager-mcp/debian13.yaml"   # optional cloud-config for every new VM
-  ```
+Every VM gets a q35 machine and these devices:
 
-- **Deleting:** `delete_vm` needs the VM to be shut off. It removes the VM with its snapshots,
-  NVRAM and TPM state, and deletes the VM's disks that are volumes in `disk_pool`. Disks
-  elsewhere and ISOs are never deleted, and neither is TPM state that the VM's definition keeps in a file or
-  directory outside `disk_pool`; the reply names it. The same applies to VMs in `manage_vms`.
+- a virtio disk, which is a new qcow2 volume `<name>.qcow2` in `disk_pool`;
+- a SATA CD-ROM that the VM boots from after the disk;
+- a virtio network interface, the guest agent channel and a serial console;
+- a display, SPICE by default;
+- spare PCIe ports for hot-plugging;
+- a balloon that reports guest memory every 5 seconds.
 
-- **Reconfiguring:** `configure_vm` changes vCPUs and memory in the persistent configuration
-  (takes effect at the next boot). `attach_disk` creates a new volume in `disk_pool` and attaches
-  it, also while the VM is running. `detach_disk` needs the VM shut off and **deletes** the volume
-  if it is in `disk_pool`. `set_cdrom` inserts or ejects ISOs; on a shut-off VM, a
-  `target` of the form `sd<letter>` that no device uses adds a new CD-ROM drive there, within the six SATA ports.
-  `attach_nic`/`detach_nic` add and
-  remove interfaces on allowed networks. `describe_vm` shows targets and MAC addresses.
+Every VM the server creates, here or from a template, also gets a panic device, which turns a guest crash into libvirt's
+crashed event. Linux and Windows guests differ in three places:
 
-- **Limits:** `max_vcpus`, `max_memory_mib` and `max_disk_gib` apply to create and reconfigure. `max_total_memory_mib`,
-  unset by default, caps the memory of every VM created by the server that runs, is paused or is suspended, taken
-  together. Every start of such a VM checks it, from `start_vm`, `create_vm_from_template`, `reset_vm` or a revert to a
-  running or paused snapshot, which counts the snapshot's memory, and a start that would pass it is refused with the
-  running VMs named; a VM larger than the cap is refused at create and reconfigure. Other VMs on the host do not count.
-  `max_vms` caps how many VMs created by the server exist at once. It holds across every server process and `sweep`
-  command of one account, such as several Claude Code sessions: the calls that make a VM, and the calls that change a
-  VM the server created, take the lock file `~/.cache/virtmanager-mcp/manage.lock`, and wait up to 30 s for another
-  operation to release it. A call that changes a VM the server did not create, such as one in `manage_vms` or
-  `power_vms`, takes no lock, and `start_vm` and `stop_vm` on such a VM need no usable `HOME`. Processes running as
-  different accounts, or with a different `HOME`, do not share it.
+| Item | Linux | Windows |
+| -- | -- | -- |
+| Panic device | `isa` | `hyperv` |
+| Hyper-V enlightenments, the settings that improve how Windows runs under KVM | None | On |
+| Clock | UTC | Local time |
 
-- **Paths:** ISOs must be inside `iso_dirs` (resolved like `host_share_dirs`, symlinks
-  included), and QEMU (user `libvirt-qemu`/`qemu`) must be able to read them. `list_isos` lists the
-  `.iso` files found there.
+### CD-ROMs
 
-- **Snapshots** are libvirt's internal qcow2 snapshots. A running VM's snapshot includes its
-  memory. A *running* UEFI VM cannot be snapshotted on hosts whose OVMF firmware has no qcow2
-  NVRAM variant (Arch, Ubuntu): libvirt refuses, so shut it down first. BIOS VMs work either way.
+The driver ISO and each extra ISO are read-only SATA CD-ROMs after the install drive. The install drive is the only
+CD-ROM the VM boots from. The q35 SATA controller has six ports, one per CD-ROM or SATA disk.
+
+### Firmware and Secure Boot
+
+`firmware` is `uefi`, the default, or `bios`. A UEFI VM uses the host's OVMF firmware, which is the UEFI firmware for
+QEMU virtual machines. Secure Boot refuses an installer that is not signed. `secure_boot` takes three values:
+
+- `"on"`, the default, keeps Secure Boot on.
+- `"off"` boots an unsigned installer.
+- `"setup"` has Secure Boot firmware with no keys enrolled, so the guest can enrol its own.
+
+`true` and `false` still mean `"on"` and `"off"`. `"off"` and `"setup"` need `firmware: "uefi"`.
+
+A UEFI VM keeps its firmware variables, such as boot entries and Secure Boot keys, as `<name>.vars` in `disk_pool`.
+libvirt creates the file at the VM's first start, so it is absent until then. The server rescans the pool after each
+start.
+
+A `<name>.vars` that already exists in the pool, a leftover of an earlier VM, makes `create_vm` and
+`create_vm_from_template` refuse the name. libvirt would give the new VM the old variables. The error names the command
+that removes the file: `virsh vol-delete --pool <disk_pool> <name>.vars`.
+
+### When a guest crashes
+
+`manage.on_crash` is the crash action of every VM the server creates. With `preserve`, the default, a crashed VM stays
+stopped in place and keeps its memory until you call `stop_vm` with `force: true`. With `destroy`, libvirt stops it.
+
+### ISO paths
+
+ISOs must be inside `iso_dirs`, resolved like `host_share_dirs`, symlinks included. QEMU, which runs as `libvirt-qemu`
+or `qemu`, must be able to read them. `list_isos` lists the `.iso` files found there.
+
+### Disk references
+
+The server creates VMs that reference their disks by file path, as virt-manager does, and not as volume-type sources
+(`<source pool=… volume=…/>`).
+
+## Display
+
+`create_vm` takes `display`: `"spice"` (the default), `"vnc"` or `"both"`. One virtio video device serves both displays.
+`screenshot`, `send_keys`, `type_text` and `mouse` work with either, a VNC-only VM included.
+
+VNC listens on 127.0.0.1 only, on a port that libvirt picks at each start, and has no password, as SPICE has none.
+`describe_vm` lists the display types and, while the VM runs, the VNC address and port. `start_vm` names the port in its
+reply. A desktop client on the host connects to that address and port, also during an OS install.
+
+`set_display` changes the display of a shut-off VM that the server may manage. It rewrites only the `<graphics>`
+elements of the VM's persistent definition. When SPICE goes, it also rewrites the SPICE audio backend, which libvirt
+refuses without SPICE. It refuses these cases:
+
+- a running VM;
+- a VM with saved state;
+- a display the server did not write, naming the setting: another type than SPICE or VNC, a password, a fixed port, a
+  listener other than loopback TCP, or any other setting, such as a SPICE clipboard rule or a keymap;
+- removing SPICE from a VM with a `spicevmc` channel or a redirected USB device.
+
+libvirt offers no RDP display, so enable RDP inside the guest instead. [Enable RDP in a
+guest](../how-to/enable-rdp-in-a-guest.md) describes how.
+
+## Hibernation
+
+`create_vm` with `hibernate: true` turns suspend to disk on and leaves suspend to memory off. A guest that hibernates,
+for example with `systemctl hibernate`, ends up shut off, and `start_vm` resumes it from its swap. `describe_vm` shows
+`hibernate`.
+
+> [!CAUTION]
+> `reset_vm` and `delete_vm` discard the saved state of a hibernated VM without a warning.
+
+libvirt keeps no saved state for a hibernated VM, so `vm_events` is where you see it: a `pmsuspended` event with the
+reason disk comes just before the shutdown. The guest needs swap at least as large as its memory and the `resume`
+settings of its own.
+
+A UEFI VM with `hibernate` has its firmware named by path in its definition, not chosen by libvirt, because libvirt's
+automatic choice refuses suspend to disk. `describe_vm` still reports the mode.
+
+A Linux guest with `secure_boot` `"on"` runs under kernel lockdown, which refuses hibernation. Use `"off"` or `"setup"`
+for a VM that has to hibernate. The server does not refuse the combination, because another guest may allow it.
+
+## Disposable VMs from templates
+
+A template is a qcow2 volume in `disk_pool` that you register under a name, as [Terms](../concepts.md#terms) defines.
+[Create a template by hand](../how-to/create-a-template-by-hand.md) builds and registers one, and
+[`config.example.toml`](../../config.example.toml) lists the `[manage.templates.<name>]` keys.
+
+> [!CAUTION]
+> Never change or delete a template volume while VMs use it. Every VM made from it reads the volume as its
+> backing file. [Update a template](../how-to/create-a-template-by-hand.md#update-a-template) says how to replace one
+> safely.
+
+`create_vm_from_template` makes a VM in seconds from a template. The VM gets a thin qcow2 overlay on the template, named
+`<name>-g1.qcow2`, and a small read-only seed disk, `<name>-g1-seed.img`. The `g1` is the disk generation, a number that
+`reset_vm` raises. cloud-init reads the seed disk for the VM's identity, and the VM's name is also its hostname. By
+default the call starts the VM and waits for the guest agent.
+
+`list_templates` shows the usable templates. It hides a template in these cases, and the server log says why:
+
+- its volume is missing, is not qcow2, or is attached to any VM;
+- its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
+
+### Lifetime and expiry
+
+With `lifetime_minutes`, at most `max_lifetime_minutes`, the server deletes the VM and its disks once the time has
+passed. If the VM runs, the server powers it off first. Expiry works without `manage.delete`, because the lifetime is
+your policy. It touches only VMs the server created that have an expiry.
+
+Every running server checks for expired VMs once a minute. `virtmanager-mcp sweep` does one check and exits, for a
+systemd timer when no server runs. The command:
+
+- needs `manage.create` and a template, and refuses to run in read-only mode;
+- exits 1 when any expired VM could not be deleted, so a timer records the failure.
+
+A VM whose disk cannot be deleted stays, and the next sweep retries it. A running server's `vm_events` records its own
+expiry as cause `expiry`, and an expiry by `virtmanager-mcp sweep` as `outside`.
+
+### Reset a VM
+
+> [!CAUTION]
+> `reset_vm` discards everything written to the VM's disks, and its snapshots. It also discards the saved state
+> of a hibernated VM.
+
+`reset_vm` returns a VM made from a template to the template's state: new disks, no snapshots, and the same name, MAC
+address, hardware and expiry. A VM made by `create_vm` cannot be reset. `reset_vm` needs `manage.delete` as well as
+`manage.create`, because a reset destroys disk state.
+
+## Change a VM
+
+`configure_vm` changes vCPUs and memory in the persistent configuration. A running VM picks the change up at its next
+boot.
+
+`attach_disk` creates a new volume in `disk_pool` and attaches it, also while the VM is running.
+
+> [!CAUTION]
+> `detach_disk` deletes the volume as well, when it is in `disk_pool`. The VM must be shut off.
+
+`set_cdrom` inserts or ejects ISOs. On a shut-off VM, a `target` of the form `sd<letter>` that no device uses adds a new
+CD-ROM drive there, within the six SATA ports.
+
+`attach_nic` and `detach_nic` add and remove interfaces on allowed networks. `describe_vm` shows targets and MAC
+addresses.
+
+## Snapshots
+
+Snapshots are libvirt's internal qcow2 snapshots. A running VM's snapshot includes its memory.
+
+libvirt refuses to snapshot a running UEFI VM on hosts whose OVMF firmware has no qcow2 NVRAM variant, such as Arch and
+Ubuntu. Shut the VM down first. BIOS VMs work either way.
+
+> [!CAUTION]
+> `snapshot_revert` discards the changes made since the snapshot.
+
+## Delete a VM
+
+> [!CAUTION]
+> `delete_vm` cannot be undone. It also discards the saved state of a hibernated VM.
+
+`delete_vm` needs the VM to be shut off. It removes the VM with its snapshots, firmware variables and TPM state, and
+deletes the VM's disks that are volumes in `disk_pool`. It never deletes disks elsewhere or ISOs. It also keeps TPM
+state that the VM's definition keeps in a file or directory outside `disk_pool`, and the reply names it. The same
+applies to VMs in `manage_vms`.
+
+## Limits
+
+`max_vcpus`, `max_memory_mib` and `max_disk_gib` apply to create and reconfigure. `max_vms` caps how many VMs the
+server created may exist at once.
+
+When you set `max_total_memory_mib`, it caps the memory of every VM the server created that runs, is paused or is
+suspended, taken together. Every start of such a VM checks it. That covers `start_vm`, `create_vm_from_template`,
+`reset_vm`, and a revert to a running or paused snapshot, which counts the snapshot's memory. A start that would pass
+the cap is refused, and the error names the running VMs. The server refuses a VM larger than the cap at create and
+reconfigure. Other VMs on the host do not count.
+
+### Sharing between sessions
+
+`max_vms` holds across every server process and `sweep` command of one account, such as several Claude Code sessions.
+The calls that make a VM, and the calls that change a VM the server created, take the lock file
+`~/.cache/virtmanager-mcp/manage.lock`. They wait up to 30 seconds for another operation to release it.
+
+A call that changes a VM the server did not create, such as one in `manage_vms` or `power_vms`, takes no lock.
+`start_vm` and `stop_vm` on such a VM need no usable `HOME`. Processes that run as different accounts, or with a
+different `HOME`, do not share the lock.
