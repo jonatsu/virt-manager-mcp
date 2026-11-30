@@ -10,6 +10,10 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 - The example instruction files moved to `examples/global-CLAUDE.md` and `examples/global-AGENTS.md`.
 - The documentation pages moved into `docs/how-to/` and `docs/reference/`.
+- `config.example.toml` grants nothing as written: `allowed_vms` and `power_vms` are empty, and the HTTP token example
+  asks for a random secret instead of showing a guessable one.
+- The release tarball holds the documentation, `CONTRIBUTING.md`, `ROADMAP.md`, `SECURITY.md` and the example
+  instruction files, so the README's links work in the unpacked directory.
 
 ## [0.5.1] - 2026-11-25
 

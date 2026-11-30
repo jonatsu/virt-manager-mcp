@@ -66,7 +66,7 @@ tar -xzf $name.tar.gz
 ```
 
 Copy the `virtmanager-mcp` binary from the unpacked directory to a directory on your `PATH`. The directory also holds
-`config.example.toml` and the helper scripts.
+`config.example.toml`, the helper scripts and the documentation for that version.
 
 ### From source
 

@@ -137,7 +137,11 @@ jobs:
         run: |
           name="virtmanager-mcp-${GITHUB_REF_NAME#v}-x86_64-linux-gnu"
           mkdir -p "dist/${name}/scripts"
-          cp target/release/virtmanager-mcp LICENSE README.md CHANGELOG.md config.example.toml "dist/${name}/"
+          # docs/ and the landing files ship so the README's relative links work in the unpacked tarball and
+          # describe this version, not main.
+          cp target/release/virtmanager-mcp LICENSE README.md CHANGELOG.md CONTRIBUTING.md ROADMAP.md SECURITY.md \
+            config.example.toml "dist/${name}/"
+          cp -r docs examples "dist/${name}/"
           cp scripts/make-template.sh scripts/fetch-ocr-models.sh "dist/${name}/scripts/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")

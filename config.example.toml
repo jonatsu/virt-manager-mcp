@@ -1,17 +1,22 @@
-# Copy to ~/.config/virtmanager-mcp/config.toml
+# virtmanager-mcp configuration: every key with its default. A commented-out key is unset by default.
+#
+# Copy this file to ~/.config/virtmanager-mcp/config.toml and change only what you need. As written it
+# grants agents nothing: no VM, no host directory and no management. Each key below says what it opens.
+# Configuration reference:
+# https://github.com/jonatsu/virt-manager-mcp/blob/main/docs/reference/configuration.md
 
 # libvirt URI. qemu:///system is what virt-manager uses by default.
 uri = "qemu:///system"
 
-# VMs the AI may access (names as shown in virt-manager). "*" allows all.
+# VMs agents may access, by the names virt-manager shows, such as ["debian-test"]. "*" allows all.
 # An empty list means no VM is accessible.
-allowed_vms = ["fedora-test", "win11"]
+allowed_vms = []
 
-# VMs the AI may start and stop (must also be in allowed_vms). "*" = every allowed VM.
+# VMs agents may start and stop (must also be in allowed_vms). "*" = every allowed VM.
 # Empty (the default) hides start_vm/stop_vm.
-power_vms = ["fedora-test"]
+power_vms = []
 
-# Host directories the AI may copy files from into a guest with copy_to_vm.
+# Host directories agents may copy files from into a guest with copy_to_vm.
 # Empty (the default) hides copy_to_vm.
 # host_share_dirs = ["/home/me/vm-share"]
 
@@ -28,7 +33,8 @@ share_project_dir = false
 # host_pull_dirs = ["/home/me/vm-pulls"]
 
 # When true, only tools that change nothing in a VM or on the host are exposed, such as list_vms,
-# read_file, list_dir, vm_addresses and the console tools. docs/reference/tools.md in the repository lists them all.
+# read_file, list_dir, vm_addresses and the console tools. The tool list marks each one:
+# https://github.com/jonatsu/virt-manager-mcp/blob/main/docs/reference/tools.md
 read_only = false
 
 # VM management. Everything here is off by default; each operation is enabled separately.
@@ -57,8 +63,9 @@ max_lifetime_minutes = 1440 # longest lifetime an agent may give a VM made from 
 on_crash = "preserve"       # or "destroy": what a crashed VM made by this server does; preserve keeps
                             # it stopped in place, holding its memory, until stopped with force
 
-# Templates disposable VMs are made from, one table each (see docs/how-to/create-a-template-by-hand.md). Each VM gets a
-# thin overlay on the template volume and a seed disk with its hostname. Needs create = true.
+# Templates disposable VMs are made from, one table each. Each VM gets a thin overlay on the template
+# volume and a seed disk with its hostname. Needs create = true. How to make one:
+# https://github.com/jonatsu/virt-manager-mcp/blob/main/docs/how-to/create-a-template-by-hand.md
 # [manage.templates.debian13]
 # volume = "tpl-debian13.qcow2"                    # qcow2 volume in disk_pool; never change it while VMs use it
 # os = "linux"                                     # or "windows"
@@ -91,5 +98,6 @@ max_events = 256                    # events kept per VM; older ones are dropped
 
 [http]
 bind = "127.0.0.1:8765"
-# Required for --transport http. Can also be set via VIRTMANAGER_MCP_TOKEN.
-# token = "change-me"
+# Required for --transport http; VIRTMANAGER_MCP_TOKEN can set it instead. Use a long random
+# secret, such as the output of `openssl rand -hex 32`, never a word someone could guess.
+# token = ""
