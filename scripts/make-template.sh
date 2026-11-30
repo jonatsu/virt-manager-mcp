@@ -3,7 +3,7 @@
 #
 # The script downloads and verifies the image, uploads it as a new qcow2 volume, boots it once with a seed that
 # installs the QEMU guest agent, cleans the guest's cloud-init state and machine ID, and removes the temporary domain.
-# It never touches an existing volume. See docs/templates.md.
+# It never touches an existing volume. See docs/how-to/create-a-template-by-hand.md.
 
 set -uo pipefail
 

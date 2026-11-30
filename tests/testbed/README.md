@@ -51,7 +51,8 @@ share, the pull directory and the tree as `${share}`, `${pull}` and `${tree}` fr
 | `addresses.json` | `vm_addresses` names the DHCP lease for `trial-deb13`, also while its guest agent is stopped, when the reply says that the agent is not connected. The agent starts again 30 s later. |
 
 The template cases run with `config-templates.toml`. They need the template volume `tpl-debian13.qcow2`, which
-`scripts/make-template.sh` builds ([`docs/templates.md`](../../docs/templates.md)).
+`scripts/make-template.sh` builds
+([`docs/how-to/create-a-template-by-hand.md`](../../docs/how-to/create-a-template-by-hand.md)).
 
 | Case | What it exercises |
 | -- | -- |

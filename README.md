@@ -21,7 +21,7 @@ diverged from it.
 | Start and stop VMs | `start_vm`, `stop_vm` | the VM in `power_vms` |
 | Create, snapshot and delete VMs | `create_vm`, `create_vm_from_template`, `reset_vm`, `snapshot_create`, `delete_vm`, `configure_vm`, `set_display` | `[manage]` enabled in the config |
 
-The [tools reference](docs/tools.md) lists every tool, the mechanism behind it, and what read-only mode hides.
+The [tools reference](docs/reference/tools.md) lists every tool, the mechanism behind it, and what read-only mode hides.
 
 ## Terms
 
@@ -79,7 +79,8 @@ These steps take a VM you already have to an agent that can use it. They assume 
    sudo usermod -aG libvirt $USER
    ```
 
-2. Install and start the QEMU guest agent in the VM. [Guest setup](docs/guest-setup.md) shows how for Linux and Windows.
+2. Install and start the QEMU guest agent in the VM. [Guest setup](docs/how-to/set-up-a-guest.md) shows how for Linux
+   and Windows.
 
 3. Write a config file that lists the VM. No VM is accessible until it is listed.
 
@@ -96,7 +97,7 @@ These steps take a VM you already have to an agent that can use it. They assume 
 
 5. Ask the agent to list your VMs. The server answers with its `list_vms` tool.
 
-[MCP clients](docs/mcp-clients.md) covers other clients and the HTTP transport.
+[MCP clients](docs/how-to/connect-an-mcp-client.md) covers other clients and the HTTP transport.
 
 ## Configuration
 
@@ -156,14 +157,18 @@ Only `qemu:///system` is tested.
 
 ## Documentation
 
-- [Tools](docs/tools.md): every tool, how it reaches the guest, and what read-only mode hides.
-- [Guest setup](docs/guest-setup.md): the guest agent and serial console for Linux and Windows guests.
-- [File transfer](docs/file-transfer.md): host directories and the four copy tools, including Windows directories.
-- [Screen and mouse](docs/screen-and-input.md): screenshots, keyboard and mouse input, and screen text recognition.
-- [VM management](docs/vm-management.md): creating, reconfiguring, snapshotting and deleting VMs, and templates.
+- [Tools](docs/reference/tools.md): every tool, how it reaches the guest, and what read-only mode hides.
+- [Guest setup](docs/how-to/set-up-a-guest.md): the guest agent and serial console for Linux and Windows guests.
+- [File transfer](docs/reference/file-transfer.md): host directories and the four copy tools, including Windows
+  directories.
+- [Screen and mouse](docs/reference/screen-and-input.md): screenshots, keyboard and mouse input, and screen text
+  recognition.
+- [VM management](docs/reference/vm-management.md): creating, reconfiguring, snapshotting and deleting VMs, and
+  templates.
 - [Agents' own test VMs](docs/how-to/agent-test-vms.md): let agents install and run VMs of their own while yours stay
   hidden.
-- [MCP clients](docs/mcp-clients.md): client setup for stdio and HTTP, and instructions to give your agents.
+- [MCP clients](docs/how-to/connect-an-mcp-client.md): client setup for stdio and HTTP, and instructions to give your
+  agents.
 - [Notes and limitations](docs/limitations.md): behaviour to know about, such as consoles, waits and jobs.
 
 ## Project

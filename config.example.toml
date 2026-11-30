@@ -28,7 +28,7 @@ share_project_dir = false
 # host_pull_dirs = ["/home/me/vm-pulls"]
 
 # When true, only tools that change nothing in a VM or on the host are exposed, such as list_vms,
-# read_file, list_dir, vm_addresses and the console tools. docs/tools.md in the repository lists them all.
+# read_file, list_dir, vm_addresses and the console tools. docs/reference/tools.md in the repository lists them all.
 read_only = false
 
 # VM management. Everything here is off by default; each operation is enabled separately.
@@ -57,7 +57,7 @@ max_lifetime_minutes = 1440 # longest lifetime an agent may give a VM made from 
 on_crash = "preserve"       # or "destroy": what a crashed VM made by this server does; preserve keeps
                             # it stopped in place, holding its memory, until stopped with force
 
-# Templates disposable VMs are made from, one table each (see docs/templates.md). Each VM gets a
+# Templates disposable VMs are made from, one table each (see docs/how-to/create-a-template-by-hand.md). Each VM gets a
 # thin overlay on the template volume and a seed disk with its hostname. Needs create = true.
 # [manage.templates.debian13]
 # volume = "tpl-debian13.qcow2"                    # qcow2 volume in disk_pool; never change it while VMs use it

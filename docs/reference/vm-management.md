@@ -24,7 +24,7 @@ max_disk_gib = 32
   `manage` operation is enabled, such VMs are also treated as if they were in `allowed_vms` and
   `power_vms`, so the AI can start them, use `exec` and so on. Other VMs stay off limits.
   `list_vms` shows `managed: true` for VMs the tools may act on.
-  [Give agents their own test VMs](how-to/agent-test-vms.md) sets up a server whose agents see only such VMs.
+  [Give agents their own test VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VMs.
 
 - **Creating:** `create_vm` takes a name, `os` (`linux`/`windows`), vCPUs, memory, disk size, `firmware` (`uefi`, the
   default, or `bios`), an optional TPM 2.0, an install ISO, a second "driver" ISO (e.g. `virtio-win.iso` for Windows),
@@ -58,7 +58,7 @@ max_disk_gib = 32
   clipboard rule or a keymap. It also refuses to remove SPICE from a VM with a `spicevmc` channel or redirected USB
   device. One virtio video device serves both displays, and `screenshot`, `send_keys`,
   `type_text` and `mouse` work with either, a VNC-only VM included. libvirt offers no RDP display, so enable RDP
-  inside the guest instead ([RDP in the guest setup](guest-setup.md#remote-desktop-rdp)).
+  inside the guest instead ([RDP in the guest setup](../how-to/set-up-a-guest.md#remote-desktop-rdp)).
 
 - **Hibernation:** `create_vm` with `hibernate: true` turns suspend to disk on and leaves suspend to memory off. A
   guest that hibernates (`systemctl hibernate`) ends up shut off, and `start_vm` resumes it from its swap. libvirt
@@ -72,7 +72,8 @@ max_disk_gib = 32
 
 - **Disposable VMs from templates:** `create_vm_from_template` makes a VM in seconds from a template
   volume the operator prepared, such as a Debian 13 cloud image with the guest agent installed
-  ([docs/templates.md](templates.md) builds one with `scripts/make-template.sh`). The VM gets a
+  ([docs/how-to/create-a-template-by-hand.md](../how-to/create-a-template-by-hand.md) builds one with
+  `scripts/make-template.sh`). The VM gets a
   thin qcow2 overlay on the template (`<name>-g1.qcow2`) and a small read-only seed disk
   (`<name>-g1-seed.img`) that cloud-init reads for the VM's identity; its name is also its hostname.
   It starts and waits for the guest agent by default. With `lifetime_minutes` (at most

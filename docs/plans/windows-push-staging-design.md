@@ -87,7 +87,7 @@ parent.
 - `src/push.rs`: a staging root in `Target`, so `.a` and `.d` live there while `.c` and `.old` stay in the parent;
   the probe output's parsing; the helper's write; the `Place` step, its timeout and its messages; and no `.old` in
   `Cleanup`'s list. The tests that expect `Inherit`, the step order and the old tree's deletion by `Cleanup` change.
-- `docs/file-transfer.md`, `CHANGELOG.md`, and the `copy_dir_to_vm` description in `src/server.rs`.
+- `docs/reference/file-transfer.md`, `CHANGELOG.md`, and the `copy_dir_to_vm` description in `src/server.rs`.
 - A .NET SDK pinned in `mise.toml`, and `tools/winsteps-helper/`, which builds the helper as C# 5 with the analyzers
   on, so pre-commit and CI format-check and lint it like the Rust code.
 

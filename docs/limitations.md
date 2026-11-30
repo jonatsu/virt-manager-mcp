@@ -44,7 +44,7 @@
 - Jobs keep their files in `/var/lib/virtmanager-mcp/jobs/<id>/` in the guest and run under `systemd-run`, or
   `setsid` without systemd, so they survive an agent restart and a server restart. The launcher refuses a job
   directory parent that is a symbolic link, or is not a root-owned directory with mode 700. Windows jobs are
-  described under [Windows guest](guest-setup.md#windows-guest).
+  described under [Windows guest](how-to/set-up-a-guest.md#windows-guest).
 - `write_file` gives a new file on a Linux guest mode 644, or the octal `mode` it is given (up to
   `777`). Overwriting or appending keeps an existing file's mode unless `mode` is given. The guest
   agent itself would create the file world-writable, so the mode is set before any data is written.

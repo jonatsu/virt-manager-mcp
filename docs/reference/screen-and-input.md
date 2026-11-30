@@ -47,7 +47,7 @@ ocr_models = "/home/me/.local/share/virtmanager-mcp/ocr" # absolute path
 When `ocr_models` is set, the server refuses to start unless the directory holds both model files, and it ignores
 `VIRTMANAGER_OCR_DOWNLOAD`. With neither, `screen_text` is refused and `screen_settled` still works. OCR runs in a
 pool of 4 threads, so it leaves the host's other cores to its VMs.
-[`docs/how-to/ocr-models.md`](how-to/ocr-models.md) covers where the models run and how to update and remove
+[`docs/how-to/ocr-models.md`](../how-to/ocr-models.md) covers where the models run and how to update and remove
 them.
 
 `mouse` moves, clicks, double-clicks, drags or scrolls. It needs a USB tablet (`<input type='tablet' bus='usb'/>`),

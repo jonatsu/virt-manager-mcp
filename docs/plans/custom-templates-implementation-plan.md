@@ -351,7 +351,8 @@ off, so `start::decide` needs no new arm, and autoselection refuses `<pm>`, so a
   redefines the same VM with it and `<pm>`. A failed redefine undefines the VM and deletes its disk, as a failed
   create does today, and the error names the step.
 - `secure_boot_state` and `describe_vm` read the explicit form (unit 3 reads features only), so the mode still shows.
-- `docs/vm-management.md` says that a Linux guest with Secure Boot `on` and kernel lockdown refuses to hibernate.
+- `docs/reference/vm-management.md` says that a Linux guest with Secure Boot `on` and kernel lockdown refuses to
+  hibernate.
 
 **Verification.** Unit tests: the `<pm>` XML for both values; the explicit `<os>` built from inactive XML for each
 mode, with the paths of probe 8 as fixtures, and refused when the loader or template is missing; `describe_vm` of the
@@ -997,22 +998,24 @@ the gate passing: a VM with `tpm` has an object made, and after `reset_vm` the o
 **Result.** The documentation describes what was built, and the design follows the code. Design: all of it; the
 repository rules on docs.
 
-**Changes.** `docs/vm-management.md` and `docs/templates.md` cover agent-made templates, `template_create`, the import
-and seal flows, `template_delete`, `extra_isos`, `disk_image`, `disk_bus`, `secure_boot` modes, `hibernate`, snapshots
-with variables, journals and `abandon`, and `reset_vm`'s `keep_tpm`; `docs/how-to/agent-test-vms.md` gains the switch
-and the caps; `docs/tools.md` lists the tools; `docs/limitations.md` gains the risks that apply; a "Host setup for a
-TPM" section in `docs/vm-management.md` documents `swtpm-tools` and the AppArmor rule with its path;
-`config.example.toml` holds every key; `docs/file-transfer.md` mentions the import's use of share directories. The
-README's Terms entry for template says that an agent can also register one, by sealing a VM or importing an image, and
-its tool table gains the new tools; the wording of that Terms entry is for the plan review. The design takes every
-detail the build settled differently (the reserved VM name `tpl` is already in its Names text and invariants), marks its
-open question answered by unit 1, and changes `AGENTS.md` for the guardrails, as unit 9 did. `CHANGELOG.md` is complete,
-including the notes the design asks for (rollback past this change is unsupported for VMs from a sealed template) and
-the new `secure_boot_mode` field of `describe_vm`.
+**Changes.** `docs/reference/vm-management.md` and `docs/how-to/create-a-template-by-hand.md` cover agent-made
+templates, `template_create`, the import and seal flows, `template_delete`, `extra_isos`, `disk_image`, `disk_bus`,
+`secure_boot` modes, `hibernate`, snapshots with variables, journals and `abandon`, and `reset_vm`'s `keep_tpm`;
+`docs/how-to/agent-test-vms.md` gains the switch and the caps; `docs/reference/tools.md` lists the tools;
+`docs/limitations.md` gains the risks that apply; a "Host setup for a TPM" section in `docs/reference/vm-management.md`
+documents `swtpm-tools` and the AppArmor rule with its path; `config.example.toml` holds every key;
+`docs/reference/file-transfer.md` mentions the import's use of share directories. The README's Terms entry for template
+says that an agent can also register one, by sealing a VM or importing an image, and its tool table gains the new tools;
+the wording of that Terms entry is for the plan review. The design takes every detail the build settled differently (the
+reserved VM name `tpl` is already in its Names text and invariants), marks its open question answered by unit 1, and
+changes `AGENTS.md` for the guardrails, as unit 9 did. `CHANGELOG.md` is complete, including the notes the design asks
+for (rollback past this change is unsupported for VMs from a sealed template) and the new `secure_boot_mode` field of
+`describe_vm`.
 
-**Verification.** `rg` finds no stale statement that a template is only a config entry; every tool in `docs/tools.md`
-exists and every new tool is listed; `config.example.toml` parses; `pre-commit run --all-files` passes. A read as the
-Nix configuration project's agent, using only the docs, finds how to import an image and boot it in three modes.
+**Verification.** `rg` finds no stale statement that a template is only a config entry; every tool in
+`docs/reference/tools.md` exists and every new tool is listed; `config.example.toml` parses;
+`pre-commit run --all-files` passes. A read as the Nix configuration project's agent, using only the docs, finds how to
+import an image and boot it in three modes.
 
 **Leaves out.** Roadmap changes, which unit 26 makes.
 

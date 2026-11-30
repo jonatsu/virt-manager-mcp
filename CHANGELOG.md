@@ -8,6 +8,7 @@ Each release's section lists what changed for people who run the server and for 
 ### Changed
 
 - The example instruction files moved to `examples/global-CLAUDE.md` and `examples/global-AGENTS.md`.
+- The documentation pages moved into `docs/how-to/` and `docs/reference/`.
 
 ## 0.5.1
 

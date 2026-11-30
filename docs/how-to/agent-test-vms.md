@@ -105,7 +105,7 @@ volume in the pool, so it lives at `/var/lib/libvirt/images/agent-vms/tpl-<name>
    scripts/make-template.sh --pool agent-vms --volume tpl-debian13.qcow2
    ```
 
-   [Building a VM template](../templates.md) describes the script.
+   [Building a VM template](create-a-template-by-hand.md) describes the script.
 
 2. Add one entry per boot mode to the config. All three share the volume, because the Debian cloud image boots under
    both BIOS and UEFI, and its boot loader is signed for Secure Boot:
@@ -150,8 +150,8 @@ Ask an agent to do each step, and check its answer:
    one of them and `lifetime_minutes: 60` reports the guest agent responding.
 
 An installer without the QEMU guest agent can only be driven through the screen tools and, where it writes to one,
-the serial console, which [Screen and mouse](../screen-and-input.md) covers. `exec` and the file tools work once the
-running system has the guest agent.
+the serial console, which [Screen and mouse](../reference/screen-and-input.md) covers. `exec` and the file tools work
+once the running system has the guest agent.
 
 ## Know what agents can reach
 
