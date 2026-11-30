@@ -24,11 +24,11 @@ use virt::storage_vol::StorageVol;
 use virt::stream::Stream;
 use virt::sys;
 
+use crate::capture::{Captured, HostProbe, LockProbe, Mark};
 use crate::config::{Firmware, GuestOs, Manage, OnCrash, SecureBoot, is_hostname};
 use crate::firmware;
 use crate::graphics::{self, DisplayKind};
 use crate::hypervisor::{self, Hypervisor};
-use crate::seal::{HostProbe, LockProbe, Mark, Sealed};
 use crate::seed;
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
@@ -187,12 +187,12 @@ impl Locker for HomeLock {
     }
 }
 
-/// What a call that changes a VM checks under the lock, beyond the seal mark.
+/// What a call that changes a VM checks under the lock, beyond the capture mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
-    /// The seal mark. Delete, reset and expiry use it.
+    /// The capture mark. Delete, reset and expiry use it.
     Mark,
-    /// The seal mark and, once a revert can leave a journal (unit 23), the journal.
+    /// The capture mark and, once a revert can leave a journal (unit 23), the journal.
     MarkAndJournal,
 }
 
@@ -226,7 +226,7 @@ impl Deref for DomRef<'_> {
     }
 }
 
-/// A VM that a call may change: it is under no live seal, and the management lock is held when the VM has an owner
+/// A VM that a call may change: it is under no live capture, and the management lock is held when the VM has an owner
 /// element. A function below the entry point takes `&Changing`, or `&Held` where the guard is all it needs, as proof of
 /// the lock, and never takes the lock again: a second take in one process waits `LOCK_WAIT` and fails.
 pub struct Changing<'a> {
@@ -237,18 +237,18 @@ pub struct Changing<'a> {
 }
 
 /// What `lock_checked` and `check_unlocked` need of a VM, apart so that tests need no libvirt.
-trait SealSubject {
+trait CaptureSubject {
     /// The VM's name, for the refusal.
     fn name(&self) -> String;
     /// The owner element of the persistent definition, or `None` when it has none. It is the persistent one, not the
     /// live one: a redefinition of a running VM changes only the persistent definition.
     fn persistent_owner(&self) -> Result<Option<Owner>>;
-    /// Removes the seal mark from the persistent definition.
+    /// Removes the capture mark from the persistent definition.
     fn clear_mark(&self) -> Result<()>;
 }
 
-/// What the owner element says about a seal.
-enum SealState {
+/// What the owner element says about a capture.
+enum CaptureState {
     /// No owner element, which no mark and no journal can belong to.
     Unowned,
     /// An owner element without a mark.
@@ -257,33 +257,37 @@ enum SealState {
     Stale,
 }
 
-/// Reads the seal mark of `vm` at `now`. A live mark is the refusal `Sealed`; an unreadable one fails too.
-fn seal_state(vm: &impl SealSubject, now: u64, probe: &impl LockProbe) -> Result<SealState> {
+/// Reads the capture mark of `vm` at `now`. A live mark is the refusal `Captured`; an unreadable one fails too.
+fn capture_state(
+    vm: &impl CaptureSubject,
+    now: u64,
+    probe: &impl LockProbe,
+) -> Result<CaptureState> {
     let Some(owner) = vm.persistent_owner()? else {
-        return Ok(SealState::Unowned);
+        return Ok(CaptureState::Unowned);
     };
     let name = vm.name();
     let Some(mark) = owner
         .mark()
-        .with_context(|| format!("VM '{name}' has an unreadable seal mark and is refused; remove the sealing attribute from its owner element once no seal runs"))?
+        .with_context(|| format!("VM '{name}' has an unreadable capture mark and is refused; remove the capturing attribute from its owner element once no capture runs"))?
     else {
-        return Ok(SealState::Unmarked);
+        return Ok(CaptureState::Unmarked);
     };
-    let live = mark
-        .live(now, probe)
-        .with_context(|| format!("cannot tell whether the seal of VM '{name}' is still running"))?;
+    let live = mark.live(now, probe).with_context(|| {
+        format!("cannot tell whether the capture of VM '{name}' is still running")
+    })?;
     if live {
-        return Err(Sealed {
+        return Err(Captured {
             vm: name,
             template: mark.template,
-            seal_id: mark.seal_id,
+            capture_id: mark.capture_id,
         }
         .into());
     }
-    Ok(SealState::Stale)
+    Ok(CaptureState::Stale)
 }
 
-/// What a call that changes a VM does with a stale seal mark, one that no longer claims the VM.
+/// What a call that changes a VM does with a stale capture mark, one that no longer claims the VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaleMark {
     /// Rewrites the definition without the mark.
@@ -292,13 +296,13 @@ enum StaleMark {
     Ignore,
 }
 
-/// Takes the lock through `locker`, then refuses a VM under a live seal mark and clears a stale mark when `stale` says
+/// Takes the lock through `locker`, then refuses a VM under a live capture mark and clears a stale mark when `stale` says
 /// so. A VM without an owner element has neither mark nor journal, and none can be added to it, so it takes no lock
 /// and skips both checks: the result is `None`. The owner element is read before the lock, to tell the two apart, and
 /// again under it. The lock is held for the caller on success and released on any failure.
 fn lock_checked(
     locker: &impl Locker,
-    vm: &impl SealSubject,
+    vm: &impl CaptureSubject,
     checks: Checks,
     stale: StaleMark,
     now: u64,
@@ -308,11 +312,11 @@ fn lock_checked(
         return Ok(None);
     }
     let guard = locker.acquire()?;
-    let state = seal_state(vm, now, probe)?;
-    if matches!(state, SealState::Stale) && stale == StaleMark::Clear {
+    let state = capture_state(vm, now, probe)?;
+    if matches!(state, CaptureState::Stale) && stale == StaleMark::Clear {
         vm.clear_mark()?;
     }
-    if checks == Checks::MarkAndJournal && !matches!(state, SealState::Unowned) {
+    if checks == Checks::MarkAndJournal && !matches!(state, CaptureState::Unowned) {
         check_journal(vm)?;
     }
     Ok(Some(guard))
@@ -320,14 +324,14 @@ fn lock_checked(
 
 /// Refuses a VM whose last revert left a journal of its variables and TPM state. A revert's journal lands in unit 23;
 /// until then there is none to find.
-fn check_journal(_vm: &impl SealSubject) -> Result<()> {
+fn check_journal(_vm: &impl CaptureSubject) -> Result<()> {
     Ok(())
 }
 
-/// Reads the seal mark of `vm` at `now` without a lock and clears nothing: a live mark is refused, a stale or absent
+/// Reads the capture mark of `vm` at `now` without a lock and clears nothing: a live mark is refused, a stale or absent
 /// one passes.
-fn check_unlocked(vm: &impl SealSubject, now: u64, probe: &impl LockProbe) -> Result<()> {
-    seal_state(vm, now, probe).map(drop)
+fn check_unlocked(vm: &impl CaptureSubject, now: u64, probe: &impl LockProbe) -> Result<()> {
+    capture_state(vm, now, probe).map(drop)
 }
 
 /// Takes the lock for a call that makes a VM, and checks nothing else.
@@ -349,7 +353,7 @@ struct LibvirtVm<'a> {
     dom: &'a Domain,
 }
 
-impl SealSubject for LibvirtVm<'_> {
+impl CaptureSubject for LibvirtVm<'_> {
     fn name(&self) -> String {
         self.dom.get_name().unwrap_or_default()
     }
@@ -362,17 +366,17 @@ impl SealSubject for LibvirtVm<'_> {
         let hv = self
             .hv
             .ok_or_else(|| anyhow!("a check without the lock clears no mark"))?;
-        redefine_with_sealing(hv, self.dom, None)
+        redefine_with_capturing(hv, self.dom, None)
     }
 }
 
-/// Redefines `dom` from its persistent definition with the seal mark set to `mark`, or removed with `None`.
-fn redefine_with_sealing(hv: &Hypervisor, dom: &Domain, mark: Option<&Mark>) -> Result<()> {
-    let xml = with_sealing(&inactive_xml(dom)?, mark)?;
+/// Redefines `dom` from its persistent definition with the capture mark set to `mark`, or removed with `None`.
+fn redefine_with_capturing(hv: &Hypervisor, dom: &Domain, mark: Option<&Mark>) -> Result<()> {
+    let xml = with_capturing(&inactive_xml(dom)?, mark)?;
     hv.with_conn(|conn| {
         Domain::define_xml(conn, &xml).map_err(|e| {
             anyhow!(
-                "cannot rewrite the seal mark of '{}': {}",
+                "cannot rewrite the capture mark of '{}': {}",
                 dom.get_name().unwrap_or_default(),
                 e.message()
             )
@@ -381,36 +385,36 @@ fn redefine_with_sealing(hv: &Hypervisor, dom: &Domain, mark: Option<&Mark>) -> 
     })
 }
 
-/// Writes `mark` into the owner element of `dom`, which the seal's caller holds the management lock for (`_held`). It
+/// Writes `mark` into the owner element of `dom`, which the capture's caller holds the management lock for (`_held`). It
 /// refuses a VM without an owner element and one that carries a mark already.
 ///
 /// # Errors
 ///
-/// Fails as `with_sealing` does, or when libvirt refuses the redefinition.
+/// Fails as `with_capturing` does, or when libvirt refuses the redefinition.
 #[expect(dead_code, reason = "first caller: unit 19")]
 pub fn set_mark(hv: &Hypervisor, _held: &Held, dom: &Domain, mark: &Mark) -> Result<()> {
-    redefine_with_sealing(hv, dom, Some(mark))
+    redefine_with_capturing(hv, dom, Some(mark))
 }
 
-/// Removes the seal mark from the owner element of `dom`, under the management lock (`_held`).
+/// Removes the capture mark from the owner element of `dom`, under the management lock (`_held`).
 ///
 /// # Errors
 ///
 /// Fails when the VM has no owner element or libvirt refuses the redefinition.
 #[expect(dead_code, reason = "first caller: unit 19")]
 pub fn clear_mark(hv: &Hypervisor, _held: &Held, dom: &Domain) -> Result<()> {
-    redefine_with_sealing(hv, dom, None)
+    redefine_with_capturing(hv, dom, None)
 }
 
 /// The entry point of a call that changes a VM that exists: looks `target` up, reads the persistent owner element, and
-/// for a VM that has one takes the management lock once, refuses the VM when a live seal mark claims it, clears a stale
+/// for a VM that has one takes the management lock once, refuses the VM when a live capture mark claims it, clears a stale
 /// mark when `Hypervisor::can_manage` allows the server to change the VM, and returns the VM with the guard. A VM
 /// without an owner element, such as one in `manage_vms` or `power_vms` that the server did not create, has no mark,
 /// and none can be added to it, so the call takes no lock and the guard is `None`.
 ///
 /// # Errors
 ///
-/// Fails when the VM cannot be looked up or read, the lock is not free in time, a live mark claims the VM (`Sealed`), a
+/// Fails when the VM cannot be looked up or read, the lock is not free in time, a live mark claims the VM (`Captured`), a
 /// mark is unreadable, or libvirt refuses to clear a stale one.
 pub fn lock_for_change<'a>(
     hv: &Hypervisor,
@@ -450,29 +454,29 @@ pub fn lock_for_create(_hv: &Hypervisor) -> Result<Held> {
     lock_open(&HomeLock)
 }
 
-/// Refuses a VM under a live seal mark, without the lock and without clearing a stale mark. It serves a caller that
+/// Refuses a VM under a live capture mark, without the lock and without clearing a stale mark. It serves a caller that
 /// holds no lock and acts later under `lock_for_change`, such as `start_vm`, so that a refusal comes before the work
 /// that precedes the lock.
 ///
 /// # Errors
 ///
 /// Fails as `lock_for_change` does about the mark.
-pub fn check_sealing(dom: &Domain) -> Result<()> {
+pub fn check_capturing(dom: &Domain) -> Result<()> {
     check_unlocked(&LibvirtVm { hv: None, dom }, now_epoch(), &HostProbe)
 }
 
-/// `xml` with its owner element's `sealing` attribute set to `mark`, or removed with `None`. The attribute never
-/// creates the element: a definition without one is refused. A mark does not replace another: a second seal of the
+/// `xml` with its owner element's `capturing` attribute set to `mark`, or removed with `None`. The attribute never
+/// creates the element: a definition without one is refused. A mark does not replace another: a second capture of the
 /// same VM is refused.
-fn with_sealing(xml: &str, mark: Option<&Mark>) -> Result<String> {
+fn with_capturing(xml: &str, mark: Option<&Mark>) -> Result<String> {
     let owner = owner_in_domain_xml(xml)?.ok_or_else(|| anyhow!("the VM has no owner element"))?;
-    if mark.is_some() && owner.sealing.is_some() {
-        bail!("the VM's owner element already carries a seal mark");
+    if mark.is_some() && owner.capturing.is_some() {
+        bail!("the VM's owner element already carries a capture mark");
     }
     replace_owner(
         xml,
         &Owner {
-            sealing: mark.map(Mark::encode),
+            capturing: mark.map(Mark::encode),
             ..owner
         },
     )
@@ -486,9 +490,9 @@ pub fn is_owned(dom: &Domain) -> bool {
 
 /// Attributes of the owner element. A UEFI VM carries the Secure Boot mode it was asked for; VMs made from a template
 /// carry the template's name and the disk generation, and an expiry when they have a lifetime; a UEFI VM the server
-/// started first carries the firmware record; and a VM that a seal is copying carries the seal mark. Only the server
+/// started first carries the firmware record; and a VM that a capture is copying carries the capture mark. Only the server
 /// writes them: the create tools when they define a domain, and, on a VM that already carries the element, a reset
-/// (`generation`, `expires`), the first start (the firmware record) and a seal (`sealing`).
+/// (`generation`, `expires`), the first start (the firmware record) and a capture (`capturing`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Owner {
     pub template: Option<String>,
@@ -502,9 +506,9 @@ pub struct Owner {
     pub firmware_code: Option<String>,
     /// The SHA-256 of that file at that start, in lower-case hex.
     pub firmware_sha256: Option<String>,
-    /// The value of the `sealing` attribute, as `Mark::encode` writes it, while a seal copies the VM. It stays text
+    /// The value of the `capturing` attribute, as `Mark::encode` writes it, while a capture copies the VM. It stays text
     /// here, so that a rewrite of the element keeps a value this server cannot read; `mark` reads it.
-    pub sealing: Option<String>,
+    pub capturing: Option<String>,
 }
 
 impl Owner {
@@ -529,8 +533,8 @@ impl Owner {
         if let Some(sum) = &self.firmware_sha256 {
             attrs.push_str(&format!(" firmware_sha256='{}'", esc(sum)));
         }
-        if let Some(mark) = &self.sealing {
-            attrs.push_str(&format!(" sealing='{}'", esc(mark)));
+        if let Some(mark) = &self.capturing {
+            attrs.push_str(&format!(" capturing='{}'", esc(mark)));
         }
         format!("<vmm:owner xmlns:vmm='{OWNER_NS}'{attrs}/>")
     }
@@ -552,7 +556,7 @@ impl Owner {
                 .and_then(SecureBoot::from_word),
             firmware_code: node.attribute("firmware_code").map(str::to_string),
             firmware_sha256: node.attribute("firmware_sha256").map(str::to_string),
-            sealing: node.attribute("sealing").map(str::to_string),
+            capturing: node.attribute("capturing").map(str::to_string),
         }
     }
 
@@ -570,18 +574,18 @@ impl Owner {
         self.firmware_code.is_some() || self.firmware_sha256.is_some()
     }
 
-    /// The seal mark, or `None` when the element has none.
+    /// The capture mark, or `None` when the element has none.
     ///
     /// # Errors
     ///
     /// Fails when the attribute holds a value `Mark::encode` did not write. Callers refuse the VM then, because a
     /// mark that cannot be read cannot be called stale.
     pub fn mark(&self) -> Result<Option<Mark>> {
-        self.sealing
+        self.capturing
             .as_deref()
             .map(Mark::decode)
             .transpose()
-            .context("the owner element's sealing attribute is unreadable")
+            .context("the owner element's capturing attribute is unreadable")
     }
 }
 
@@ -1325,10 +1329,10 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
     let Some(dom) = found else {
         return Ok(None);
     };
-    // A VM under a live seal is left for the next sweep, not reported as a failure.
+    // A VM under a live capture is left for the next sweep, not reported as a failure.
     let changing = match lock_for_change(hv, Target::Domain(&dom), Checks::Mark) {
         Ok(changing) => changing,
-        Err(e) if e.downcast_ref::<Sealed>().is_some() => {
+        Err(e) if e.downcast_ref::<Captured>().is_some() => {
             tracing::info!("the sweep leaves VM {uuid} for a later sweep: {e}");
             return Ok(None);
         }
@@ -1829,7 +1833,7 @@ fn refuse_saved_state(name: &str, saved: bool) -> Result<()> {
 const SET_DISPLAY_XML_FLAGS: u32 = sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE;
 
 /// Replaces the `<graphics>` elements of a shut-off VM's persistent definition with those of `display`, and nothing
-/// else. The VM must be one the server may manage, and not under a seal. The definition it reads holds secrets, so it
+/// else. The VM must be one the server may manage, and not under a capture. The definition it reads holds secrets, so it
 /// serves the check and the rewrite only, and no log line, error or reply carries any of it.
 pub fn set_display(hv: &Hypervisor, name: &str, display: DisplayKind) -> Result<String> {
     let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
@@ -2250,7 +2254,7 @@ fn check_disk(m: &Manage, gib: u64) -> Result<()> {
 
 /// A UEFI domain's Secure Boot mode, from its `secure-boot` and `enrolled-keys` firmware features or, when they are
 /// absent, from its loader's `secure` attribute, which libvirt fills in when it picks the firmware and which the
-/// explicit form (a VM that hibernates, or one from a sealed template) always carries. Secure Boot without enrolled
+/// explicit form (a VM that hibernates, or one from a captured template) always carries. Secure Boot without enrolled
 /// keys is setup mode. `None` when nothing says, as for a loader named by path alone.
 ///
 /// A secure loader alone cannot tell setup from on. The mode the owner element records (`recorded`) settles that;
@@ -2527,7 +2531,7 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
 /// After the first start of the VM with `uuid`, named `name`: records the firmware code file that libvirt resolved
 /// and its SHA-256 in the VM's owner element. It takes the management lock, rescans the pool, reads the loader path
 /// from the live definition, hashes the file, and redefines the VM from its inactive definition with the element
-/// replaced. A redefinition of a running VM changes only its persistent definition, which is where a later seal reads
+/// replaced. A redefinition of a running VM changes only its persistent definition, which is where a later capture reads
 /// the record. Its checks run again under the lock: a concurrent delete, or a VM that no longer qualifies, records
 /// nothing. The caller must not hold the lock.
 ///
@@ -2536,7 +2540,7 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
 /// Fails when the lock is not free in time, the VM is gone or no longer qualifies, the loader or its file cannot be
 /// read, or libvirt refuses the redefinition. The start has already succeeded, so the caller logs it.
 pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
-    // The record rewrites the VM's owner element, so a VM under a live seal gets none.
+    // The record rewrites the VM's owner element, so a VM under a live capture gets none.
     let changing = lock_for_change(hv, Target::Uuid(uuid), Checks::Mark)?;
     hv.with_conn(|conn| {
         let dom = &*changing.dom;
@@ -3465,7 +3469,7 @@ impl Locker for FileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seal;
+    use crate::capture;
 
     #[test]
     fn a_revert_to_a_paused_snapshot_activates_the_vm_and_restores_the_snapshot_s_memory() {
@@ -4545,7 +4549,7 @@ mod tests {
         let reset = sys::VIR_DOMAIN_START_RESET_NVRAM;
         // Autoselection, as every VM from the server's create tools is defined.
         assert_eq!(flags(" firmware='efi'><type>hvm</type>"), reset);
-        // An explicit flash loader with variables: a hibernating VM, or one from a sealed template.
+        // An explicit flash loader with variables: a hibernating VM, or one from a captured template.
         assert_eq!(
             flags(
                 "><loader type='pflash' readonly='yes'>/usr/share/OVMF/OVMF_CODE_4M.fd</loader>\
@@ -5153,7 +5157,7 @@ mod tests {
             secure_boot: Some(SecureBoot::Setup),
             firmware_code: Some("/o/it's \"CODE\" <4M>&.fd".into()),
             firmware_sha256: Some("ab".repeat(32)),
-            sealing: Some(seal_mark().encode()),
+            capturing: Some(capture_mark().encode()),
         };
         assert_eq!(Owner::from_element(&owner.element()).unwrap(), owner);
         assert_eq!(
@@ -5694,17 +5698,17 @@ mod tests {
         assert_eq!(a.len(), 36);
     }
 
-    fn seal_mark() -> Mark {
+    fn capture_mark() -> Mark {
         Mark {
             template: "t-base".into(),
-            seal_id: "0b9f6c2e".into(),
+            capture_id: "0b9f6c2e".into(),
             started: 1_000_000,
             uid: 1000,
-            lock_path: seal::lock_path(Some("/home/me".into()), "t-base").unwrap(),
+            lock_path: capture::lock_path(Some("/home/me".into()), "t-base").unwrap(),
         }
     }
 
-    /// A probe of the process "uid 1000, HOME /home/me" whose seal locks are all held, or all free.
+    /// A probe of the process "uid 1000, HOME /home/me" whose capture locks are all held, or all free.
     struct FakeProbe {
         uid: u32,
         held: bool,
@@ -5715,18 +5719,18 @@ mod tests {
             self.uid
         }
         fn lock_path(&self, template: &str) -> Option<PathBuf> {
-            seal::lock_path(Some("/home/me".into()), template)
+            capture::lock_path(Some("/home/me".into()), template)
         }
         fn held(&self, _path: &Path) -> Result<bool> {
             Ok(self.held)
         }
     }
 
-    const SEAL_HELD: FakeProbe = FakeProbe {
+    const CAPTURE_HELD: FakeProbe = FakeProbe {
         uid: 1000,
         held: true,
     };
-    const SEAL_FREE: FakeProbe = FakeProbe {
+    const CAPTURE_FREE: FakeProbe = FakeProbe {
         uid: 1000,
         held: false,
     };
@@ -5750,7 +5754,7 @@ mod tests {
     impl FakeVm {
         fn marked(mark: &Mark) -> Self {
             Self::with(Some(Owner {
-                sealing: Some(mark.encode()),
+                capturing: Some(mark.encode()),
                 ..Owner::default()
             }))
         }
@@ -5763,7 +5767,7 @@ mod tests {
         }
     }
 
-    impl SealSubject for FakeVm {
+    impl CaptureSubject for FakeVm {
         fn name(&self) -> String {
             "t-a".into()
         }
@@ -5773,7 +5777,7 @@ mod tests {
         fn clear_mark(&self) -> Result<()> {
             self.cleared.set(self.cleared.get() + 1);
             if let Some(owner) = self.owner.borrow_mut().as_mut() {
-                owner.sealing = None;
+                owner.capturing = None;
             }
             Ok(())
         }
@@ -5783,12 +5787,14 @@ mod tests {
 
     #[test]
     fn a_live_mark_is_refused_naming_the_template_and_the_lock_is_let_go() {
-        let (vm, locker) = (FakeVm::marked(&seal_mark()), FileLock::new("live"));
+        let (vm, locker) = (FakeVm::marked(&capture_mark()), FileLock::new("live"));
         for checks in [Checks::Mark, Checks::MarkAndJournal] {
-            let refused =
-                lock_checked(&locker, &vm, checks, StaleMark::Clear, NOW, &SEAL_HELD).unwrap_err();
-            let sealed = refused.downcast_ref::<Sealed>().expect("a Sealed refusal");
-            assert_eq!(sealed.template, "t-base");
+            let refused = lock_checked(&locker, &vm, checks, StaleMark::Clear, NOW, &CAPTURE_HELD)
+                .unwrap_err();
+            let captured = refused
+                .downcast_ref::<Captured>()
+                .expect("a Captured refusal");
+            assert_eq!(captured.template, "t-base");
             assert!(refused.to_string().contains("'t-base'"), "{refused}");
             // The refusal returns no guard, so the next call can take the lock at once.
             drop(locker.acquire().unwrap());
@@ -5799,19 +5805,19 @@ mod tests {
 
     #[test]
     fn a_stale_mark_goes_on_and_is_cleared() {
-        let (vm, locker) = (FakeVm::marked(&seal_mark()), FileLock::new("stale"));
+        let (vm, locker) = (FakeVm::marked(&capture_mark()), FileLock::new("stale"));
         let guard = lock_checked(
             &locker,
             &vm,
             Checks::Mark,
             StaleMark::Clear,
             NOW,
-            &SEAL_FREE,
+            &CAPTURE_FREE,
         )
         .unwrap();
         assert!(guard.is_some());
         assert_eq!(vm.cleared.get(), 1);
-        assert_eq!(vm.owner.borrow().as_ref().unwrap().sealing, None);
+        assert_eq!(vm.owner.borrow().as_ref().unwrap().capturing, None);
         // The lock is the caller's, held until it drops the guard.
         assert!(locker.acquire().is_err());
         drop(guard);
@@ -5821,20 +5827,20 @@ mod tests {
 
     #[test]
     fn a_stale_mark_is_left_in_the_definition_when_the_call_may_not_rewrite_it() {
-        let (vm, locker) = (FakeVm::marked(&seal_mark()), FileLock::new("ignore"));
+        let (vm, locker) = (FakeVm::marked(&capture_mark()), FileLock::new("ignore"));
         let guard = lock_checked(
             &locker,
             &vm,
             Checks::Mark,
             StaleMark::Ignore,
             NOW,
-            &SEAL_FREE,
+            &CAPTURE_FREE,
         )
         .unwrap();
         // The call goes on as with no mark, under the lock, and nothing is redefined.
         assert!(guard.is_some());
         assert_eq!(vm.cleared.get(), 0);
-        assert!(vm.owner.borrow().as_ref().unwrap().sealing.is_some());
+        assert!(vm.owner.borrow().as_ref().unwrap().capturing.is_some());
         drop(guard);
         // A live mark still refuses the call.
         let refused = lock_checked(
@@ -5843,9 +5849,9 @@ mod tests {
             Checks::Mark,
             StaleMark::Ignore,
             NOW,
-            &SEAL_HELD,
+            &CAPTURE_HELD,
         );
-        assert!(refused.unwrap_err().downcast_ref::<Sealed>().is_some());
+        assert!(refused.unwrap_err().downcast_ref::<Captured>().is_some());
         locker.remove();
     }
 
@@ -5856,7 +5862,7 @@ mod tests {
             uid: 1001,
             held: false,
         };
-        let young = FakeVm::marked(&seal_mark());
+        let young = FakeVm::marked(&capture_mark());
         let refused = lock_checked(
             &locker,
             &young,
@@ -5865,10 +5871,10 @@ mod tests {
             1_000_000 + 23 * 3600,
             &other,
         );
-        assert!(refused.unwrap_err().downcast_ref::<Sealed>().is_some());
+        assert!(refused.unwrap_err().downcast_ref::<Captured>().is_some());
         assert_eq!(young.cleared.get(), 0);
 
-        let old = FakeVm::marked(&seal_mark());
+        let old = FakeVm::marked(&capture_mark());
         lock_checked(
             &locker,
             &old,
@@ -5894,7 +5900,7 @@ mod tests {
             Checks::MarkAndJournal,
             StaleMark::Clear,
             NOW,
-            &SEAL_HELD,
+            &CAPTURE_HELD,
         )
         .unwrap();
         // A VM with an owner element takes the lock whether or not it carries a mark.
@@ -5919,10 +5925,10 @@ mod tests {
         let vm = FakeVm::with(None);
         for checks in [Checks::Mark, Checks::MarkAndJournal] {
             let guard =
-                lock_checked(&NoLock, &vm, checks, StaleMark::Clear, NOW, &SEAL_HELD).unwrap();
+                lock_checked(&NoLock, &vm, checks, StaleMark::Clear, NOW, &CAPTURE_HELD).unwrap();
             assert!(guard.is_none());
         }
-        check_unlocked(&vm, NOW, &SEAL_HELD).unwrap();
+        check_unlocked(&vm, NOW, &CAPTURE_HELD).unwrap();
         assert_eq!(vm.cleared.get(), 0);
         assert_eq!(*vm.owner.borrow(), None);
     }
@@ -5944,7 +5950,7 @@ mod tests {
     /// A VM whose persistent definition cannot be read: another process deleted it.
     struct GoneVm(virt::error::Error);
 
-    impl SealSubject for GoneVm {
+    impl CaptureSubject for GoneVm {
         fn name(&self) -> String {
             "t-a".into()
         }
@@ -5966,7 +5972,7 @@ mod tests {
             Checks::Mark,
             StaleMark::Clear,
             NOW,
-            &SEAL_FREE,
+            &CAPTURE_FREE,
         )
         .unwrap_err();
         assert!(is_no_domain(&err), "{err:#}");
@@ -5975,16 +5981,16 @@ mod tests {
         // The lock is let go.
         drop(locker.acquire().unwrap());
         // A live mark, a plain failure and another libvirt error are not "gone".
-        let sealed = lock_checked(
+        let captured = lock_checked(
             &locker,
-            &FakeVm::marked(&seal_mark()),
+            &FakeVm::marked(&capture_mark()),
             Checks::Mark,
             StaleMark::Clear,
             NOW,
-            &SEAL_HELD,
+            &CAPTURE_HELD,
         )
         .unwrap_err();
-        assert!(!is_no_domain(&sealed));
+        assert!(!is_no_domain(&captured));
         assert!(!is_no_domain(&anyhow!("no such domain")));
         let conn = test_driver();
         let pool = virt::storage_pool::StoragePool::lookup_by_name(&conn, "t-no-pool").unwrap_err();
@@ -5996,7 +6002,7 @@ mod tests {
     #[test]
     fn a_mark_that_cannot_be_read_is_refused_not_called_stale() {
         let vm = FakeVm::with(Some(Owner {
-            sealing: Some("v9:garbled".into()),
+            capturing: Some("v9:garbled".into()),
             ..Owner::default()
         }));
         let locker = FileLock::new("garbled");
@@ -6006,7 +6012,7 @@ mod tests {
             Checks::Mark,
             StaleMark::Clear,
             NOW,
-            &SEAL_FREE,
+            &CAPTURE_FREE,
         )
         .unwrap_err()
         .to_string();
@@ -6014,7 +6020,7 @@ mod tests {
             refused.contains("t-a") && refused.contains("unreadable"),
             "{refused}"
         );
-        assert!(check_unlocked(&vm, NOW, &SEAL_FREE).is_err());
+        assert!(check_unlocked(&vm, NOW, &CAPTURE_FREE).is_err());
         assert_eq!(vm.cleared.get(), 0);
         drop(locker.acquire().unwrap());
         locker.remove();
@@ -6032,7 +6038,7 @@ mod tests {
             Checks::Mark,
             StaleMark::Clear,
             NOW,
-            &SEAL_FREE,
+            &CAPTURE_FREE,
         )
         .unwrap()
         .expect("an owned VM takes the lock");
@@ -6043,7 +6049,7 @@ mod tests {
                 Checks::Mark,
                 StaleMark::Clear,
                 NOW,
-                &SEAL_FREE,
+                &CAPTURE_FREE,
             )
             .map(drop),
             lock_open(&locker).map(drop),
@@ -6078,12 +6084,12 @@ mod tests {
         // It takes no locker, so a held management lock cannot stop it.
         let locker = FileLock::new("unlocked");
         let _held = locker.acquire().unwrap();
-        let vm = FakeVm::marked(&seal_mark());
-        let refused = check_unlocked(&vm, NOW, &SEAL_HELD).unwrap_err();
-        assert!(refused.downcast_ref::<Sealed>().is_some(), "{refused}");
-        check_unlocked(&vm, NOW, &SEAL_FREE).unwrap();
+        let vm = FakeVm::marked(&capture_mark());
+        let refused = check_unlocked(&vm, NOW, &CAPTURE_HELD).unwrap_err();
+        assert!(refused.downcast_ref::<Captured>().is_some(), "{refused}");
+        check_unlocked(&vm, NOW, &CAPTURE_FREE).unwrap();
         assert_eq!(vm.cleared.get(), 0);
-        assert!(vm.owner.borrow().as_ref().unwrap().sealing.is_some());
+        assert!(vm.owner.borrow().as_ref().unwrap().capturing.is_some());
         drop(_held);
         locker.remove();
     }
@@ -6229,58 +6235,60 @@ mod tests {
 
     #[test]
     fn a_mark_is_set_and_cleared_through_the_owner_element_and_changes_nothing_else() {
-        let mark = seal_mark();
-        let marked = with_sealing(OWNED_DOMAIN, Some(&mark)).unwrap();
+        let mark = capture_mark();
+        let marked = with_capturing(OWNED_DOMAIN, Some(&mark)).unwrap();
         let owner = owner_in_domain_xml(&marked).unwrap().unwrap();
         assert_eq!(owner.mark().unwrap(), Some(mark));
         assert_eq!(owner.template.as_deref(), Some("debian13"));
         assert_eq!(owner.generation, Some(3));
         assert!(marked.ends_with("<memory>1</memory></domain>"));
         // Clearing gives the definition back as it was, and clearing an unmarked one changes nothing.
-        let cleared = with_sealing(&marked, None).unwrap();
+        let cleared = with_capturing(&marked, None).unwrap();
         assert_eq!(
-            owner_in_domain_xml(&cleared).unwrap().unwrap().sealing,
+            owner_in_domain_xml(&cleared).unwrap().unwrap().capturing,
             None
         );
         assert_eq!(
             owner_in_domain_xml(&cleared).unwrap(),
             owner_in_domain_xml(OWNED_DOMAIN).unwrap()
         );
-        assert_eq!(with_sealing(OWNED_DOMAIN, None).unwrap(), cleared);
+        assert_eq!(with_capturing(OWNED_DOMAIN, None).unwrap(), cleared);
     }
 
     #[test]
     fn a_mark_never_gives_a_vm_an_owner_element() {
         // The guardrail: only the create tools set the owner element, so a mark written to a definition without one
         // fails, and never claims the VM.
-        let mark = seal_mark();
-        let set = |xml: &str| with_sealing(xml, Some(&mark));
+        let mark = capture_mark();
+        let set = |xml: &str| with_capturing(xml, Some(&mark));
         assert!(set("<domain><name>x</name></domain>").is_err());
         assert!(set("<domain><name>x</name><metadata/></domain>").is_err());
         let foreign = "<domain><name>x</name><metadata>\
                        <o:owner xmlns:o='http://example.com/o'/></metadata></domain>";
         let err = set(foreign).unwrap_err().to_string();
         assert!(err.contains("no owner element"), "{err}");
-        assert!(with_sealing(foreign, None).is_err());
+        assert!(with_capturing(foreign, None).is_err());
     }
 
     #[test]
-    fn a_second_seal_does_not_take_over_a_mark() {
-        let marked = with_sealing(OWNED_DOMAIN, Some(&seal_mark())).unwrap();
+    fn a_second_capture_does_not_take_over_a_mark() {
+        let marked = with_capturing(OWNED_DOMAIN, Some(&capture_mark())).unwrap();
         let other = Mark {
-            seal_id: "other".into(),
-            ..seal_mark()
+            capture_id: "other".into(),
+            ..capture_mark()
         };
-        let err = with_sealing(&marked, Some(&other)).unwrap_err().to_string();
-        assert!(err.contains("already carries a seal mark"), "{err}");
+        let err = with_capturing(&marked, Some(&other))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already carries a capture mark"), "{err}");
     }
 
     #[test]
     fn a_vm_made_by_create_vm_carries_no_mark() {
-        assert_eq!(Owner::for_new_vm(true, SecureBoot::On).sealing, None);
-        assert_eq!(Owner::for_new_vm(false, SecureBoot::On).sealing, None);
+        assert_eq!(Owner::for_new_vm(true, SecureBoot::On).capturing, None);
+        assert_eq!(Owner::for_new_vm(false, SecureBoot::On).capturing, None);
         let xml = domain_xml(&spec(vec![]));
-        assert!(!xml.contains("sealing"), "{xml}");
+        assert!(!xml.contains("capturing"), "{xml}");
         assert_eq!(
             owner_in_domain_xml(&xml).unwrap().unwrap().mark().unwrap(),
             None
@@ -6289,15 +6297,15 @@ mod tests {
 
     #[test]
     fn the_other_rewrites_of_the_owner_element_keep_the_mark() {
-        let marked = with_sealing(&template_vm_xml(), Some(&seal_mark())).unwrap();
+        let marked = with_capturing(&template_vm_xml(), Some(&capture_mark())).unwrap();
         // A reset reads the persistent definition, so it keeps the mark that definition holds, and only there.
         let reset = reset_owner(&marked, 4).unwrap();
         assert_eq!(reset.generation, Some(4));
-        assert_eq!(reset.mark().unwrap(), Some(seal_mark()));
+        assert_eq!(reset.mark().unwrap(), Some(capture_mark()));
         // The record of the first start keeps it as well.
         let recorded = with_firmware_record(&marked, "/o/CODE.fd", &"ab".repeat(32)).unwrap();
         let owner = owner_in_domain_xml(&recorded).unwrap().unwrap();
-        assert_eq!(owner.mark().unwrap(), Some(seal_mark()));
+        assert_eq!(owner.mark().unwrap(), Some(capture_mark()));
         assert!(owner.has_firmware_record());
     }
 }

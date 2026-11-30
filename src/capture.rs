@@ -1,10 +1,10 @@
-//! The seal mark: the `sealing` attribute of a VM's owner element, which says that a seal is copying the VM's disk
+//! The capture mark: the `capturing` attribute of a VM's owner element, which says that a capture is copying the VM's disk
 //! into a template, and how a process tells a live mark from a stale one.
 //!
-//! A seal holds an advisory lock on `~/.cache/virtmanager-mcp/seal-<template>.lock` for as long as it runs. A process
+//! A capture holds an advisory lock on `~/.cache/virtmanager-mcp/capture-<template>.lock` for as long as it runs. A process
 //! of the same account, with the same `HOME`, sees that lock, so a mark is live while the lock is held and stale when
 //! it is free. Any other process cannot see the lock and honours the mark for 24 hours. Nothing writes a mark yet;
-//! `manage::set_mark` is the writer the seal will use.
+//! `manage::set_mark` is the writer the capture will use.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -14,32 +14,32 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-/// How long a process that cannot see the seal lock honours a mark.
+/// How long a process that cannot see the capture lock honours a mark.
 pub const FOREIGN_MARK_SECS: u64 = 24 * 60 * 60;
 
 /// The version tag of the encoded value, so a later layout cannot be read as this one.
 const VERSION: &str = "v1";
 
-/// A seal's claim on a VM.
+/// A capture's claim on a VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
-    /// The template the seal makes.
+    /// The template the capture makes.
     pub template: String,
-    /// The seal's ID, which the template's record repeats.
-    pub seal_id: String,
-    /// When the seal began, in seconds since the epoch.
+    /// The capture's ID, which the template's record repeats.
+    pub capture_id: String,
+    /// When the capture began, in seconds since the epoch.
     pub started: u64,
-    /// The uid of the process that holds the seal lock.
+    /// The uid of the process that holds the capture lock.
     pub uid: u32,
-    /// The seal lock's path as that process computed it.
+    /// The capture lock's path as that process computed it.
     pub lock_path: PathBuf,
 }
 
-/// What `Mark::live` needs to know about the process and its seal locks, apart so tests need no files.
+/// What `Mark::live` needs to know about the process and its capture locks, apart so tests need no files.
 pub trait LockProbe {
     /// This process's uid.
     fn uid(&self) -> u32;
-    /// Where this process puts the seal lock of `template`, or `None` when it cannot, for a name that is no safe file
+    /// Where this process puts the capture lock of `template`, or `None` when it cannot, for a name that is no safe file
     /// name or a `HOME` that is not an absolute path.
     fn lock_path(&self, template: &str) -> Option<PathBuf>;
     /// Whether another open of the lock file at `path` holds the lock now.
@@ -66,14 +66,14 @@ impl Mark {
         Ok(now < self.started.saturating_add(FOREIGN_MARK_SECS))
     }
 
-    /// The value of the `sealing` attribute: the version, then the template, seal ID, start time, uid and lock path,
+    /// The value of the `capturing` attribute: the version, then the template, capture ID, start time, uid and lock path,
     /// separated by `:`. Each text field escapes every byte but letters, digits and `-._~` as `%XX`, so no field can
     /// hold a separator, a quote or markup, whatever bytes a path has.
     pub fn encode(&self) -> String {
         format!(
             "{VERSION}:{}:{}:{}:{}:{}",
             escape(self.template.as_bytes()),
-            escape(self.seal_id.as_bytes()),
+            escape(self.capture_id.as_bytes()),
             self.started,
             self.uid,
             escape(self.lock_path.as_os_str().as_bytes())
@@ -88,7 +88,7 @@ impl Mark {
     /// escape that is cut off or not hexadecimal.
     pub fn decode(value: &str) -> Result<Self> {
         let fields: Vec<&str> = value.split(':').collect();
-        let [version, template, seal_id, started, uid, path] = fields.as_slice() else {
+        let [version, template, capture_id, started, uid, path] = fields.as_slice() else {
             bail!("expected 6 fields separated by ':', found {}", fields.len());
         };
         if *version != VERSION {
@@ -96,7 +96,7 @@ impl Mark {
         }
         Ok(Self {
             template: String::from_utf8(unescape(template)?).context("the template name")?,
-            seal_id: String::from_utf8(unescape(seal_id)?).context("the seal ID")?,
+            capture_id: String::from_utf8(unescape(capture_id)?).context("the capture ID")?,
             started: started.parse().context("the start time")?,
             uid: uid.parse().context("the uid")?,
             lock_path: PathBuf::from(OsString::from_vec(unescape(path)?)),
@@ -136,7 +136,7 @@ fn unescape(text: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The seal lock of `template`: `<home>/.cache/virtmanager-mcp/seal-<template>.lock`. `None` when `home` is not an
+/// The capture lock of `template`: `<home>/.cache/virtmanager-mcp/capture-<template>.lock`. `None` when `home` is not an
 /// absolute path, or the name is empty, starts with a dot or holds a byte outside letters, digits and `-._`, so the
 /// name cannot step out of the directory.
 pub fn lock_path(home: Option<OsString>, template: &str) -> Option<PathBuf> {
@@ -149,7 +149,7 @@ pub fn lock_path(home: Option<OsString>, template: &str) -> Option<PathBuf> {
     safe.then(|| {
         home.join(".cache")
             .join("virtmanager-mcp")
-            .join(format!("seal-{template}.lock"))
+            .join(format!("capture-{template}.lock"))
     })
 }
 
@@ -166,13 +166,14 @@ impl LockProbe for HostProbe {
     }
 
     /// Takes the lock shared and at once, without waiting, and lets go again: a holder keeps it exclusive, so the
-    /// attempt fails exactly while a seal holds it. A missing file means no seal ever held it, or none now.
+    /// attempt fails exactly while a capture holds it. A missing file means no capture ever held it, or none now.
     fn held(&self, path: &Path) -> Result<bool> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
-                return Err(e).with_context(|| format!("opening the seal lock {}", path.display()));
+                return Err(e)
+                    .with_context(|| format!("opening the capture lock {}", path.display()));
             }
         };
         match file.try_lock_shared() {
@@ -182,31 +183,31 @@ impl LockProbe for HostProbe {
             }
             Err(TryLockError::WouldBlock) => Ok(true),
             Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("probing the seal lock {}", path.display()))
+                Err(e).with_context(|| format!("probing the capture lock {}", path.display()))
             }
         }
     }
 }
 
-/// The refusal for a VM under a live seal, which a caller can tell from any other failure by downcasting.
+/// The refusal for a VM under a live capture, which a caller can tell from any other failure by downcasting.
 #[derive(Debug)]
-pub struct Sealed {
+pub struct Captured {
     pub vm: String,
     pub template: String,
-    pub seal_id: String,
+    pub capture_id: String,
 }
 
-impl fmt::Display for Sealed {
+impl fmt::Display for Captured {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "VM '{}' is being sealed into template '{}' (seal {}); try again once the seal has finished",
-            self.vm, self.template, self.seal_id
+            "VM '{}' is being captured into template '{}' (capture {}); try again once the capture has finished",
+            self.vm, self.template, self.capture_id
         )
     }
 }
 
-impl std::error::Error for Sealed {}
+impl std::error::Error for Captured {}
 
 #[cfg(test)]
 mod tests {
@@ -215,10 +216,10 @@ mod tests {
     fn mark() -> Mark {
         Mark {
             template: "t-base".into(),
-            seal_id: "0b9f6c2e".into(),
+            capture_id: "0b9f6c2e".into(),
             started: 1_000_000,
             uid: 1000,
-            lock_path: PathBuf::from("/home/me/.cache/virtmanager-mcp/seal-t-base.lock"),
+            lock_path: PathBuf::from("/home/me/.cache/virtmanager-mcp/capture-t-base.lock"),
         }
     }
 
@@ -277,7 +278,7 @@ mod tests {
             ..Fixed::mine(false)
         };
         for probe in [&other_uid, &other_home, &no_home] {
-            // A free lock is no evidence here: the lock this probe would look at is not the seal's.
+            // A free lock is no evidence here: the lock this probe would look at is not the capture's.
             assert!(m.live(m.started + 23 * hour, probe).unwrap());
             assert!(m.live(m.started + 24 * hour - 1, probe).unwrap());
             assert!(!m.live(m.started + 24 * hour, probe).unwrap());
@@ -329,7 +330,7 @@ mod tests {
         for text in nasty {
             let m = Mark {
                 template: text.into(),
-                seal_id: text.into(),
+                capture_id: text.into(),
                 lock_path: PathBuf::from(format!("/x/{text}")),
                 ..mark()
             };
@@ -347,7 +348,7 @@ mod tests {
 
     #[test]
     fn a_path_that_is_not_utf8_survives_the_encoding() {
-        let raw = OsString::from_vec(b"/home/\xff\xfe/seal.lock".to_vec());
+        let raw = OsString::from_vec(b"/home/\xff\xfe/capture.lock".to_vec());
         let m = Mark {
             lock_path: PathBuf::from(raw),
             ..mark()
@@ -375,10 +376,10 @@ mod tests {
     }
 
     #[test]
-    fn the_seal_lock_sits_beside_the_management_lock_and_takes_only_safe_names() {
+    fn the_capture_lock_sits_beside_the_management_lock_and_takes_only_safe_names() {
         assert_eq!(
             lock_path(Some("/home/me".into()), "t-base").unwrap(),
-            Path::new("/home/me/.cache/virtmanager-mcp/seal-t-base.lock")
+            Path::new("/home/me/.cache/virtmanager-mcp/capture-t-base.lock")
         );
         for name in ["", ".hidden", "a/b", "..", "a b", "a\0b", "../x"] {
             assert_eq!(lock_path(Some("/home/me".into()), name), None, "{name:?}");
@@ -390,17 +391,18 @@ mod tests {
 
     #[test]
     fn the_host_probe_sees_a_lock_held_through_another_open_of_the_file() {
-        let dir = std::env::temp_dir().join(format!("virtmanager-mcp-seal-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("virtmanager-mcp-capture-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("seal-t-x.lock");
-        // No file: no seal holds it.
+        let path = dir.join("capture-t-x.lock");
+        // No file: no capture holds it.
         assert!(!HostProbe.held(&path).unwrap());
         let holder = File::create(&path).unwrap();
         assert!(!HostProbe.held(&path).unwrap());
         holder.lock().unwrap();
         assert!(HostProbe.held(&path).unwrap());
-        // The probe lets go again, so it does not keep a seal from taking the lock.
+        // The probe lets go again, so it does not keep a capture from taking the lock.
         holder.unlock().unwrap();
         assert!(!HostProbe.held(&path).unwrap());
         holder.try_lock().unwrap();
@@ -408,11 +410,11 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_names_the_vm_the_template_and_the_seal() {
-        let text = Sealed {
+    fn the_refusal_names_the_vm_the_template_and_the_capture() {
+        let text = Captured {
             vm: "t-a".into(),
             template: "t-base".into(),
-            seal_id: "0b9f".into(),
+            capture_id: "0b9f".into(),
         }
         .to_string();
         assert!(

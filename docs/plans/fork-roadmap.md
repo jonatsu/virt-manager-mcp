@@ -32,11 +32,9 @@ flowchart LR
 
 Work runs in this order, top to bottom.
 
-1. **Settle the template vocabulary, starting with "seal" (fix 44).** The next template units put these terms into
-   tool names and documentation.
-2. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
+1. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
    [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
-3. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
+2. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
 ### Waiting
 
@@ -98,11 +96,11 @@ Every other open item, grouped by what it waits on:
 5. **Custom templates and images.** An agent tests images built anywhere, such as installer ISOs and disk images from
    a Nix build, and keeps a prepared VM as a template: a fully updated Windows 11 with WSL, or a desktop to compare
    settings against. A template is a VM's disk together with its UEFI variables, so a Secure Boot certificate update
-   carries into every VM made from it and survives `reset_vm`. Behind `manage.agent_templates`, agents seal a shut-off
-   VM the server created into a template or import a disk image from `host_share_dirs`, and delete the templates
-   agents made. `create_vm` boots a built image with `disk_image` and takes `extra_isos`; `secure_boot` gains a setup
-   mode with no keys enrolled, for enrolling one's own keys; snapshots of a shut-off UEFI VM keep its variables; and a
-   VM may hibernate. It takes in the parked idea of agents promoting a VM to a template. Design:
+   carries into every VM made from it and survives `reset_vm`. Behind `manage.agent_templates`, agents capture a
+   shut-off VM the server created as a template or import a disk image from `host_share_dirs`, and delete the
+   templates agents made. `create_vm` boots a built image with `disk_image` and takes `extra_isos`; `secure_boot` gains
+   a setup mode with no keys enrolled, for enrolling one's own keys; snapshots of a shut-off UEFI VM keep its variables;
+   and a VM may hibernate. It takes in the parked idea of agents promoting a VM to a template. Design:
    [`custom-templates-design.md`](custom-templates-design.md), accepted. Plan:
    [`custom-templates-implementation-plan.md`](custom-templates-implementation-plan.md), approved; units 1 to 9
    are built and released in 0.5.0 and 0.5.1, and units 10 to 26 remain.
@@ -196,11 +194,6 @@ cannot join a GPL-2.0-only build; its own crates are MIT OR Apache-2.0, so the M
   snapshots would cover the first two; an automatic snapshot before such an operation, when `manage.snapshots` is
   on, covers the last. Needs a short design after outcome 5. Done when a running UEFI VM and a raw-disk VM can each
   be snapshotted and reverted on the test bed.
-- **44: Check the vocabulary of outcome 5, starting with "seal".** Making a template from a VM is called sealing in
-  the custom-templates design and in the `sealing` attribute unit 9 writes into the owner element, but the word is
-  unusual: Proxmox and VMware call it converting to a template. Settle the terms before units 10 to 26 put them
-  into tool names and documentation, while nothing writes the attribute yet. Done when the design, the plan and the
-  code use the settled terms.
 - **46: Documentation left after the rewrite.** The rewrite under fix 45 left several small items.
   `tests/testbed/cases.md` needs a one-line purpose per case and shorter cells, with failed attempts, version pins
   and dated stamps moved to `docs/research/`. `docs/reference/tools.md` may get a generated page of each tool's
@@ -371,6 +364,12 @@ cannot join a GPL-2.0-only build; its own crates are MIT OR Apache-2.0, so the M
   multiply out to. A Windows 11 VM from a template with 4 vCPUs reported `NumberOfProcessors` 1 and
   `NumberOfLogicalProcessors` 4, and `cpu-topology.json` checks a Linux guest and `configure_vm`. VMs created before
   keep their definition, `reset_vm` included, until they are created again.
+- **44: Making a template from a VM is called capturing.** The design first called it sealing, but sealing a Windows
+  image means generalizing it with sysprep, which the server does not do, and "convert to template" in Proxmox and
+  VMware implies the VM becomes the template. Capture, as in capturing a VM image, copies the VM and leaves it in place.
+  The design, the plan and the code use it: `template_create` captures a VM, the owner element's mark is `capturing`,
+  a captured template's origin is `captured` with a `capture_id`, and the module is `src/capture.rs`. Pair it with
+  "template" in prose, because the screen tools also take screenshots.
 - **45: The documentation is rewritten for a newcomer.** The audit in
   [`2026-11-30-docs-audit.md`](../research/2026-11-30-docs-audit.md) found the docs accurate but hard for a newcomer
   to use. The goals, layout, README, landing files, changelog, example config and every user page are rewritten;

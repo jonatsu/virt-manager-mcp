@@ -1,6 +1,7 @@
 mod addresses;
 mod agent;
 mod ansi;
+mod capture;
 mod config;
 mod console;
 mod consolelog;
@@ -19,7 +20,6 @@ mod ocrfetch;
 mod pull;
 mod pulldir;
 mod push;
-mod seal;
 mod seed;
 mod server;
 mod start;

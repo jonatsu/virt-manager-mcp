@@ -1,6 +1,6 @@
 //! The firmware record of a UEFI VM: the code file libvirt resolved at the VM's first start and its SHA-256, kept in
-//! the VM's owner element so that a seal can later tell whether the file changed
-//! (`docs/plans/custom-templates-design.md`, "Sealing a VM"). This module holds the pure parts: which start to record,
+//! the VM's owner element so that a capture can later tell whether the file changed
+//! (`docs/plans/custom-templates-design.md`, "Capturing a VM"). This module holds the pure parts: which start to record,
 //! what to read from the definition, and the hash. `manage::record_firmware` does the libvirt calls.
 
 use std::fs::File;

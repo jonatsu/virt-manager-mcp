@@ -44,7 +44,7 @@ The design or the code settles the other questions, and the units hold the answe
 for a lone `transfer_done`, and an import's owner is the template name (unit 16). `disk_bus` applies to the boot disk,
 imported or new (unit 15). Both caps live in `[manage]` (unit 16). No call undefines a VM it keeps, so the
 `--keep-tpm` rule has no site (units 6 and 7). Delete, reset and expiry skip the journal check and delete the
-journal (units 9, 23 and 24). A sealed template uses autoselection when unit 1 shows that libvirt accepts a user
+journal (units 9, 23 and 24). A captured template uses autoselection when unit 1 shows that libvirt accepts a user
 `<nvram template>` (unit 21).
 
 ## Overview
@@ -53,20 +53,20 @@ The outcome lets an agent boot images built anywhere and keep prepared VMs as te
 and hardware. The work divides into four layers, and the order follows their dependencies.
 
 - **Foundations (units 2 to 9).** Volume names, the three `secure_boot` modes, more CD-ROMs, hibernation, UEFI
-  variables and TPM state as pool volumes, the firmware record in the owner element, and the seal mark with its
+  variables and TPM state as pool volumes, the firmware record in the owner element, and the capture mark with its
   refusals. Each is a `create_vm` or management feature that has its own result. The design lists the variables and
-  TPM volumes after the sealing flows, but seal, snapshot and reset copy those volumes, so they come first.
+  TPM volumes after the capturing flows, but capture, snapshot and reset copy those volumes, so they come first.
 - **Template sources (units 10 to 13).** One resolver answers every question about templates. It starts over the
   config's entries, gains the hardware fields, the seed choice and raw disks, and then reads the pool's records.
 - **Images and the agent-made flows (units 14 to 21).** Image checks and the sparse upload serve `create_vm`
   `disk_image` first and then the import. Delete follows the import, because the caps would otherwise block the test
-  bed. Seal comes after, in checks, flow and races, and VMs from a sealed template close the layer.
+  bed. Capture comes after, in checks, flow and races, and VMs from a captured template close the layer.
 - **Snapshots, reset, docs and the closing checks (units 22 to 26).** Delete and expiry have no unit of their own:
   each volume kind is deleted by the unit that creates it, and the closing checks cover the rest.
 
 Unit 1 holds every probe the build needs, including the design's open question, whether firmware autoselection accepts a
 user `<nvram template>`. It needs no repository code, and each later unit that depends on a probe names it. The design's
-other open checks sit where they can be run: the raw sparse import in unit 15, the Windows sealed template and
+other open checks sit where they can be run: the raw sparse import in unit 15, the Windows captured template and
 cloudbase-init in unit 26.
 
 ```mermaid
@@ -88,7 +88,7 @@ flowchart LR
 
   U7 --> U11
   U8 --> U18
-    U9[9 Seal mark] --> U17
+    U9[9 Capture mark] --> U17
   U9 --> U19
   U9 --> U22
   U9 --> U23
@@ -101,10 +101,10 @@ flowchart LR
   U14[14 Image checks] --> U15[15 Sparse upload]
   U15 --> U16
   U16 --> U17[17 Delete]
-  U13 --> U18[18 Seal checks]
-  U18 --> U19[19 Seal flow]
-  U19 --> U20[20 Seal races]
-  U19 --> U21[21 Sealed VMs]
+  U13 --> U18[18 Capture checks]
+  U18 --> U19[19 Capture flow]
+  U19 --> U20[20 Capture races]
+  U19 --> U21[21 Captured VMs]
   U6 --> U22[22 Snapshots]
   U7 --> U22
   U22 --> U23[23 Revert journal]
@@ -202,10 +202,10 @@ its push and tag, waits for approval.
 | -- | -- | -- |
 | A | 2 to 8 | Secure Boot setup mode, more CD-ROMs, hibernation, UEFI variables and TPM state in the pool |
 | B | 10 to 15 | Config templates with more choices, and `create_vm` booting a built image |
-| C | 9, 16 to 21 | Importing an image, sealing a VM into a template, and VMs from a sealed template |
+| C | 9, 16 to 21 | Importing an image, capturing a VM into a template, and VMs from a captured template |
 | D | 22 to 26 | Snapshots and resets that keep variables and TPM state, the docs and the closing checks |
 
-Unit 9, the seal lock, is built in its place between A and B, but nothing uses it before C. Release A shipped as
+Unit 9, the capture lock, is built in its place between A and B, but nothing uses it before C. Release A shipped as
 0.5.0. Unit 9 shipped in 0.5.1, an interim release with roadmap fix 40 (VNC displays), so release B holds units
 10 to 15 only.
 
@@ -231,12 +231,12 @@ probe note, and probe volumes `t-pr*` or `tpl@t-probe*`. `TPLVARS` is the path o
    reason and the events from `virsh event --all --timestamp`: whether libvirt reports a shut-off VM, or a suspended one
    with suspend to disk as the reason, and whether it emits `pmsuspended`. The swap and resume set-up is time-boxed to
    two hours. After that the probe is recorded as inconclusive, and hibernation is left out of the run (unit 5).
-4. **Seal copy (feeds unit 19).** `virsh vol-clone` of an overlay volume into a new volume. Check with `vol-dumpxml`
+4. **Capture copy (feeds unit 19).** `virsh vol-clone` of an overlay volume into a new volume. Check with `vol-dumpxml`
    that the clone has no `<backingStore>` and that its allocation is about the data's, and that the checksum of the
    overlay's backing template is unchanged.
-5. **Volume timestamps (feeds unit 19, step 5 of the seal).** Read `vol-dumpxml` for a VM's boot disk and `.vars`
+5. **Volume timestamps (feeds unit 19, step 5 of the capture).** Read `vol-dumpxml` for a VM's boot disk and `.vars`
    before and after the guest writes a file and a variable and the VM shuts down, and record whether `<mtime>` moves.
-   The seal's confirm step compares those times.
+   The capture's confirm step compares those times.
 6. **Replacing a volume (feeds units 23 and 24).** Record whether `vol-clone` onto an existing name works or fails, and
    what `vol-upload` of a shorter file over a longer existing volume leaves: its size, its tail and its owner. This
    decides whether a revert and a TPM reset replace a volume in place or delete and recreate it.
@@ -361,7 +361,7 @@ explicit form for each mode. Test bed: `create_vm` with `hibernate: true` on BIO
 `hibernate` and the mode in `describe_vm`, and a UEFI one starts. The resume case, a process surviving
 `systemctl hibernate` and `start_vm`, needs a template VM with `hibernate`, so it runs in unit 11.
 
-**Leaves out.** Templates' `hibernate` field and the resume case (unit 11), and the seal's record of it (unit 19).
+**Leaves out.** Templates' `hibernate` field and the resume case (unit 11), and the capture's record of it (unit 19).
 
 ### 6. UEFI variables in the pool (reviewed)
 
@@ -452,7 +452,7 @@ naming the rule, and `delete_vm` removes `<vm>.tpm`. `tpm-state.json` (gate pass
 ### 8. Firmware record in the owner element (reviewed)
 
 **Result.** When the server makes a UEFI VM's first start, it records the firmware code file's path and SHA-256 in the
-VM's owner element. A seal reads it later. Design: Sealing a VM (step 1, firmware bullet); Risks 02.
+VM's owner element. A capture reads it later. Design: Capturing a VM (step 1, firmware bullet); Risks 02.
 
 **Changes.** `Owner` gains `firmware_code` and `firmware_sha256`, written by `element()` and read by `from_node`.
 `create` also writes `secure_boot`, the mode asked for, into the new VM's owner element, because a pinned loader cannot
@@ -469,7 +469,7 @@ narrows the window and cannot close it. A failure is logged and does not fail th
 
 This unit rewrites owner attributes on an existing VM, as a reset does, so it carries the guardrail change. The
 `AGENTS.md` Guardrails sentence now says that the server rewrites owner attributes (`generation`, `expires` and the
-firmware record) only on a VM that already carries the element, and unit 9 adds `sealing` to it.
+firmware record) only on a VM that already carries the element, and unit 9 adds `capturing` to it.
 
 **Verification.** Unit tests: the owner element round trip with the new attributes, a missing attribute reading as
 absent, a path with quotes escaped, and the decision function (first start, second start, `.vars` already listed before
@@ -479,24 +479,24 @@ record to a domain XML without an owner element fails, so the attribute can neve
 `virsh metadata t-x http://virtmanager-mcp/owner/1`: a VM first started by `start_vm` carries both attributes and the
 hash equals `sha256sum` of the file; a VM first started with `virsh start` carries neither.
 
-**Leaves out.** Reading the record (unit 18), and VMs from sealed templates (unit 21).
+**Leaves out.** Reading the record (unit 18), and VMs from captured templates (unit 21).
 
-### 9. Seal mark, seal lock and the refusals they drive (reviewed, Opus)
+### 9. Capture mark, capture lock and the refusals they drive (reviewed, Opus)
 
 **Result.** Every management call that changes a VM, `start_vm`, `stop_vm` and the expiry sweep included, refuses a VM
-under a live seal mark and clears a stale one, through one function. Nothing writes a mark until unit 19, so this unit
-changes no behaviour for existing configs. Design: Sealing a VM (step 2); Invariants (live seal; Guardrails).
+under a live capture mark and clears a stale one, through one function. Nothing writes a mark until unit 19, so this
+unit changes no behaviour for existing configs. Design: Capturing a VM (step 2); Invariants (live capture; Guardrails).
 
 **Changes.**
 
-- `Owner` gains the `sealing` attribute: the template name, seal ID, start time, uid and lock path in one value, with a
-  tested encoding that no field can break. `Mark::live(now, lock_probe)` follows the design: a mark with this process's
-  uid and lock path is live while the lock `~/.cache/virtmanager-mcp/seal-<name>.lock` is held, and stale when it is
-  free; any other mark is live until it is 24 hours old. The probe is a trait, so tests need no files.
+- `Owner` gains the `capturing` attribute: the template name, capture ID, start time, uid and lock path in one value,
+  with a tested encoding that no field can break. `Mark::live(now, lock_probe)` follows the design: a mark with this
+  process's uid and lock path is live while the lock `~/.cache/virtmanager-mcp/capture-<name>.lock` is held, and stale
+  when it is free; any other mark is live until it is 24 hours old. The probe is a trait, so tests need no files.
 - **Two entry points.** Only they take the manage lock, besides `start_guard`'s fallback below.
   - `manage::lock_for_change(hv, target, checks)` serves a call on an existing VM. `target` is a name, a UUID or a
     domain. It looks the VM up and reads the persistent owner element. For a VM that has one, it takes the lock once,
-    runs the seal-mark check by the template's name, clears a stale mark through `replace_owner` when
+    runs the capture-mark check by the template's name, clears a stale mark through `replace_owner` when
     `Hypervisor::can_manage` allows it (otherwise the stale mark counts as no mark and the definition stays), and
     returns `Changing { dom, guard }`. `checks` is `Checks::Mark` or `Checks::MarkAndJournal`; the journal check is a
     no-op until unit 23, and delete, reset and expiry use `Checks::Mark`. For a VM without an owner element, such as
@@ -513,7 +513,7 @@ changes no behaviour for existing configs. Design: Sealing a VM (step 2); Invari
   as proof of the lock, and `start_guard` takes `Option<&Held>`, so a caller that holds the guard passes it and
   `start_guard` takes the lock only when none is passed. `State::revert` takes the guard from `lock_for_change` once and
   hands it to `LibvirtRevert`. `State::start_vm` and `State::boot` take no lock; they make a check-only call,
-  `manage::check_sealing(dom)`, which reads the owner element and refuses a live mark without locking or clearing
+  `manage::check_capturing(dom)`, which reads the owner element and refuses a live mark without locking or clearing
   anything. Only `LibvirtBoot::start_paused` takes the lock, through `lock_for_change`, and holds it for the
   authoritative check and libvirt's create call, not for the rest of the boot.
 - **`stop_vm`.** `Hypervisor::stop` reaches the VM through `power_domain`, which also covers `power_vms` VMs the server
@@ -522,7 +522,7 @@ changes no behaviour for existing configs. Design: Sealing a VM (step 2); Invari
   length.
 - `set_mark` and `clear_mark` rewrite the attribute through `replace_owner` and `define_xml` and refuse a VM without
   an owner element; both are `expect(dead_code)` until unit 19.
-- `AGENTS.md` Guardrails gain `sealing` in the sentence unit 8 wrote: written only by the server, on a VM that already
+- `AGENTS.md` Guardrails gain `capturing` in the sentence unit 8 wrote: written only by the server, on a VM that already
   carries the owner element.
 
 **Verification.** Unit tests: liveness for each case (same uid and path with the lock held, same with the lock free,
@@ -534,12 +534,12 @@ within the 200 ms. These tests need no split of each path into a lock part and a
 that counts the calls of `lock()` in `src/manage.rs` and fails when one appears outside the two entry points and
 `start_guard`, and by types: every function below the entry points takes `&Held` or `&Changing`. `start_guard` is
 tested with `Some(&held)` and with `None`, and a revert test through the existing `FakeBoot` seam shows that
-`State::revert`'s guard reaches `start_guard` without a second take. `check_sealing` is tested to take no lock. Refusal
-test for the guardrail: `set_mark` on a domain XML without an owner element fails, and a VM made by `create_vm`
+`State::revert`'s guard reaches `start_guard` without a second take. `check_capturing` is tested to take no lock.
+Refusal test for the guardrail: `set_mark` on a domain XML without an owner element fails, and a VM made by `create_vm`
 carries no mark. Test bed: no new case; `lifecycle-guardrails.json`, `memory-cap.json`, `templates-create.json` and
 `manage-lock.json` pass unchanged. Unit 20 runs the mark end to end.
 
-**Leaves out.** Writing a mark (unit 19), the seal lock's holder (unit 19), and the journal check (unit 23).
+**Leaves out.** Writing a mark (unit 19), the capture lock's holder (unit 19), and the journal check (unit 23).
 
 ### 10. One resolver over config templates, and the `agent_templates` switch
 
@@ -588,7 +588,7 @@ prepares swap and the resume parameters over `exec`, runs `systemctl hibernate`,
 that survived, then records what `vm_events` reported. `templates-tpm.json` (gate passes) makes a VM with `tpm` whose
 guest has `/dev/tpmrm0`.
 
-**Leaves out.** Seed choice and raw disks (unit 12), and `seal_id` and sealed firmware (unit 21).
+**Leaves out.** Seed choice and raw disks (unit 12), and `capture_id` and captured firmware (unit 21).
 
 ### 12. Config templates: seed choice and raw disks
 
@@ -616,16 +616,16 @@ templates; Invariants (usable template).
 
 **Changes.**
 
-- `src/record.rs`: the `Record` struct with the design's fields (origin, state, ID, sealed VM's UUID, OS, machine, disk
-  bus, firmware, code path and hash, Secure Boot mode, TPM, memory, vCPUs, seed, hibernation, creation time).
+- `src/record.rs`: the `Record` struct with the design's fields (origin, state, ID, captured VM's UUID, OS, machine,
+  disk bus, firmware, code path and hash, Secure Boot mode, TPM, memory, vCPUs, seed, hibernation, creation time).
   `encode` writes JSON padded to exactly 64 KiB with its SHA-256 inside; `decode` refuses a wrong length, a bad
   checksum or a parse error. `write` uploads, reads back and compares, retrying twice.
   A trait `RecordStore` (write, read) separates it from libvirt.
 - `src/templates.rs` lists `tpl@*.meta` volumes in `disk_pool`, reads each, and builds `Resolved` for a usable one:
-  state `ready`, checksum good, every needed volume present (`tpl@<name>.qcow2` or `.img`, and `.vars` for a UEFI sealed
-  template). Volume names come from the template name through unit 2, never from the record. A name that a config
-  template also uses is listed as incomplete with that reason. `list_templates` adds origin, ID, hardware, space on disk
-  and the count of owned VMs, with an `incomplete` list. `log_template_problems` logs both kinds.
+  state `ready`, checksum good, every needed volume present (`tpl@<name>.qcow2` or `.img`, and `.vars` for a UEFI
+  captured template). Volume names come from the template name through unit 2, never from the record. A name that a
+  config template also uses is listed as incomplete with that reason. `list_templates` adds origin, ID, hardware, space
+  on disk and the count of owned VMs, with an `incomplete` list. `log_template_problems` logs both kinds.
 - `run-all.sh`'s cleanup trap deletes `tpl@t-*` volumes the run did not find at the start.
 
 **Verification.** Unit tests with a fake store: encode and decode round trip, a flipped byte, a truncated record and a
@@ -753,7 +753,8 @@ Secure Boot, answer on their agents. A third, UEFI in setup mode with a TPM, run
 unit 15's refusal list through `template_create`, a name in use, a second import under a lowered `max_templates`, and
 a lowered `max_template_gib`, with the numbers in the messages.
 
-**Leaves out.** Seal (units 18 to 20), delete (unit 17), and a backing check on the volumes it makes beyond unit 15's.
+**Leaves out.** Capture (units 18 to 20), delete (unit 17), and a backing check on the volumes it makes beyond unit
+15's.
 
 ### 17. `template_delete` (reviewed)
 
@@ -761,8 +762,8 @@ a lowered `max_template_gib`, with the numbers in the messages.
 Design: Deleting templates; Decisions (Deleting templates); Invariants (templates deleted only by `template_delete`).
 
 **Changes.** `manage::delete_template`, under the manage lock: refuse a config template; for a `building` record,
-refuse while the seal lock is held (unit 9's probe); read the `<backingStore>` of every volume in every active pool and
-refuse while one backs onto the template's disk, giving the count and logging the volume names; refuse and name a
+refuse while the capture lock is held (unit 9's probe); read the `<backingStore>` of every volume in every active pool
+and refuse while one backs onto the template's disk, giving the count and logging the volume names; refuse and name a
 volume it cannot read; then delete `tpl@<name>.qcow2` or `.img`, `.vars`, and the record last. Names come from unit 2,
 and only the volumes of `disk_pool` are touched. It works on an unparseable record. The tool `template_delete` is
 advertised when `agent_templates` and `delete` are on.
@@ -776,12 +777,12 @@ no disk, is deleted by the tool.
 
 **Leaves out.** Deleting a template while a VM it made runs on a copy elsewhere (design risk 8).
 
-### 18. Seal checks (reviewed)
+### 18. Capture checks (reviewed)
 
-**Result.** One pure function decides whether a VM may be sealed, and refuses each case the design lists. Design:
-Sealing a VM (step 1); Decisions (Which VMs can be sealed; What a seal copies).
+**Result.** One pure function decides whether a VM may be captured, and refuses each case the design lists. Design:
+Capturing a VM (step 1); Decisions (Which VMs can be captured; What a capture copies).
 
-**Changes.** `src/seal.rs`: `SealFacts` (owner element, state, UEFI, `<vm>.vars` present, firmware record and the
+**Changes.** `src/capture.rs`: `CaptureFacts` (owner element, state, UEFI, `<vm>.vars` present, firmware record and the
 current hash of the code file, writable disks, the boot disk's format in the definition and in the volume, whether a raw
 boot disk's first 4 KiB begin with the qcow2 magic, the boot disk's allocated size with its chain, the name's use, the
 caps, the free space, libvirt's version) and `check(facts, config) -> Result<Plan>`, with the refusals below.
@@ -795,19 +796,19 @@ UEFI, gives a plan with the space estimate.
 
 **Leaves out.** Reading the facts from libvirt, the mark and every copy (unit 19).
 
-### 19. Seal in the background (reviewed, Opus)
+### 19. Capture in the background (reviewed, Opus)
 
-**Result.** `template_create` with `vm` and `name` seals an owned, shut-off VM into a template in the background:
-a standalone qcow2 of the boot disk, a copy of the variables and a record, listed only when complete. Design: Sealing
-a VM; Decisions (What a seal copies; Seal in the call or in the background).
+**Result.** `template_create` with `vm` and `name` captures an owned, shut-off VM into a template in the background:
+a standalone qcow2 of the boot disk, a copy of the variables and a record, listed only when complete. Design: Capturing
+a VM; Decisions (What a capture copies; Capture in the call or in the background).
 
 **Changes.** The unit follows unit 1's probes 4 and 5: the volume copy gives a standalone qcow2, and the volume
 times move after a guest write. If either failed, the unit does not start.
 
-- `seal::gather` reads the facts from libvirt, with the pool refreshed first. For the raw boot-disk head it downloads
+- `capture::gather` reads the facts from libvirt, with the pool refreshed first. For the raw boot-disk head it downloads
   4 KiB through a stream.
-- `manage::seal` follows the design's six steps: under the manage lock, take the seal lock
-  `~/.cache/virtmanager-mcp/seal-<name>.lock`, check, mark with `set_mark`, and write the `building` record; roll all
+- `manage::capture` follows the design's six steps: under the manage lock, take the capture lock
+  `~/.cache/virtmanager-mcp/capture-<name>.lock`, check, mark with `set_mark`, and write the `building` record; roll all
   back when the transfer cannot start. The transfer holds the lock and runs on its own connection: copy the boot disk
   with `StorageVol::create_xml_from` into `tpl@<name>.qcow2`, copy `<vm>.vars`, confirm that the VM is still shut off
   and that the modification times of the disk and `.vars` are the ones read at the mark, write `ready`, clear the mark
@@ -815,63 +816,63 @@ times move after a guest write. If either failed, the unit does not start.
   machine type and disk bus from the definition, the firmware record from unit 8, and the seed from the call. Hardware
   the record cannot hold, such as a `<hostdev>`, is left out and named in the result.
 - `template_create` gains `vm`, exclusive with `image`. `set_mark` and `clear_mark` lose their `expect(dead_code)`.
-- A trait `SealIo` covers the volume copies, the record, the confirm step and the mark, so tests can fail each step.
+- A trait `CaptureIo` covers the volume copies, the record, the confirm step and the mark, so tests can fail each step.
 
-**Verification.** Unit tests: the full sequence with a fake `SealIo` and the order of calls; a failure injected at each
-step leaves no volumes, no mark and a released lock; the confirm step failing on a changed time or a started VM; the
-rollback when `max_transfers` is reached; `vm` and `image` together refused; the result naming left-out hardware. Test
-bed `template-seal.json`, on a UEFI VM from `debian13-uefi`: set an EFI variable and a marker file, stop, seal as
-`t-seal`, `wait_for` `transfer_done`; `list_templates` shows it as sealed with its ID; the sealed disk has no
-`<backingStore>` in `vol-dumpxml`, `tpl@t-seal.vars` equals the source VM's `.vars` by checksum, and the source
-template's checksum is unchanged. Refusals: a VM in `manage_vms`, a running VM, a UEFI VM made with `virsh` first (no
-record), over the caps, and a name in use. A BIOS VM from `create_vm` with `tpm: true`, never started, is sealed
+**Verification.** Unit tests: the full sequence with a fake `CaptureIo` and the order of calls; a failure injected at
+each step leaves no volumes, no mark and a released lock; the confirm step failing on a changed time or a started VM;
+the rollback when `max_transfers` is reached; `vm` and `image` together refused; the result naming left-out hardware.
+Test bed `template-capture.json`, on a UEFI VM from `debian13-uefi`: set an EFI variable and a marker file, stop,
+capture as `t-capture`, `wait_for` `transfer_done`; `list_templates` shows it as captured with its ID; the captured disk
+has no `<backingStore>` in `vol-dumpxml`, `tpl@t-capture.vars` equals the source VM's `.vars` by checksum, and the
+source template's checksum is unchanged. Refusals: a VM in `manage_vms`, a running VM, a UEFI VM made with `virsh` first
+(no record), over the caps, and a name in use. A BIOS VM from `create_vm` with `tpm: true`, never started, is captured
 without the rule, and `vol-list` shows no `tpl@t-*.tpm` while the record says TPM, which shows that a template never
 carries TPM state.
 
 **Leaves out.** Races and stale marks (unit 20) and VMs from the template (unit 21).
 
-### 20. Seal races, stale marks and the raw-disk refusal (test bed only)
+### 20. Capture races, stale marks and the raw-disk refusal (test bed only)
 
-**Result.** The refusals and the recovery paths of the mark are shown against a real seal, and a seal of a raw disk that
-carries the qcow2 magic is refused. Design: Sealing a VM (steps 1, 2, 3 and 5); Checks (live seal, killed seal, raw
-disk).
+**Result.** The refusals and the recovery paths of the mark are shown against a real capture, and a capture of a raw
+disk that carries the qcow2 magic is refused. Design: Capturing a VM (steps 1, 2, 3 and 5); Checks (live capture, killed
+capture, raw disk).
 
-**Changes.** Cases and `run-all.sh` steps only, with code fixes if a case finds a defect. A seal of a VM with 3 GiB of
-random data on its disk lasts long enough, with `max_wait_secs` 2, for the calls of one case to land inside it. Before
-each racing call, the case checks that the seal still runs: `wait_for` with only `transfer_done` and `timeout_secs` 0
-must answer `timed_out`, and the case fails loudly when it answers a match, because the seal ended too early to prove
-anything. The run-all steps that act outside the case poll for the transfer's volume `tpl@t-race.qcow2` for 60 s and
-fail the unit with a message when it never appears.
+**Changes.** Cases and `run-all.sh` steps only, with code fixes if a case finds a defect. A capture of a VM with 3 GiB
+of random data on its disk lasts long enough, with `max_wait_secs` 2, for the calls of one case to land inside it.
+Before each racing call, the case checks that the capture still runs: `wait_for` with only `transfer_done` and
+`timeout_secs` 0 must answer `timed_out`, and the case fails loudly when it answers a match, because the capture ended
+too early to prove anything. The run-all steps that act outside the case poll for the transfer's volume
+`tpl@t-race.qcow2` for 60 s and fail the unit with a message when it never appears.
 
 **Verification.**
 
-- `template-seal-live.json`: during a seal, `start_vm`, `stop_vm`, `snapshot_create`, `configure_vm`, `set_cdrom`,
+- `template-capture-live.json`: during a capture, `start_vm`, `stop_vm`, `snapshot_create`, `configure_vm`, `set_cdrom`,
   `attach_disk`, `detach_disk`, `reset_vm` and `delete_vm` of the VM are each refused naming the template, and the
   expiry sweep leaves it alone.
-- `template-seal-race`: `run-all.sh` starts `template-seal-race.json` in the background, waits until
-  `tpl@t-race.qcow2` appears, runs `virsh start` on the VM, and the case's last `wait_for` reports the seal failed
+- `template-capture-race`: `run-all.sh` starts `template-capture-race.json` in the background, waits until
+  `tpl@t-race.qcow2` appears, runs `virsh start` on the VM, and the case's last `wait_for` reports the capture failed
   because the VM changed. The template's volumes are gone and the mark is cleared.
-- `template-seal-kill`: `run-all.sh` kills the server process (`kill -9`) during a seal. The next call on the VM clears
-  the stale mark and succeeds, and `template_delete` removes the `building` template, and refuses while a seal holds
-  the lock.
-- `template-seal-magic.json`: a VM made by `create_vm` with the raw `disk_image` of unit 15 has its guest write the
-  qcow2 magic and a backing path to the start of its disk. After a shutdown, `template_create` refuses the seal naming
-  the raw disk, and no `tpl@t-*` volume is left.
+- `template-capture-kill`: `run-all.sh` kills the server process (`kill -9`) during a capture. The next call on the VM
+  clears the stale mark and succeeds, and `template_delete` removes the `building` template, and refuses while a capture
+  holds the lock.
+- `template-capture-magic.json`: a VM made by `create_vm` with the raw `disk_image` of unit 15 has its guest write the
+  qcow2 magic and a backing path to the start of its disk. After a shutdown, `template_create` refuses the capture
+  naming the raw disk, and no `tpl@t-*` volume is left.
 
-**Leaves out.** A seal that outlasts 24 hours under another account (design risk 8).
+**Leaves out.** A capture that outlasts 24 hours under another account (design risk 8).
 
-### 21. VMs from a sealed template (reviewed, Opus)
+### 21. VMs from a captured template (reviewed, Opus)
 
-**Result.** `create_vm_from_template` makes VMs from a sealed template with its firmware, hardware and variables, warns
-when the firmware changed, and takes an optional `seal_id`. Design: Firmware in a VM's definition; Creating VMs;
-Decisions (Tying a template to its firmware build; Hardware a template records); Probe 1 results 4 and 5.
+**Result.** `create_vm_from_template` makes VMs from a captured template with its firmware, hardware and variables,
+warns when the firmware changed, and takes an optional `capture_id`. Design: Firmware in a VM's definition; Creating
+VMs; Decisions (Tying a template to its firmware build; Hardware a template records); Probe 1 results 4 and 5.
 
 **Changes.**
 
 - `src/firmware.rs`: reads the firmware descriptors in `/usr/share/qemu/firmware` and `/etc/qemu/firmware` and answers
   whether one names a code file path.
 
-- `domain_xml` gains the sealed form. Unit 1's probe 1 chooses it. If libvirt accepted a user template under
+- `domain_xml` gains the captured form. Unit 1's probe 1 chooses it. If libvirt accepted a user template under
   autoselection, the VM keeps `firmware='efi'` with the Secure Boot features and the
   `<nvram template=… templateFormat…>` element below, with no `<loader>` and no pinned code file; the descriptor check
   does not apply, and the hash warning moves to the first start, where unit 8 already reads the code file libvirt
@@ -883,21 +884,21 @@ Decisions (Tying a template to its firmware build; Hardware a template records);
   <nvram template='POOL/tpl@<name>.vars' templateFormat='raw' format='raw'>POOL/<vm>.vars</nvram>
   ```
 
-- `create_from_template` for a sealed template: refuse a libvirt older than 10.10, and, in the explicit-loader form, a
-  code file that is missing or that no descriptor names, a `seal_id` that no longer matches, an override of `firmware`
-  or `secure_boot`, and values above the limits with the limit named; take the machine type and disk bus from the
-  record; default memory, vCPUs, TPM and hibernation to the record's; skip the seed for `none`. When the code file's
+- `create_from_template` for a captured template: refuse a libvirt older than 10.10, and, in the explicit-loader form, a
+  code file that is missing or that no descriptor names, a `capture_id` that no longer matches, an override of
+  `firmware` or `secure_boot`, and values above the limits with the limit named; take the machine type and disk bus from
+  the record; default memory, vCPUs, TPM and hibernation to the record's; skip the seed for `none`. When the code file's
   SHA-256 differs from the record, the reply warns and the VM is still made. The reply and the owner element carry the
-  seal ID, and the owner element carries the code path and hash so such a VM can be sealed in turn.
+  capture ID, and the owner element carries the code path and hash so such a VM can be captured in turn.
 
-- `create_vm_from_template` gains `seal_id`.
+- `create_vm_from_template` gains `capture_id`.
 
-**Verification.** Unit tests: the XML for each of the three Secure Boot modes of the sealed form (the form unit 1
+**Verification.** Unit tests: the XML for each of the three Secure Boot modes of the captured form (the form unit 1
 chose), with the descriptor fixtures in the test where they apply; each refusal above; the hash warning; the owner
 element's attributes; a record naming a path outside every descriptor refused. Refusal test for the record's trust rule:
-a record whose `firmware code path` names a file in the pool is refused. Test bed `template-sealed.json`, on `t-seal`
-from unit 19: a VM from it starts, its marker variable and marker file are present, `SecureBoot` agrees with the
-template, a second VM works, and a stale `seal_id` is refused. `describe_vm` shows the loader form.
+a record whose `firmware code path` names a file in the pool is refused. Test bed `template-captured.json`, on
+`t-capture` from unit 19: a VM from it starts, its marker variable and marker file are present, `SecureBoot` agrees with
+the template, a second VM works, and a stale `capture_id` is refused. `describe_vm` shows the loader form.
 
 **Leaves out.** Reset (unit 24) and the Windows template (unit 26).
 
@@ -981,16 +982,16 @@ After the power-off it replaces the volume's content with that state, in place o
 probe 6 decided, and keeps the owner. It deletes the VM's copies and journals by derived name through `copy_of` (units
 2 and 22), never by prefix, and for a VM named `tpl` deletes none. A VM whose TPM state sits in libvirt's own location
 gets the reply that a reset cannot clear it. `reset_start` already passes `RESET_NVRAM` (unit 6): this unit shows it
-restores the template's variables from a pool path, for a sealed template's `.vars` and for a descriptor's. The reply
+restores the template's variables from a pool path, for a captured template's `.vars` and for a descriptor's. The reply
 and `reset_vm`'s description say that Secure Boot keys enrolled since the VM was made are gone after a reset.
 
 **Verification.** Unit tests: a generation failure leaving the old file and the VM running; the TPM file replaced and
 kept with `keep_tpm`; the old-location reply; copies and journals deleted by derived name; a journal not blocking a
-reset; a VM named `tpl` deleting no copies. Test bed `reset-vars-tpm.json`: a VM from `t-seal` carries its own variable
-C made after creation; `reset_vm` removes C and keeps the template's marker; the VM boots Secure Boot as before. With
-the gate passing: a VM with `tpm` has an object made, and after `reset_vm` the object is gone, the EK hash differs and
-`virsh domuuid` is unchanged and `virsh list --all` shows the VM throughout; with `keep_tpm: true` the object stays.
-`templates-reset-uefi.json` still passes.
+reset; a VM named `tpl` deleting no copies. Test bed `reset-vars-tpm.json`: a VM from `t-capture` carries its own
+variable C made after creation; `reset_vm` removes C and keeps the template's marker; the VM boots Secure Boot as
+before. With the gate passing: a VM with `tpm` has an object made, and after `reset_vm` the object is gone, the EK hash
+differs and `virsh domuuid` is unchanged and `virsh list --all` shows the VM throughout; with `keep_tpm: true` the
+object stays. `templates-reset-uefi.json` still passes.
 
 **Leaves out.** An EK certificate and a reset of a TPM VM made before this change beyond its message.
 
@@ -1000,18 +1001,18 @@ the gate passing: a VM with `tpm` has an object made, and after `reset_vm` the o
 repository rules on docs.
 
 **Changes.** `docs/reference/vm-management.md` and `docs/how-to/create-a-template-by-hand.md` cover agent-made
-templates, `template_create`, the import and seal flows, `template_delete`, `extra_isos`, `disk_image`, `disk_bus`,
+templates, `template_create`, the import and capture flows, `template_delete`, `extra_isos`, `disk_image`, `disk_bus`,
 `secure_boot` modes, `hibernate`, snapshots with variables, journals and `abandon`, and `reset_vm`'s `keep_tpm`;
 `docs/how-to/agent-test-vms.md` gains the switch and the caps; `docs/reference/tools.md` lists the tools;
 the reference pages gain the risks that apply; a "Host setup for a TPM" section in `docs/reference/vm-management.md`
 documents `swtpm-tools` and the AppArmor rule with its path; `config.example.toml` holds every key;
 `docs/reference/file-transfer.md` mentions the import's use of share directories. The README's Terms entry for template
-says that an agent can also register one, by sealing a VM or importing an image, and its tool table gains the new tools;
-the wording of that Terms entry is for the plan review. The design takes every detail the build settled differently (the
-reserved VM name `tpl` is already in its Names text and invariants), marks its open question answered by unit 1, and
-changes `AGENTS.md` for the guardrails, as unit 9 did. `CHANGELOG.md` is complete, including the notes the design asks
-for (rollback past this change is unsupported for VMs from a sealed template) and the new `secure_boot_mode` field of
-`describe_vm`.
+says that an agent can also register one, by capturing a VM or importing an image, and its tool table gains the new
+tools; the wording of that Terms entry is for the plan review. The design takes every detail the build settled
+differently (the reserved VM name `tpl` is already in its Names text and invariants), marks its open question answered
+by unit 1, and changes `AGENTS.md` for the guardrails, as unit 9 did. `CHANGELOG.md` is complete, including the notes
+the design asks for (rollback past this change is unsupported for VMs from a captured template) and the new
+`secure_boot_mode` field of `describe_vm`.
 
 **Verification.** `rg` finds no stale statement that a template is only a config entry; every tool in
 `docs/reference/tools.md` exists and every new tool is listed; `config.example.toml` parses;
@@ -1025,27 +1026,27 @@ import an image and boot it in three modes.
 **Result.** The outcome is shown against the design on the test bed, the reviews close, and the roadmap records it.
 Design: Checks; Risks 03, 09, 10.
 
-**Changes.** The checks below, a research note `docs/research/<date>-windows-sealed-template.md` for the Windows run and
-the cloudbase-init probe, and the roadmap edit.
+**Changes.** The checks below, a research note `docs/research/<date>-windows-captured-template.md` for the Windows run
+and the cloudbase-init probe, and the roadmap edit.
 
 **Verification.** In order:
 
 1. **Waiting TPM cases.** With the TPM gate passing, run `templates-tpm.json`, `tpm-state.json`, the TPM parts of
    `snapshot-vars.json`, `snapshot-revert-vars.json` and `reset-vars-tpm.json`, and the third boot of the imported
    image, UEFI in setup mode with a TPM, where `sbctl status` reports setup mode.
-2. **Windows sealed template.** Install a Windows 11 VM fresh through `create_vm` as `tests/testbed/guests.md` describes
-   for `t-win11net`, with a TPM, every update applied, and a PowerShell check that the firmware database holds the
-   Windows UEFI CA 2023 certificate. Shut it down, seal it, and make a VM from the template with Secure Boot on. Start
-   it before and after `reset_vm` and read the same certificate. `t-win11` cannot be sealed: its variables are not in
-   the pool.
-3. **cloudbase-init, time-boxed.** On the Windows VM before sealing, install cloudbase-init with the NoCloud
-   configuration, seal with `seed = "nocloud"`, and look for the hostname from the seed in the new VM. Record the
+2. **Windows captured template.** Install a Windows 11 VM fresh through `create_vm` as `tests/testbed/guests.md`
+   describes for `t-win11net`, with a TPM, every update applied, and a PowerShell check that the firmware database holds
+   the Windows UEFI CA 2023 certificate. Shut it down, capture it, and make a VM from the template with Secure Boot on.
+   Start it before and after `reset_vm` and read the same certificate. `t-win11` cannot be captured: its variables are
+   not in the pool.
+3. **cloudbase-init, time-boxed.** On the Windows VM before capturing, install cloudbase-init with the NoCloud
+   configuration, capture with `seed = "nocloud"`, and look for the hostname from the seed in the new VM. Record the
    result. A failure or a skip is design risk 09 and stays unverified in the exceptions below.
 4. **The design's check list.** `run-all.sh` passes in full, twice, and these remain proven by the units named:
-   `delete_vm` and expiry remove `<vm>.vars` and `<vm>.tpm` (6, 7); a seal gives a standalone qcow2 (19); the raw sparse
-   import (15); every refusal in the design's list (14, 15, 16, 17, 19, 20); a start without the rule is refused naming
-   it (7); and expiry with no config template: in `config-agent-templates.toml`, a VM with `lifetime_minutes` 1 from an
-   imported template is deleted by the sweep within 130 s, which is shown here.
+   `delete_vm` and expiry remove `<vm>.vars` and `<vm>.tpm` (6, 7); a capture gives a standalone qcow2 (19); the raw
+   sparse import (15); every refusal in the design's list (14, 15, 16, 17, 19, 20); a start without the rule is refused
+   naming it (7); and expiry with no config template: in `config-agent-templates.toml`, a VM with `lifetime_minutes` 1
+   from an imported template is deleted by the sweep within 130 s, which is shown here.
 5. **Gate.** The build gate and `cargo +1.94 test --locked` pass at the last commit, and CI passes once the branch is
    pushed.
 6. **Reviews.** A `code-reviewer` pass over the whole run, and a separate `conformance-review` against
@@ -1066,8 +1067,8 @@ Each exception names the check, why it cannot run here, and the evidence that st
   host where the gate fails, unit tests cover the rest, and unit 26 runs the cases once the gate passes.
 - **The refusal case once the gate passes.** The refusal only occurs without the rule. Unit 7's tests of the error
   mapping stand in.
-- **A seal that outlasts 24 hours under another account.** The test bed has no second account. Unit 9's liveness tests
-  at 23 and 25 hours stand in.
+- **A capture that outlasts 24 hours under another account.** The test bed has no second account. Unit 9's liveness
+  tests at 23 and 25 hours stand in.
 - **A changed firmware hash on a real host.** An `ovmf` upgrade cannot be forced. Unit 21's unit test of the warning
   stands in.
 - **A disk outside every pool that backs onto a template.** The backing check sees only pool volumes (design risk 8).
@@ -1082,7 +1083,7 @@ Each exception names the check, why it cannot run here, and the evidence that st
 | Summary; the two needs | 26 (Windows, three boot modes) |
 | Decisions: record location, switch and caps | 10, 13, 16 |
 | Decisions: deleting templates | 17 |
-| Decisions: which VMs can be sealed; what a seal copies; background | 18, 19, 20 |
+| Decisions: which VMs can be captured; what a capture copies; background | 18, 19, 20 |
 | Decisions: host device passthrough | none (its own roadmap item) |
 | Decisions: tying a template to its firmware build | 8, 21 |
 | Decisions: where VM variables live, and snapshots | 6, 22, 23 |
@@ -1094,7 +1095,7 @@ Each exception names the check, why it cannot run here, and the evidence that st
 | Behaviour: The record | 13, 19 |
 | Behaviour: Finding templates; Gating | 10, 13, 16, 17 |
 | Behaviour: Free space | 14, 16, 18 |
-| Behaviour: Sealing a VM | 9, 18, 19, 20 |
+| Behaviour: Capturing a VM | 9, 18, 19, 20 |
 | Behaviour: Importing an image | 14, 15, 16 |
 | Behaviour: Firmware in a VM's definition | 1, 6, 8, 21, 24 |
 | Behaviour: Creating VMs | 3, 4, 5, 11, 15, 21 |
@@ -1102,7 +1103,7 @@ Each exception names the check, why it cannot run here, and the evidence that st
 | Behaviour: TPM state | 7, 24 |
 | Behaviour: Hibernation | 5, 11 |
 | Behaviour: Deleting templates | 17 |
-| Invariants | 2 (names), 9 (live seal, guardrails), 14 (images), 17 (deletion), 7 (TPM), 21 (usable) |
+| Invariants | 2 (names), 9 (live capture, guardrails), 14 (images), 17 (deletion), 7 (TPM), 21 (usable) |
 | Risks 01 to 12 | 6, 8, 13, 17, 20, 26, and the exceptions table |
 | Open question: autoselection | 1, 21 |
 | Checks | See the list in unit 26 and the verification of the units named there |
@@ -1132,7 +1133,7 @@ The run's goal:
 | 6 UEFI variables in the pool | `d41d126` | Gate green, 481 tests; `uefi-vars` cases pass: `<nvram>` at `POOL/t-uv.vars`, a guest variable survives a restart, `delete_vm` removes the file, a leftover refuses the create; `firmware-secure-boot`, `hibernate` and the UEFI reset cases rerun green | `code-reviewer` (Sonnet): approve, no blocking finding; the leftover check's refresh error is ignored, hardened in unit 7 |
 | 7 TPM state in the pool | `bcd9bab`, `9b7c5f8`, `89f81ea`, `cb35951` | Gate green, 516 tests; `tpm-gate.sh` passes on this host; `tpm` and `uefi-vars` cases pass, `tpm-refused` skips because the gate passes (checked once by simulating a root-owned state file); a guest given the pool volume sees a TPM 2.0 | `code-reviewer` (Sonnet): approve; its should-fix (undefine deleted a TPM file outside the pool) and four nits fixed in `89f81ea` and `cb35951` |
 | 8 Firmware record in the owner element | `6132091`, `d630fa2`, `f614bb8`, `15549f3`, `e7824ba` | Gate green, 532 tests; the first start records `firmware_code` and a `firmware_sha256` equal to `sha256sum` of the code file; `uefi-vars`, `hibernate`, `templates-reset-uefi` and `tpm` pass (18 passed, `tpm-refused` skipped), including a reset of a running recorded VM that keeps its record | `code-reviewer` (Sonnet): request changes; the blocking finding (a reset of a running VM dropped the record) and the should-fix findings (no `can_manage` check, a stale redefine) fixed in `d630fa2`, `f614bb8`, `15549f3` |
-| 9 Seal mark, seal lock and refusals | `498fb23`, `bb793d8`, `91c91d7`, `68fc45f`, `2d6bd46` | Gate green, 576 tests; a hand-written live mark refused every changing call and the expiry sweep and left the definition unchanged, a stale mark was cleared, an unreadable one refused; `manage-lock` passes, and the capped cases pass with `max_vms` raised in scratch copies, because the kept owned VMs `t-win11net` and `cachyos-gnome` fill the cap (follow-up 38) | `code-reviewer` (Sonnet, not Opus, under the safeguard rule): no deadlock or coverage hole; its should-fix findings (start and stop of unowned VMs took the lock, expiry counted a deleted VM as failed) and two nits fixed in `bb793d8`, `91c91d7`, `68fc45f` |
+| 9 Capture mark, capture lock and refusals | `498fb23`, `bb793d8`, `91c91d7`, `68fc45f`, `2d6bd46` | Gate green, 576 tests; a hand-written live mark refused every changing call and the expiry sweep and left the definition unchanged, a stale mark was cleared, an unreadable one refused; `manage-lock` passes, and the capped cases pass with `max_vms` raised in scratch copies, because the kept owned VMs `t-win11net` and `cachyos-gnome` fill the cap (follow-up 38) | `code-reviewer` (Sonnet, not Opus, under the safeguard rule): no deadlock or coverage hole; its should-fix findings (start and stop of unowned VMs took the lock, expiry counted a deleted VM as failed) and two nits fixed in `bb793d8`, `91c91d7`, `68fc45f` |
 | 10 Resolver and `agent_templates` |  |  |  |
 | 11 Config templates: hardware |  |  |  |
 | 12 Config templates: seed and raw disks |  |  |  |
@@ -1141,10 +1142,10 @@ The run's goal:
 | 15 Sparse upload, `disk_image`, `disk_bus` |  |  |  |
 | 16 `template_create` imports an image |  |  |  |
 | 17 `template_delete` |  |  |  |
-| 18 Seal checks |  |  |  |
-| 19 Seal in the background |  |  |  |
-| 20 Seal races, stale marks, raw-disk refusal |  |  |  |
-| 21 VMs from a sealed template |  |  |  |
+| 18 Capture checks |  |  |  |
+| 19 Capture in the background |  |  |  |
+| 20 Capture races, stale marks, raw-disk refusal |  |  |  |
+| 21 VMs from a captured template |  |  |  |
 | 22 Snapshots keep variables and TPM state |  |  |  |
 | 23 Snapshot revert with a journal |  |  |  |
 | 24 `reset_vm` returns variables and TPM state |  |  |  |

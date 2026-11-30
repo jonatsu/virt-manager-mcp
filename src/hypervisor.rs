@@ -199,7 +199,7 @@ impl Hypervisor {
     /// powers the VM off immediately with `force`. Waits up to `wait` for it to stop.
     /// Returns whether the VM is off.
     pub fn stop(&self, name: &str, force: bool, wait: Duration) -> Result<bool> {
-        // The management lock covers the seal check and the shutdown or destroy call, and is let go before the wait,
+        // The management lock covers the capture check and the shutdown or destroy call, and is let go before the wait,
         // so a guest slow to shut down does not hold up every other management call. `power_domain` also reaches
         // VMs in `power_vms` that the server does not manage; they carry no mark and take no lock.
         let manage::Changing { dom, guard } =

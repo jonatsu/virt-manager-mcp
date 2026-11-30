@@ -17,6 +17,9 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Changed
 
+- Making a template from a VM is now called capturing it. The mark a capture leaves in a VM's owner element is the
+  `capturing` attribute, where 0.5.1 read `sealing`, and the refusals name a capture instead of a seal. 0.5.1 wrote
+  no such mark, so no VM carries the old one.
 - The example instruction files moved to `examples/global-CLAUDE.md` and `examples/global-AGENTS.md`.
 - The documentation pages moved into `docs/how-to/` and `docs/reference/`. `docs/limitations.md` is gone: its notes
   moved to the pages that own each subject, including the new `docs/reference/console-and-waits.md` and

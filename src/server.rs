@@ -1244,9 +1244,9 @@ impl VirtServer {
             // power_domain refuses a VM the server may not power before any expectation is recorded, so a refused
             // call claims none of the guest's own events.
             let dom = s.hv.power_domain(&p.vm)?;
-            // A VM under a live seal is refused before any expectation is recorded; `stop` checks again under the
+            // A VM under a live capture is refused before any expectation is recorded; `stop` checks again under the
             // management lock.
-            manage::check_sealing(&dom)?;
+            manage::check_capturing(&dom)?;
             let uuid = dom.get_uuid_string()?;
             let vm = VmId {
                 uuid: &uuid,

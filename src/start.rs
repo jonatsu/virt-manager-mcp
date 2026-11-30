@@ -193,7 +193,7 @@ struct LibvirtBoot<'a> {
 
 impl Boot for LibvirtBoot<'_> {
     fn start_paused(&self, flags: u32) -> Result<()> {
-        // The lock covers the seal check, the memory check and libvirt's create call, not the rest of the boot. A VM
+        // The lock covers the capture check, the memory check and libvirt's create call, not the rest of the boot. A VM
         // without an owner element takes no lock here, and `start_guard` takes none for it either.
         let changing = manage::lock_for_change(
             self.hv,
@@ -293,8 +293,8 @@ impl State {
     ///
     /// Fails as `boot` does, or while the VM is already starting.
     pub fn boot(&self, dom: &Domain, name: &str, flags: u32, tool: &'static str) -> Result<String> {
-        // The first refusal of a VM under a live seal; `start_paused` checks again under the lock.
-        manage::check_sealing(dom)?;
+        // The first refusal of a VM under a live capture; `start_paused` checks again under the lock.
+        manage::check_capturing(dom)?;
         let uuid = dom.get_uuid_string()?;
         let _guard = self.starting.claim(&uuid, name)?;
         self.boot_claimed(dom, &uuid, name, flags, tool)
@@ -364,7 +364,7 @@ impl State {
         let target = manage::snapshot_target(&self.hv, name, snapshot)?;
         let uuid = target.dom.get_uuid_string()?;
         let _guard = self.starting.claim(&uuid, name)?;
-        // The one take of the management lock for the whole revert: a VM under a live seal is refused here, before
+        // The one take of the management lock for the whole revert: a VM under a live capture is refused here, before
         // the console session ends. A revert to a running snapshot hands the guard to its start.
         let manage::Changing { guard: held, .. } = manage::lock_for_change(
             &self.hv,
@@ -433,7 +433,7 @@ impl State {
     pub fn start_vm(&self, name: &str) -> Result<String> {
         let dom = self.hv.power_domain(name)?;
         // Without the lock, so a resume or a wake, which take none, are refused too; a boot checks again under it.
-        manage::check_sealing(&dom)?;
+        manage::check_capturing(&dom)?;
         let uuid = dom.get_uuid_string()?;
         // Held for the whole start, so a second start cannot resume the guest before its console opens.
         let _guard = self.starting.claim(&uuid, name)?;
