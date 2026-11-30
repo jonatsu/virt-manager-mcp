@@ -738,7 +738,9 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
         &request.name,
         hv.image_reservations.import_bytes(),
     )?;
-    let reservation = hv.image_reservations.reserve_import(reserve, facts.free)?;
+    let reservation = hv
+        .image_reservations
+        .reserve_import(&request.name, reserve, facts.free)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let record = building_record(&request, &id, now_epoch());
     let written = hv.with_conn(|conn| {
@@ -1089,7 +1091,9 @@ mod tests {
         let reservations = image::Reservations::default();
         // The first import passes and holds its reservation, which no allocation on disk shows yet.
         plan_import(&config, &pool, big, "t-first", reservations.import_bytes()).unwrap();
-        let first = reservations.reserve_import(60 * GIB, 500 * GIB).unwrap();
+        let first = reservations
+            .reserve_import("t-first", 60 * GIB, 500 * GIB)
+            .unwrap();
         // The second would take the templates to 120 GiB of the 100.
         let err =
             plan_import(&config, &pool, big, "t-second", reservations.import_bytes()).unwrap_err();

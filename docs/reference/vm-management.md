@@ -295,7 +295,8 @@ can be made from the template while the call checks and deletes. It then refuses
   reply gives the count, and the server log names the volumes. Delete the VMs made from the template first.
 - A volume of an active pool cannot be read, so the server cannot tell whether it backs onto the template. The reply
   names the volume and why.
-- The record does not say `ready`, and this server's transfer for the template's import still runs. Wait for it with
+- The record does not say `ready`, and an import of the template is under way in this server: its transfer runs, or the
+  `template_create` call that started it holds the name and has not started the transfer yet. Wait for it with
   `wait_for` and a lone `transfer_done` condition. Once no import runs, the same call deletes a template whose record
   says `building` or does not parse, and a template with no disk volume at all.
 - The pool has no record `tpl@<name>.meta` for the name. Volumes that carry a template's name but have no record are no

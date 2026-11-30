@@ -20,6 +20,7 @@ use super::{disk_pool, lock_for_create};
 use crate::capture::{HostProbe, LockProbe};
 use crate::config::{Config, is_hostname};
 use crate::hypervisor::{self, Hypervisor};
+use crate::image::Reservations;
 use crate::record::{self, PoolStore, Record, RecordStore, State};
 use crate::volnames;
 
@@ -232,6 +233,17 @@ fn check_backing(pool: &dyn DeletePool, name: &str, disks: &[&String]) -> Result
         );
     }
     Ok(())
+}
+
+/// Whether an import of template `name` is under way in this process: its transfer runs, or its hold on the name exists.
+/// The hold is taken under the manage lock before the record is written and lasts until the import ends, so it also
+/// covers the time before the transfer exists.
+fn import_under_way(
+    reservations: &Reservations,
+    running: &dyn Fn(&str) -> bool,
+    name: &str,
+) -> bool {
+    running(name) || reservations.imports_template(name)
 }
 
 /// Deletes template `name` from the pool behind `pool`.
@@ -468,7 +480,13 @@ pub fn delete_template(
             pool: &pool,
             store: PoolStore { conn, pool: &pool },
         };
-        run_delete(&backend, config, name, import_running, &HostProbe)
+        run_delete(
+            &backend,
+            config,
+            name,
+            &|n| import_under_way(&hv.image_reservations, import_running, n),
+            &HostProbe,
+        )
     })
 }
 
@@ -988,6 +1006,33 @@ mod tests {
         // Both free: the build is over or dead, and the template goes.
         run_delete(&fake, &config(), "t-x", &nothing_runs, &Probe::free()).unwrap();
         assert_eq!(fake.deleted(), ["tpl@t-x.qcow2", "tpl@t-x.meta"]);
+    }
+
+    #[test]
+    fn a_hold_on_the_name_refuses_a_building_record_before_any_transfer_exists() {
+        let fake = Fake::with(&["tpl@t-x.meta"])
+            .record_reads("tpl@t-x.meta", vec![bytes(State::Building, "id-1")]);
+        let reservations = Reservations::default();
+        let hold = reservations
+            .reserve_import("t-x", 1 << 20, 1 << 30)
+            .unwrap();
+        // No transfer entry runs: only the hold stands for the import.
+        let under_way = |n: &str| import_under_way(&reservations, &nothing_runs, n);
+        let err = format!(
+            "{:#}",
+            run_delete(&fake, &config(), "t-x", &under_way, &Probe::free()).unwrap_err()
+        );
+        assert!(err.contains("being imported"), "{err}");
+        assert!(fake.deleted().is_empty());
+        // Another template's hold does not count, and the transfer's own entry still does.
+        let other = Reservations::default();
+        let _other = other.reserve_import("t-y", 1 << 20, 1 << 30).unwrap();
+        assert!(!import_under_way(&other, &nothing_runs, "t-x"));
+        assert!(import_under_way(&other, &|n| n == "t-x", "t-x"));
+        // Once the import ends and the hold drops, the same call deletes the template.
+        drop(hold);
+        run_delete(&fake, &config(), "t-x", &under_way, &Probe::free()).unwrap();
+        assert_eq!(fake.deleted(), ["tpl@t-x.meta"]);
     }
 
     #[test]

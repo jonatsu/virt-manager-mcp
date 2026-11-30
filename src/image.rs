@@ -707,12 +707,12 @@ struct ReservationState {
 }
 
 /// What a reservation is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     /// A copy that becomes a VM.
     VmCopy,
-    /// An import that becomes a template.
-    Import,
+    /// An import that becomes the template of this name.
+    Import(String),
 }
 
 #[derive(Debug)]
@@ -722,9 +722,10 @@ struct Held {
     budget: u64,
     /// Whether the copy becomes a VM and so takes one of `manage.max_vms`.
     vm: bool,
-    /// Whether the copy becomes an agent-made template, whose bytes `manage.max_template_gib` counts once they are on
-    /// disk and, until then, through this reservation.
-    template: bool,
+    /// The name of the agent-made template the copy becomes, whose bytes `manage.max_template_gib` counts once they
+    /// are on disk and, until then, through this reservation. The reservation also holds the name against a
+    /// `template_delete`.
+    template: Option<String>,
 }
 
 impl ReservationState {
@@ -753,7 +754,10 @@ impl ReservationState {
             id,
             budget,
             vm: kind == Kind::VmCopy,
-            template: kind == Kind::Import,
+            template: match kind {
+                Kind::Import(name) => Some(name),
+                Kind::VmCopy => None,
+            },
         });
         Ok(id)
     }
@@ -789,13 +793,16 @@ impl Reservations {
     }
 
     /// Reserves `budget` bytes of the `free` bytes for a copy that is no VM, such as the import of a template, and
-    /// holds the reservation until the guard drops. It takes no VM slot.
+    /// holds the reservation until the guard drops. It takes no VM slot. The reservation also holds the template's
+    /// `name`, which `imports_template` reports until the guard drops.
     ///
     /// # Errors
     ///
     /// Fails when the reservations in flight and `budget` together pass `free`.
-    pub fn reserve_import(&self, budget: u64, free: u64) -> Result<ImageReservation> {
-        let id = self.lock().add(budget, free, Kind::Import)?;
+    pub fn reserve_import(&self, name: &str, budget: u64, free: u64) -> Result<ImageReservation> {
+        let id = self
+            .lock()
+            .add(budget, free, Kind::Import(name.to_string()))?;
         Ok(self.guard(id))
     }
 
@@ -811,8 +818,16 @@ impl Reservations {
         self.lock()
             .held
             .iter()
-            .filter(|held| held.template)
+            .filter(|held| held.template.is_some())
             .fold(0u64, |sum, held| sum.saturating_add(held.budget))
+    }
+
+    /// Whether an import of template `name` is in flight.
+    pub fn imports_template(&self, name: &str) -> bool {
+        self.lock()
+            .held
+            .iter()
+            .any(|held| held.template.as_deref() == Some(name))
     }
 
     /// How many reservations are in flight.
@@ -2181,7 +2196,7 @@ mod tests {
     fn a_space_reservation_shares_the_free_space_but_is_no_vm_slot() {
         let reservations = Reservations::default();
         let seen = std::cell::RefCell::new(Vec::new());
-        let import = reservations.reserve_import(6 * GIB, FREE).unwrap();
+        let import = reservations.reserve_import("t-x", 6 * GIB, FREE).unwrap();
         // The import is in flight, yet the room check of a VM copy sees no copy that counts toward `max_vms`.
         let copy = reservations
             .reserve(3 * GIB, FREE, |n| {
@@ -2197,7 +2212,9 @@ mod tests {
         assert!(err.to_string().contains("1 VMs are the limit"), "{err:#}");
         // The space is shared: 6 and 3 GiB are held, so another 2 GiB does not fit, whoever asks.
         for refused in [
-            reservations.reserve_import(2 * GIB, FREE).unwrap_err(),
+            reservations
+                .reserve_import("t-x", 2 * GIB, FREE)
+                .unwrap_err(),
             reservations.reserve(2 * GIB, FREE, |_| Ok(())).unwrap_err(),
         ] {
             let msg = format!("{refused:#}");
@@ -2208,7 +2225,7 @@ mod tests {
         }
         assert_eq!(reservations.in_flight(), 2);
         // A space reservation made while VM copies run is refused the same way, and fits when it is exact.
-        let exact = reservations.reserve_import(GIB, FREE).unwrap();
+        let exact = reservations.reserve_import("t-x", GIB, FREE).unwrap();
         drop((import, copy, exact));
         assert_eq!(reservations.in_flight(), 0);
     }
@@ -2217,8 +2234,8 @@ mod tests {
     fn the_import_bytes_in_flight_count_imports_only_and_end_with_their_reservations() {
         let reservations = Reservations::default();
         assert_eq!(reservations.import_bytes(), 0);
-        let first = reservations.reserve_import(3 * GIB, FREE).unwrap();
-        let second = reservations.reserve_import(2 * GIB, FREE).unwrap();
+        let first = reservations.reserve_import("t-x", 3 * GIB, FREE).unwrap();
+        let second = reservations.reserve_import("t-x", 2 * GIB, FREE).unwrap();
         // A copy that becomes a VM holds space too, but it is no template and counts toward no template cap.
         let copy = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
         assert_eq!(reservations.import_bytes(), 5 * GIB);
@@ -2227,21 +2244,44 @@ mod tests {
         drop((second, copy));
         assert_eq!(reservations.import_bytes(), 0);
         // A refused import holds nothing.
-        let held = reservations.reserve_import(9 * GIB, FREE).unwrap();
-        assert!(reservations.reserve_import(2 * GIB, FREE).is_err());
+        let held = reservations.reserve_import("t-x", 9 * GIB, FREE).unwrap();
+        assert!(reservations.reserve_import("t-x", 2 * GIB, FREE).is_err());
         assert_eq!(reservations.import_bytes(), 9 * GIB);
         drop(held);
     }
 
     #[test]
+    fn an_import_holds_its_template_name_until_its_reservation_drops() {
+        let reservations = Reservations::default();
+        assert!(!reservations.imports_template("t-a"));
+        let a = reservations.reserve_import("t-a", GIB, FREE).unwrap();
+        let b = reservations.reserve_import("t-b", GIB, FREE).unwrap();
+        assert!(reservations.imports_template("t-a") && reservations.imports_template("t-b"));
+        // Only the exact name counts, and a copy that becomes a VM holds no template name.
+        let copy = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
+        for other in ["t-", "t-ab", "", "T-A", "vm"] {
+            assert!(!reservations.imports_template(other), "{other:?}");
+        }
+        drop(a);
+        assert!(!reservations.imports_template("t-a") && reservations.imports_template("t-b"));
+        // A refused import holds no name.
+        let big = reservations.reserve_import("t-c", FREE, FREE);
+        assert!(big.is_err() && !reservations.imports_template("t-c"));
+        // The guard carries the name to the thread that ends the import.
+        std::thread::spawn(move || drop(b)).join().unwrap();
+        assert!(!reservations.imports_template("t-b"));
+        drop(copy);
+    }
+
+    #[test]
     fn a_reservation_moves_to_another_thread_and_frees_its_bytes_there() {
         let reservations = Reservations::default();
-        let held = reservations.reserve_import(9 * GIB, FREE).unwrap();
-        assert!(reservations.reserve_import(2 * GIB, FREE).is_err());
+        let held = reservations.reserve_import("t-x", 9 * GIB, FREE).unwrap();
+        assert!(reservations.reserve_import("t-x", 2 * GIB, FREE).is_err());
         // A transfer thread owns its reservation, so it cannot borrow the record.
         std::thread::spawn(move || drop(held)).join().unwrap();
         assert_eq!(reservations.in_flight(), 0);
-        reservations.reserve_import(2 * GIB, FREE).unwrap();
+        reservations.reserve_import("t-x", 2 * GIB, FREE).unwrap();
     }
 
     const VOLUME: &str = "<volume type='file'><name>vm.img</name><capacity unit='bytes'>4294967296</capacity>\
