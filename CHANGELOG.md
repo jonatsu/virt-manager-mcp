@@ -44,7 +44,7 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Changed
 
-- `list_templates` returns an object, `{"templates": [...], "incomplete": [...]}`, where it returned a list of
+- Breaking: `list_templates` returns an object, `{"templates": [...], "incomplete": [...]}`, where it returned a list of
   templates. Read the templates from its `templates` key.
 - Breaking: a Windows config template now has `seed = "none"` by default, so a VM made from it gets no seed disk. Set
   `seed = "nocloud"` to keep the old behaviour, which is the cloudbase-init opt-in. A template with `user_data` and

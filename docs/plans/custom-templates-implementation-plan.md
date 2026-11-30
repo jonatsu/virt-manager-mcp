@@ -1143,6 +1143,10 @@ Judgement calls and parked questions:
 - Unit 12: the `user_data` refusal also covers the Windows default of `seed = "none"`, so a Windows template with
   `user_data` and no `seed` stops the server at start instead of dropping the data. The CHANGELOG marks the Windows
   default as breaking. Undo: refuse only an explicit `seed = "none"`.
+- Unit 13: `list_templates` returns `{"templates": [...], "incomplete": [...]}`, marked breaking, so the incomplete list
+  has a place. A template with both a `.qcow2` and an `.img` volume is incomplete. Until unit 21, a captured UEFI
+  template would start a VM with fresh variables; release C ships units 16 to 21 together, so no release carries that
+  gap. Undo: revert `0d08417`.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1158,7 +1162,7 @@ Judgement calls and parked questions:
 | 10 Resolver and `agent_templates` | `3b91929` | Gate green, 592 tests, also on Rust 1.94; `templates-create`, `templates-reset`, `templates-reset-missing`, `agent-templates-gating` and `agent-templates-gating-config` pass | Self-review by the main session; the worker wrote the tests first |
 | 11 Config templates: hardware | `ba8723e`, `b754312` | Gate green, 604 tests, also on Rust 1.94; `templates-hardware`, `hibernate` with its template part, `tpm`, `templates-tpm`, `templates-create`, `templates-reset` and `uefi-vars` pass; `tpm-refused` skips because the gate passes | Self-review by the main session; tests were written beside the code, not first |
 | 12 Config templates: seed and raw disks | `3ca964d`, `c75e468` | Gate green, 610 tests, also on Rust 1.94; tests written first; `templates-seed-raw` (a raw template and one without a seed disk, each reset), `templates-create`, `templates-hardware` and the reset cases pass | Self-review by the main session |
-| 13 Template records and the pool resolver |  |  |  |
+| 13 Template records and the pool resolver | `0d08417`, `0a34aac` | Gate green, 626 tests, also on Rust 1.94; record tests written first against a fake store; `agent-templates-gating` lists `tpl@t-broken.meta` as incomplete, and hand-made ready, building and missing-`.vars` records listed as expected on the pool | Code review pending |
 | 14 Image source checks |  |  |  |
 | 15 Sparse upload, `disk_image`, `disk_bus` |  |  |  |
 | 16 `template_create` imports an image |  |  |  |
