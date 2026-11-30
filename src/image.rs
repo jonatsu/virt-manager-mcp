@@ -12,11 +12,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Mode, OFlags};
-use virt::connect::Connect;
-use virt::storage_pool::StoragePool;
 
-use crate::config::{Config, Manage};
-use crate::hypervisor::pool_target;
+use crate::config::Config;
+use crate::hypervisor::resolve_existing;
 
 /// The bytes `read_head` returns at most; a qcow2 header and its extensions fit the first cluster, 64 KiB by default.
 pub const HEAD_LEN: usize = 64 * 1024;
@@ -60,17 +58,119 @@ const COMPRESSED: [&str; 5] = [".zst", ".gz", ".xz", ".bz2", ".zip"];
 /// The magic a qcow2 file starts with.
 const QCOW2_MAGIC: [u8; 4] = *b"QFI\xfb";
 
+/// A format that is neither raw nor qcow2, told by its first bytes.
+struct Foreign {
+    name: &'static str,
+    /// Where the signature starts.
+    at: usize,
+    signature: &'static [u8],
+    compressed: bool,
+}
+
+/// Signatures of formats a raw check would otherwise accept. QEMU's probes give the image formats: `block/vmdk.c`
+/// (`KDMV`, `COWD` and a `#` descriptor file), `block/qed.h` (`QED_MAGIC`, the bytes `QED\0`), `block/vhdx.c`
+/// (`vhdxfile`), `block/vpc.c` (`conectix`, which a dynamic VHD repeats at offset 0) and `block/vdi.c`
+/// (`VDI_SIGNATURE`, little endian, after the 64-byte text). `crypto/block-luks-priv.h` gives LUKS. The compressed
+/// formats follow RFC 1952 (gzip), RFC 8878 (zstd, magic 0xFD2FB528 little endian), the xz file format specification
+/// and the bzip2 `BZh` stream header.
+const FOREIGN: [Foreign; 12] = [
+    Foreign {
+        name: "VMDK",
+        at: 0,
+        signature: b"KDMV",
+        compressed: false,
+    },
+    Foreign {
+        name: "VMDK",
+        at: 0,
+        signature: b"COWD",
+        compressed: false,
+    },
+    Foreign {
+        name: "VMDK",
+        at: 0,
+        signature: b"# Disk DescriptorFile",
+        compressed: false,
+    },
+    Foreign {
+        name: "QED",
+        at: 0,
+        signature: b"QED\0",
+        compressed: false,
+    },
+    Foreign {
+        name: "VHDX",
+        at: 0,
+        signature: b"vhdxfile",
+        compressed: false,
+    },
+    Foreign {
+        name: "VHD",
+        at: 0,
+        signature: b"conectix",
+        compressed: false,
+    },
+    Foreign {
+        name: "VDI",
+        at: 64,
+        signature: &[0x7f, 0x10, 0xda, 0xbe],
+        compressed: false,
+    },
+    Foreign {
+        name: "LUKS",
+        at: 0,
+        signature: b"LUKS\xba\xbe",
+        compressed: false,
+    },
+    Foreign {
+        name: "gzip",
+        at: 0,
+        signature: &[0x1f, 0x8b],
+        compressed: true,
+    },
+    Foreign {
+        name: "zstd",
+        at: 0,
+        signature: &[0x28, 0xb5, 0x2f, 0xfd],
+        compressed: true,
+    },
+    Foreign {
+        name: "xz",
+        at: 0,
+        signature: &[0xfd, b'7', b'z', b'X', b'Z', 0],
+        compressed: true,
+    },
+    Foreign {
+        name: "bzip2",
+        at: 0,
+        signature: b"BZh",
+        compressed: true,
+    },
+];
+
+fn foreign_format(head: &[u8]) -> Option<&'static Foreign> {
+    FOREIGN
+        .iter()
+        .find(|f| head.get(f.at..f.at + f.signature.len()) == Some(f.signature))
+}
+
 /// The header extension that names an external data file.
 const EXT_DATA_FILE: u32 = 0x4441_5441;
 
 /// The incompatible-feature bit that says the image keeps its data in an external file.
 const INCOMPAT_DATA_FILE: u64 = 1 << 2;
 
+/// The incompatible-feature bits the qcow2 specification defines: dirty, corrupt, external data file, compression
+/// type and extended L2 entries. A higher bit is a feature this check cannot judge.
+const INCOMPAT_KNOWN: u64 = 0b1_1111;
+
 /// Opens the image file `path` names, checks it and reads its first bytes.
 ///
 /// `path` must resolve, through `Config::share_file`, to a regular file inside `host_share_dirs` and outside every
-/// directory in `pool_dirs`, which the caller resolves. The open refuses a final symlink, and the open file's own path
-/// must satisfy the same rules, so a path swapped after the first check is refused. `forced_raw` treats the file as
+/// directory in `pool_dirs`. The caller passes the target of every storage pool, such as `Hypervisor::pool_targets`
+/// lists, and this function resolves each entry again, so a pool behind a symlink or written with `..` still counts.
+/// The open refuses a final symlink, and the open file's own path must satisfy the same rules, so a path swapped after
+/// the first check is refused. `forced_raw` treats the file as
 /// raw and refuses one that starts with the qcow2 magic.
 ///
 /// # Errors
@@ -85,11 +185,12 @@ pub fn open_source(
     forced_raw: bool,
 ) -> Result<Source> {
     refuse_compressed(Path::new(path))?;
+    let pool_dirs: Vec<PathBuf> = pool_dirs.iter().map(|d| resolve_existing(d)).collect();
     let resolved = config.share_file(path)?;
     refuse_compressed(&resolved)?;
-    refuse_pool(&resolved, pool_dirs)?;
+    refuse_pool(&resolved, &pool_dirs)?;
     let file = open_nofollow(&resolved)?;
-    confirm_location(&file, config, pool_dirs)?;
+    confirm_location(&file, config, &pool_dirs)?;
     let file_len = file
         .metadata()
         .with_context(|| format!("reading the size of {}", resolved.display()))?
@@ -122,8 +223,9 @@ pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
 
 /// Checks the first bytes `head` of an image of `file_len` bytes and returns its format and virtual size.
 ///
-/// Bytes that start with the qcow2 magic are a qcow2 image, and `forced_raw` refuses them. Any other bytes are a raw
-/// image whose size is the file's. A qcow2 image must be version 2 or 3 and must name no backing file, no external
+/// Bytes that start with the qcow2 magic are a qcow2 image, and `forced_raw` refuses them. Bytes that start with the
+/// signature of another image format, an encrypted volume or compressed data are refused, `forced_raw` or not. Any
+/// other bytes are a raw image whose size is the file's. A qcow2 image must be version 2 or 3 and must name no backing file, no external
 /// data file, no encryption and no data-file header extension, and its extension list must parse.
 ///
 /// # Errors
@@ -131,6 +233,18 @@ pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
 /// Fails on each of those refusals, and on an empty file.
 #[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 15"))]
 pub fn check_head(head: &[u8], forced_raw: bool, file_len: u64) -> Result<Checked> {
+    if let Some(found) = foreign_format(head) {
+        if found.compressed {
+            bail!(
+                "the file holds {} compressed data; decompress it first and name the decompressed image",
+                found.name
+            );
+        }
+        bail!(
+            "the file is a {} image, and only raw and qcow2 images are accepted; convert it first",
+            found.name
+        );
+    }
     let qcow2 = head.starts_with(&QCOW2_MAGIC);
     if qcow2 && forced_raw {
         bail!(
@@ -162,28 +276,6 @@ pub fn unprivileged_free_bytes(dir: &Path) -> Result<u64> {
     let stat = rustix::fs::statvfs(dir)
         .with_context(|| format!("reading the free space of {}", dir.display()))?;
     Ok(free_bytes_from(stat.f_bavail, stat.f_frsize))
-}
-
-/// The directory of the pool `m.disk_pool` names, read from the pool's XML target path.
-///
-/// # Errors
-///
-/// Fails when the pool does not exist or has no target directory.
-#[expect(
-    dead_code,
-    reason = "first caller: unit 15; no test has a libvirt connection"
-)]
-pub fn pool_dir(conn: &Connect, m: &Manage) -> Result<PathBuf> {
-    let pool = StoragePool::lookup_by_name(conn, &m.disk_pool)
-        .map_err(|e| anyhow!("storage pool '{}': {}", m.disk_pool, e.message()))?;
-    let xml = pool
-        .get_xml_desc(0)
-        .map_err(|e| anyhow!("storage pool '{}': {}", m.disk_pool, e.message()))?;
-    pool_dir_from_xml(&m.disk_pool, &xml)
-}
-
-fn pool_dir_from_xml(pool: &str, xml: &str) -> Result<PathBuf> {
-    pool_target(xml)?.ok_or_else(|| anyhow!("storage pool '{pool}' has no directory"))
 }
 
 fn free_bytes_from(available_blocks: u64, fragment_size: u64) -> u64 {
@@ -287,11 +379,18 @@ fn check_qcow2(head: &[u8]) -> Result<Checked> {
     }
     let header_len = if version == 3 {
         let len = be32(head, 100)?;
-        if len < 104 || len % 8 != 0 {
+        if len < 104 || !len.is_multiple_of(8) {
             bail!("the qcow2 header length {len} is not valid");
         }
-        if be64(head, 72)? & INCOMPAT_DATA_FILE != 0 {
+        let incompatible = be64(head, 72)?;
+        if incompatible & INCOMPAT_DATA_FILE != 0 {
             bail!("the qcow2 image uses an external data file");
+        }
+        if incompatible & !INCOMPAT_KNOWN != 0 {
+            bail!(
+                "the qcow2 image sets incompatible feature bits {:#x} that this server does not know",
+                incompatible & !INCOMPAT_KNOWN
+            );
         }
         len
     } else {
@@ -311,14 +410,11 @@ fn check_qcow2(head: &[u8]) -> Result<Checked> {
 fn check_extensions(head: &[u8], start: usize, limit: usize) -> Result<()> {
     let mut at = start;
     loop {
-        let (Some(kind_at), Some(len_at)) = (at.checked_add(0), at.checked_add(4)) else {
-            bail!("the qcow2 header extensions are truncated");
-        };
         if at.checked_add(8).is_none_or(|end| end > limit) {
             bail!("the qcow2 header extensions are truncated or have no end");
         }
-        let kind = be32(head, kind_at)?;
-        let len = u64::from(be32(head, len_at)?);
+        let kind = be32(head, at)?;
+        let len = u64::from(be32(head, at + 4)?);
         if kind == 0 {
             return Ok(());
         }
@@ -441,10 +537,62 @@ mod tests {
         let mut h = header(3);
         h[72..80].copy_from_slice(&0b100u64.to_be_bytes());
         assert!(refusal(&h, false, 200_000).contains("external data file"));
-        // The dirty, corrupt and compression bits are not this refusal.
+        // The dirty, corrupt, compression type and extended L2 bits are not this refusal.
         let mut h = header(3);
-        h[72..80].copy_from_slice(&0b1011u64.to_be_bytes());
+        h[72..80].copy_from_slice(&0b1_1011u64.to_be_bytes());
         assert!(check_head(&h, false, 200_000).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_incompatible_feature_bit_is_refused() {
+        for bit in [5u32, 6, 32, 63] {
+            let mut h = header(3);
+            h[72..80].copy_from_slice(&(1u64 << bit).to_be_bytes());
+            let msg = refusal(&h, false, 200_000);
+            assert!(msg.contains("incompatible feature"), "bit {bit}: {msg}");
+        }
+    }
+
+    /// Each signature is the one QEMU probes for: `block/vmdk.c` (`KDMV`, `COWD` and a `#` descriptor), `block/qed.h`
+    /// (`QED_MAGIC`, bytes `QED\0`), `block/vhdx.c` (`vhdxfile`), `block/vpc.c` (`conectix`, which a dynamic VHD
+    /// repeats at offset 0), `block/vdi.c` (`VDI_SIGNATURE` after the 64-byte text, little endian) and
+    /// `crypto/block-luks-priv.h` (`LUKS\xba\xbe`); gzip is RFC 1952, zstd is RFC 8878, xz is its file format
+    /// specification and bzip2 starts with `BZh`.
+    #[test]
+    fn a_signature_of_another_format_is_refused_by_name() {
+        let table: [(&str, usize, &[u8]); 12] = [
+            ("VMDK", 0, b"KDMV"),
+            ("VMDK", 0, b"COWD"),
+            ("VMDK", 0, b"# Disk DescriptorFile\nversion=1\n"),
+            ("QED", 0, b"QED\0"),
+            ("VHDX", 0, b"vhdxfile"),
+            ("VHD", 0, b"conectix"),
+            ("VDI", 64, &[0x7f, 0x10, 0xda, 0xbe]),
+            ("LUKS", 0, b"LUKS\xba\xbe"),
+            ("gzip", 0, &[0x1f, 0x8b, 0x08]),
+            ("zstd", 0, &[0x28, 0xb5, 0x2f, 0xfd]),
+            ("xz", 0, &[0xfd, b'7', b'z', b'X', b'Z', 0]),
+            ("bzip2", 0, b"BZh9"),
+        ];
+        for (name, at, signature) in table {
+            let mut head = vec![0u8; 4096];
+            head[at..at + signature.len()].copy_from_slice(signature);
+            for forced_raw in [false, true] {
+                let msg = refusal(&head, forced_raw, 200_000);
+                assert!(
+                    msg.contains(name),
+                    "{name} (forced raw {forced_raw}): {msg}"
+                );
+                let compressed = ["gzip", "zstd", "xz", "bzip2"].contains(&name);
+                assert_eq!(msg.contains("decompress"), compressed, "{name}: {msg}");
+            }
+        }
+        // The same bytes anywhere else, or a short head, are raw data.
+        let mut head = vec![0u8; 4096];
+        head[512..520].copy_from_slice(b"conectix");
+        head[200..204].copy_from_slice(&[0x7f, 0x10, 0xda, 0xbe]);
+        assert!(check_head(&head, false, 200_000).is_ok());
+        assert!(check_head(&[0x7f, 0x10], false, 200_000).is_ok());
     }
 
     #[test]
@@ -544,17 +692,6 @@ mod tests {
         assert!(free <= stat.f_blocks * stat.f_frsize);
         assert!(free <= stat.f_bfree * stat.f_frsize);
         assert!(unprivileged_free_bytes(&dir.join("vmm-image-no-such-dir")).is_err());
-    }
-
-    #[test]
-    fn the_pool_directory_comes_from_the_target_path() {
-        let xml =
-            r#"<pool type="dir"><name>p</name><target><path>/srv/pool</path></target></pool>"#;
-        assert_eq!(pool_dir_from_xml("p", xml).unwrap(), Path::new("/srv/pool"));
-        let none = r#"<pool type="rbd"><name>p</name></pool>"#;
-        assert!(
-            format!("{:#}", pool_dir_from_xml("p", none).unwrap_err()).contains("no directory")
-        );
     }
 
     /// A scratch tree with a share directory, an outside directory and a pool directory inside the share, removed
@@ -711,6 +848,26 @@ mod tests {
         let link = tree.share.join("to-pool.img");
         symlink(&volume, &link).unwrap();
         assert!(open_err(&tree, &link, false).contains("storage pool"));
+    }
+
+    #[test]
+    fn a_pool_directory_given_as_a_symlink_or_with_dots_still_refuses_its_files() {
+        let tree = Tree::new("pool-spelling");
+        let volume = tree.pool.join("vm.img");
+        fs::write(&volume, vec![1u8; 4096]).unwrap();
+        let link = tree.outside.join("pool-link");
+        symlink(&tree.pool, &link).unwrap();
+        let dotted = tree.share.join("pool/../pool");
+        let missing = tree.outside.join("no-such-pool");
+        for (spelling, pool) in [("symlink", link), ("dots", dotted)] {
+            let pools = [missing.clone(), pool];
+            let err = open_source(&tree.config, &pools, s(&volume), false)
+                .expect_err("the volume is in a pool");
+            assert!(
+                format!("{err:#}").contains("storage pool"),
+                "{spelling}: {err:#}"
+            );
+        }
     }
 
     #[test]

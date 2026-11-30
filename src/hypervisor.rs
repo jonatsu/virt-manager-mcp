@@ -256,7 +256,7 @@ fn open(uri: &str) -> Result<Connect> {
 
 /// `path` with its longest existing ancestor resolved, so a target that does not exist yet still compares by its
 /// real location when a parent directory is a symlink.
-fn resolve_existing(path: &std::path::Path) -> PathBuf {
+pub(crate) fn resolve_existing(path: &std::path::Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut cur = path;
     loop {
