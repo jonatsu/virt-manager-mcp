@@ -16,8 +16,8 @@ use virt::domain::Domain;
 use virt::storage_vol::StorageVol;
 
 use super::import::{
-    RecordLeft, default_seed, delete_record, discard_claimed_record, hardware_words, left_note,
-    publish_record, removal, vol_delete_command,
+    RecordLeft, check_template_name, default_seed, delete_record, discard_claimed_record,
+    hardware_words, left_note, publish_record, removal, vol_delete_command,
 };
 use super::{
     Held, delete_by_handle, disk_pool, inactive_xml, lock_for_change, lock_for_create, now_epoch,
@@ -482,6 +482,8 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
     if !m.create {
         bail!("capturing a VM needs manage.create, which is off");
     }
+    // The name is checked before the capture lock is taken, so that a refused name leaves no lock file.
+    check_template_name(m, &request.name)?;
     let super::Changing { dom, guard } =
         lock_for_change(hv, super::Target::Managed(&request.vm), super::Checks::Mark)?;
     let Some(held) = guard else {
