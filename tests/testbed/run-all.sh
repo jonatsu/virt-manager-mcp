@@ -39,7 +39,7 @@ readonly UNITS=(
   smoke guest-agent-and-snapshots lifecycle-guardrails write-file-mode exec-args transfer-file transfer-push
   transfer-pull transfer-background addresses console-reopen console-stall
   start-vm-waits-for-agent console-closed-on-power-off console-after-start screenshot-region screen-settled
-  screen-no-models templates-create cpu-topology templates-hardware templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm templates-expiry
+  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm templates-expiry
   templates-expiry-command
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
@@ -273,6 +273,35 @@ unit_templates_reset_uefi() {
   else
     record templates-reset-saved failed "virsh managedsave t-u failed"
   fi
+}
+
+# Makes t-tpl-raw.img, a raw copy of the template volume, which the template debian13-raw names, then runs the case that
+# makes a VM from it and one from the seedless template debian13-noseed, and deletes the volume again. The copy is a
+# sparse 3 GiB file; virsh vol-create-from converts it with an XML that names the raw format.
+unit_templates_seed_raw() {
+  local xml=${WORK}/t-tpl-raw.xml bytes avail
+  avail=$(avail_mib)
+  if ((avail < 2560)); then
+    record templates-seed-raw failed "needs 2560 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  bytes=$(vsh vol-info --bytes --pool "${POOL}" "${TEMPLATE}" | awk '$1 == "Capacity:" { print $2 }')
+  if [[ ! ${bytes} =~ ^[0-9]+$ ]]; then
+    record templates-seed-raw failed "could not read the size of ${TEMPLATE}"
+    return
+  fi
+  if has_vol t-tpl-raw.img; then
+    record templates-seed-raw failed "t-tpl-raw.img already exists; delete it first"
+    return
+  fi
+  printf "<volume><name>t-tpl-raw.img</name><capacity unit='bytes'>%s</capacity><target><format type='raw'/></target></volume>\n" \
+    "${bytes}" > "${xml}"
+  if ! vsh vol-create-from --pool "${POOL}" --inputpool "${POOL}" "${xml}" "${TEMPLATE}" > /dev/null; then
+    record templates-seed-raw failed "could not make t-tpl-raw.img from ${TEMPLATE}"
+    return
+  fi
+  run_case templates-seed-raw config-templates.toml
+  vsh vol-delete --pool "${POOL}" t-tpl-raw.img > /dev/null || record templates-seed-raw failed "could not delete t-tpl-raw.img"
 }
 
 # Zero-filled ISOs in a directory under /var/tmp, which is on disk, not tmpfs like /tmp, and which the qemu user can
@@ -1366,6 +1395,7 @@ run_unit() {
     console-after-start) unit_console_after_start ;;
     templates-reset) unit_templates_reset ;;
     templates-reset-uefi) unit_templates_reset_uefi ;;
+    templates-seed-raw) unit_templates_seed_raw ;;
     extra-isos) unit_extra_isos ;;
     display) unit_display ;;
     display-password) unit_display_password ;;

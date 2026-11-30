@@ -1,0 +1,209 @@
+[
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"debian13-raw\"",
+        "\"name\": \"debian13-noseed\""
+      ],
+      "matches": "\"name\": \"debian13-noseed\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"none\",.*\"name\": \"debian13-raw\",\\s+\"os\": \"linux\",\\s+\"secure_boot\": false,\\s+\"secure_boot_mode\": \"off\",\\s+\"seed\": \"nocloud\","
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-sr1",
+      "template": "debian13-raw"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-sr1' from template 'debian13-raw'",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-sr1",
+      "command": "hostname; test -b /dev/vdb && echo seed-disk"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "t-sr1\nseed-disk"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-sr1"
+    },
+    "expect": {
+      "contains": [
+        "t-sr1-g1.qcow2",
+        "t-sr1-g1-seed.img"
+      ]
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-sr1"
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-sr1' to template 'debian13-raw' (generation 2)",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-sr1",
+      "command": "hostname; test -b /dev/vdb && echo seed-disk"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "t-sr1\nseed-disk"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-sr1"
+    },
+    "expect": {
+      "contains": [
+        "t-sr1-g2.qcow2",
+        "t-sr1-g2-seed.img"
+      ],
+      "absent": "t-sr1-g1"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-sr2",
+      "template": "debian13-noseed"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-sr2' from template 'debian13-noseed'",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-sr2",
+      "command": "hostname; test -b /dev/vdb || echo no-seed-disk"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "t-tpl-build\nno-seed-disk"
+      ],
+      "absent": "t-sr2\n"
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-sr2"
+    },
+    "expect": {
+      "contains": "t-sr2-g1.qcow2",
+      "absent": "-seed.img"
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-sr2"
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-sr2' to template 'debian13-noseed' (generation 2)",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-sr2",
+      "command": "hostname; test -b /dev/vdb || echo no-seed-disk"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "t-tpl-build\nno-seed-disk"
+      ],
+      "absent": "t-sr2\n"
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-sr2"
+    },
+    "expect": {
+      "contains": "t-sr2-g2.qcow2",
+      "absent": [
+        "-seed.img",
+        "t-sr2-g1"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-sr1"
+    },
+    "expect": {
+      "contains": "VM 't-sr1' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-sr1"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-sr1'",
+        "t-sr1-g2.qcow2",
+        "t-sr1-g2-seed.img"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-sr2"
+    },
+    "expect": {
+      "contains": "VM 't-sr2' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-sr2"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-sr2'",
+        "t-sr2-g2.qcow2"
+      ],
+      "absent": "-seed.img"
+    }
+  }
+]

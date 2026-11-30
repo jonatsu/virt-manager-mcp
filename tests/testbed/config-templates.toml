@@ -89,3 +89,15 @@ tpm = true
 memory_mib = 512
 vcpus = 1
 description = "Debian 13, UEFI, with a TPM"
+
+# For templates-seed-raw.json. debian13-raw needs t-tpl-raw.img, which run-all.sh makes from tpl-debian13.qcow2 and
+# deletes again; without the volume the template is hidden. debian13-noseed has no seed disk, so its VMs keep the
+# image's own hostname.
+[manage.templates.debian13-raw]
+volume = "t-tpl-raw.img"
+description = "Debian 13 on a raw volume"
+
+[manage.templates.debian13-noseed]
+volume = "tpl-debian13.qcow2"
+seed = "none"
+description = "Debian 13 without a seed disk"
