@@ -207,7 +207,7 @@ its push and tag, waits for approval.
 
 Unit 9, the capture lock, is built in its place between A and B, but nothing uses it before C. Release A shipped as
 0.5.0. Unit 9 shipped in 0.5.1, an interim release with roadmap fix 40 (VNC displays), so release B holds units
-10 to 15 only.
+10 to 15 only. Release B shipped as 0.6.0.
 
 ## Units
 
