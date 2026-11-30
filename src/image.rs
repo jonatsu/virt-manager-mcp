@@ -610,6 +610,89 @@ pub fn upload_budget(max_image_gib: u64, free: u64) -> u64 {
     max_image_gib.saturating_mul(1 << 30).min(free)
 }
 
+/// The image copies in flight in this process, each with the data it may still send.
+///
+/// A copy checks the pool's free space once, before it uploads. Copies that start together would each find the space
+/// free, and together fill it, so every copy reserves its budget here first and a copy is refused when the budgets in
+/// flight and its own pass the free space. The record also counts the copies toward `manage.max_vms`, because a VM
+/// exists only once its copy is defined. Units that copy an image for other purposes reserve the same way.
+#[derive(Debug, Default)]
+pub struct Reservations {
+    state: std::sync::Mutex<ReservationState>,
+}
+
+#[derive(Debug, Default)]
+struct ReservationState {
+    /// The number the next reservation gets.
+    next: u64,
+    /// Each reservation in flight: its number and its budget in bytes.
+    held: Vec<(u64, u64)>,
+}
+
+impl Reservations {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReservationState> {
+        // The state is a list that every operation leaves whole, so a panic in another thread leaves it valid.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reserves `budget` bytes of the `free` bytes for one copy, and holds the reservation until the guard drops.
+    ///
+    /// `room` runs first, under the record's lock, so that two copies cannot both pass a check against the count: it
+    /// gets the number of reservations in flight and refuses with its own error, such as for `manage.max_vms`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `room`'s error, and when the reservations in flight and `budget` together pass `free`.
+    pub fn reserve(
+        &self,
+        budget: u64,
+        free: u64,
+        room: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<ImageReservation<'_>> {
+        let mut state = self.lock();
+        room(state.held.len())?;
+        let reserved = state
+            .held
+            .iter()
+            .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        if reserved.saturating_add(budget) > free {
+            bail!(
+                "another image copy is running and may still write {} GiB; this one may write up to {} GiB, and the \
+                 disk pool's filesystem has {} GiB free for an ordinary user; try again when the other copy has \
+                 finished",
+                gib_text(reserved),
+                gib_text(budget),
+                gib_text(free)
+            );
+        }
+        let id = state.next;
+        state.next += 1;
+        state.held.push((id, budget));
+        Ok(ImageReservation { owner: self, id })
+    }
+
+    /// How many reservations are in flight.
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        self.lock().held.len()
+    }
+}
+
+/// One copy's reservation in `Reservations`, released when it drops, whatever way the copy ends.
+#[derive(Debug)]
+pub struct ImageReservation<'a> {
+    owner: &'a Reservations,
+    id: u64,
+}
+
+impl Drop for ImageReservation<'_> {
+    fn drop(&mut self) {
+        self.owner.lock().held.retain(|(id, _)| *id != self.id);
+    }
+}
+
 /// `bytes` in GiB, to two decimals.
 pub fn gib_text(bytes: u64) -> String {
     format!("{:.2}", bytes as f64 / (1u64 << 30) as f64)
@@ -1805,6 +1888,92 @@ mod tests {
         }
         // A raw file is as long as its virtual size by definition, so only a qcow2 header sets the rule.
         assert!(check_head(b"\x00\x01 not qcow2", false, allowed * 8).is_ok());
+    }
+
+    const FREE: u64 = 10 * GIB;
+
+    #[test]
+    fn a_copy_is_refused_when_the_budgets_in_flight_and_its_own_pass_the_free_space() {
+        let reservations = Reservations::default();
+        let first = reservations.reserve(6 * GIB, FREE, |_| Ok(())).unwrap();
+        let err = reservations
+            .reserve(4 * GIB + 1, FREE, |_| Ok(()))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("another image copy") && msg.contains("6.00") && msg.contains("10.00"),
+            "{msg}"
+        );
+        // The refused copy holds nothing, and a copy that fits exactly is let in.
+        assert_eq!(reservations.in_flight(), 1);
+        let second = reservations.reserve(4 * GIB, FREE, |_| Ok(())).unwrap();
+        assert_eq!(reservations.in_flight(), 2);
+        drop((first, second));
+    }
+
+    #[test]
+    fn dropping_a_reservation_frees_its_bytes_and_its_place_on_every_path() {
+        let reservations = Reservations::default();
+        let first = reservations.reserve(8 * GIB, FREE, |_| Ok(())).unwrap();
+        assert!(reservations.reserve(8 * GIB, FREE, |_| Ok(())).is_err());
+        drop(first);
+        assert_eq!(reservations.in_flight(), 0);
+        let again = reservations.reserve(8 * GIB, FREE, |_| Ok(())).unwrap();
+        // A panic unwinds through the guard too, and the record stays usable after it.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = reservations.reserve(1, FREE, |_| Ok(())).unwrap();
+            panic!("the copy panicked");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(reservations.in_flight(), 1);
+        drop(again);
+        assert_eq!(reservations.in_flight(), 0);
+    }
+
+    #[test]
+    fn the_room_check_sees_the_copies_in_flight_and_its_refusal_reserves_nothing() {
+        let reservations = Reservations::default();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let a = reservations
+            .reserve(1, FREE, |n| {
+                seen.borrow_mut().push(n);
+                Ok(())
+            })
+            .unwrap();
+        let b = reservations
+            .reserve(1, FREE, |n| {
+                seen.borrow_mut().push(n);
+                Ok(())
+            })
+            .unwrap();
+        let err = reservations
+            .reserve(1, FREE, |n| bail!("{n} VMs are the limit"))
+            .unwrap_err();
+        assert_eq!(*seen.borrow(), [0, 1]);
+        assert!(err.to_string().contains("2 VMs are the limit"), "{err:#}");
+        assert_eq!(reservations.in_flight(), 2);
+        drop((a, b));
+    }
+
+    #[test]
+    fn parallel_copies_cannot_all_pass_a_check_that_only_one_fits() {
+        let reservations = Reservations::default();
+        let granted = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let held = reservations.reserve(6 * GIB, FREE, |_| Ok(()));
+                    if held.is_ok() {
+                        granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    // Every thread holds its result until all have asked, so none releases early.
+                    done.wait();
+                });
+            }
+        });
+        assert_eq!(granted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reservations.in_flight(), 0);
     }
 
     const VOLUME: &str = "<volume type='file'><name>vm.img</name><capacity unit='bytes'>4294967296</capacity>\

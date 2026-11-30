@@ -41,6 +41,8 @@ pub struct Hypervisor {
     on_reconnect: OnceLock<ReconnectHook>,
     /// When `with_conn` last found the connection alive, in epoch seconds.
     alive_at: AtomicU64,
+    /// The image copies in flight, which share the disk pool's free space and `manage.max_vms`.
+    pub image_reservations: crate::image::Reservations,
 }
 
 impl Hypervisor {
@@ -51,6 +53,7 @@ impl Hypervisor {
             conn: RwLock::new(conn),
             on_reconnect: OnceLock::new(),
             alive_at: AtomicU64::new(manage::now_epoch()),
+            image_reservations: crate::image::Reservations::default(),
         })
     }
 

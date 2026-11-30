@@ -76,13 +76,15 @@ these, naming the reason:
 - a path outside `host_share_dirs`, including a symlink that leads out of it.
 
 The copy runs inside the call, on its own libvirt connection and without the management lock, which the call takes only
-to define the VM. It is sparse: runs of zeros in the image become holes, so a raw image costs about its data. The
-volume is `<name>.img` for raw and `<name>.qcow2` for qcow2, in `disk_pool`, and the VM's definition names the format,
-so libvirt never has to guess it. The copy belongs to the VM, and `delete_vm` removes it. The server refuses a volume
-of that name that already exists, names it, and leaves it alone: remove it with the `virsh vol-delete` command in the
-error. Before the copy starts, the call checks the pool's free space for an ordinary user. After the copy, it reads the
-volume back from libvirt, and deletes it and fails when libvirt shows a backing file or another format. A failure at any
-step deletes the volume.
+to define the VM. It is sparse: runs of zeros in the image become holes, so a raw image costs about its data. The volume
+is `<name>.img` for raw and `<name>.qcow2` for qcow2, in `disk_pool`, and the VM's definition names the format, so
+libvirt never has to guess it. The copy belongs to the VM, and `delete_vm` removes it. The server refuses a volume of
+that name that already exists, names it, and leaves it alone: remove it with the `virsh vol-delete` command in the
+error. Before the copy starts, the call checks the pool's free space for an ordinary user, and reserves the most data
+the copy may write. A parallel `create_vm` with `disk_image` is refused, naming the figures, when its reservation and
+those of the copies running would pass the free space, and the copies running count toward `manage.max_vms`. After the
+copy, it reads the volume back from libvirt, and deletes it and fails when libvirt shows a backing file or another
+format. A failure at any step deletes the volume.
 
 `limits.max_disk_image_gib`, 8 by default, caps the data in the image, which keeps the copy within a client's call
 timeout. A larger image is refused. The copy counts the data it sends, and stops with an error and deletes the volume

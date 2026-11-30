@@ -692,13 +692,30 @@ pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
     }
 }
 
-/// Checks what a create needs before it makes anything: the network, a free name and room under `max_vms`. Returns
-/// the disk pool.
+/// Refuses a create when the `owned` VMs and the `in_flight` image copies, which become VMs when they are defined,
+/// already fill `max_vms`.
+fn check_vm_slots(owned: usize, in_flight: usize, max_vms: u32) -> Result<()> {
+    if owned.saturating_add(in_flight) < max_vms as usize {
+        return Ok(());
+    }
+    let copies = match in_flight {
+        0 => String::new(),
+        1 => " and 1 more being copied from an image".to_string(),
+        n => format!(" and {n} more being copied from images"),
+    };
+    bail!(
+        "this server already has {owned} VMs{copies} (manage.max_vms = {max_vms}); delete one first"
+    )
+}
+
+/// Checks what a create needs before it makes anything: the network, a free name and room under `max_vms`, where
+/// `in_flight` image copies count as VMs. Returns the disk pool.
 fn check_create_room(
     hv: &Hypervisor,
     conn: &Connect,
     vm: &NewVm,
     paths: &CreatePaths,
+    in_flight: usize,
 ) -> Result<StoragePool> {
     let m = &hv.config.manage;
     if let Some(n) = &paths.network {
@@ -712,12 +729,7 @@ fn check_create_room(
         .iter()
         .filter(|d| is_owned(d))
         .count();
-    if owned >= m.max_vms as usize {
-        bail!(
-            "this server already has {owned} VMs (manage.max_vms = {}); delete one first",
-            m.max_vms
-        );
-    }
+    check_vm_slots(owned, in_flight, m.max_vms)?;
     disk_pool(conn, m)
 }
 
@@ -726,7 +738,7 @@ fn create_empty(hv: &Hypervisor, vm: &NewVm, paths: &CreatePaths, gib: u64) -> R
     let m = &hv.config.manage;
     let _guard = lock_for_create(hv)?;
     hv.with_conn(|conn| {
-        let pool = check_create_room(hv, conn, vm, paths)?;
+        let pool = check_create_room(hv, conn, vm, paths, 0)?;
         if vm.uefi {
             check_no_leftover_vars(hv, &pool, &vm.name)?;
         }
@@ -889,16 +901,21 @@ fn create_from_image(
         source.data_len,
         free,
     )?;
-    // The same checks run again under the lock. Running them first refuses a doomed create before the copy starts.
-    hv.with_conn(|conn| check_create_room(hv, conn, vm, paths).map(drop))?;
     // The check above read the file's size once; the upload stops at this much data, whatever the file holds by then.
     let budget = image::upload_budget(hv.config.limits.max_disk_image_gib, free);
+    // The same room checks run again under the lock. Running them first refuses a doomed create before the copy
+    // starts, and the copies in flight count here, so that parallel calls cannot together pass `max_vms` or the free
+    // space. The reservation lasts until this function returns, whatever way it ends.
+    let reservation = hv.image_reservations.reserve(budget, free, |in_flight| {
+        hv.with_conn(|conn| check_create_room(hv, conn, vm, paths, in_flight).map(drop))
+    })?;
     run_image_create(&mut LibvirtImageCreate {
         hv,
         vm,
         paths,
         source,
         budget,
+        _reservation: reservation,
         guard: None,
     })
 }
@@ -911,6 +928,8 @@ struct LibvirtImageCreate<'a> {
     source: Source,
     /// The most data the upload may send.
     budget: u64,
+    /// The space and the VM slot this create holds until it ends.
+    _reservation: image::ImageReservation<'a>,
     /// The manage lock, once taken.
     guard: Option<Held>,
 }
@@ -947,7 +966,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
 
     fn recheck(&mut self) -> Result<()> {
         self.hv
-            .with_conn(|conn| check_create_room(self.hv, conn, self.vm, self.paths).map(drop))
+            .with_conn(|conn| check_create_room(self.hv, conn, self.vm, self.paths, 0).map(drop))
     }
 
     fn define(&mut self) -> Result<String> {
@@ -7092,6 +7111,24 @@ mod tests {
         fn canonicalize_or_self(self) -> PathBuf {
             self.canonicalize().unwrap_or(self)
         }
+    }
+
+    #[test]
+    fn image_copies_in_flight_count_toward_max_vms_and_the_message_says_so() {
+        check_vm_slots(2, 0, 3).unwrap();
+        check_vm_slots(1, 1, 3).unwrap();
+        let err = check_vm_slots(2, 1, 3).unwrap_err().to_string();
+        assert!(
+            err.contains("2 VMs and 1 more being copied") && err.contains("manage.max_vms = 3"),
+            "{err}"
+        );
+        let err = check_vm_slots(1, 5, 3).unwrap_err().to_string();
+        assert!(err.contains("5 more being copied"), "{err}");
+        // With no copy in flight the refusal reads as it did before.
+        assert_eq!(
+            check_vm_slots(3, 0, 3).unwrap_err().to_string(),
+            "this server already has 3 VMs (manage.max_vms = 3); delete one first"
+        );
     }
 
     /// Records the steps of an image create, and fails at the one named.
