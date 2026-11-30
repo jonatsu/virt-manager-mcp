@@ -1,6 +1,6 @@
 # Test-bed config for VMs made from templates. trial-deb13 is deliberately absent, so the template cases cannot
 # touch it. t-listed is an unowned throwaway VM, defined with virsh, for refusal checks; t-owrt is the serial-only
-# OpenWrt appliance (README).
+# OpenWrt appliance (guests.md).
 uri = "qemu:///system"
 allowed_vms = ["t-listed", "t-owrt"]
 power_vms = ["t-listed", "t-owrt"]

@@ -7,7 +7,7 @@
 # moved into place, so a failed run leaves an existing OUTPUT_ISO alone. An ISO that libvirt has used belongs to
 # libvirt-qemu, and the owner of its directory can still replace it, provided that no VM holds it in a CD-ROM.
 # Exits 0 once the ISO holds the answer file byte for byte, 1 on a failure, 2 on a usage error. It touches only
-# OUTPUT_ISO and a temporary file beside it. Then create t-win11net with create_vm, as tests/testbed/README.md says.
+# OUTPUT_ISO and a temporary file beside it. Then create t-win11net with create_vm, as tests/testbed/guests.md says.
 set -uo pipefail
 
 readonly VIRTIO_SHA256=303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d

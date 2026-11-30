@@ -7,7 +7,7 @@
 # scripts/fetch-ocr-models.sh fills, or, without it, when the directory a server with VIRTMANAGER_OCR_DOWNLOAD=1
 # fills holds both models; they define t-inst and t-win from the XML files here. The Windows cases run on
 # t-win11 when it exists, which tests/testbed/win11/build.sh makes, and leave it shut off; win-network and win-rdp run
-# the same way on t-win11net, which create_vm makes (README, "The Windows guest"). The transfer cases share and pull
+# the same way on t-win11net, which create_vm makes (guests.md, "The networked Windows guest"). The transfer cases share and pull
 # host files only under the run's work directory.
 set -uo pipefail
 
@@ -1076,7 +1076,7 @@ win_net_blocker() {
     }
   done
   if ! vsh dominfo t-win11net > /dev/null 2>&1; then
-    echo "no t-win11net; tests/testbed/README.md says how create_vm makes it"
+    echo "no t-win11net; tests/testbed/guests.md says how create_vm makes it"
     return
   fi
   is_state t-win11net running && return

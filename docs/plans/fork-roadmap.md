@@ -241,7 +241,7 @@ inventing those parts from scratch.
   prose follow it, and the research notes keep their copied text. The disposable-VMs brainstorm draft was removed,
   because the design and the plan carry its decisions and this roadmap its parked ideas.
 - **07: An expiry no longer hides a failed volume deletion.** The domain stays, the sweep exits non-zero, and the
-  next sweep retries. Producing the failure needs root, so it is a manual check in the test-bed README.
+  next sweep retries. Producing the failure needs root, so it is a manual check in `tests/testbed/cases.md`.
 - **08: A refused `reset_vm` keeps the console open.** `reset_vm` closes the console only after every check has
   passed. `templates-reset-saved.json` and `templates-reset-uefi.json` show both sides.
 - **09: Reset and expiry leave a disk outside `disk_pool` alone.** `templates-outside-disk.json` attaches a

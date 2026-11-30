@@ -1,4 +1,4 @@
-<!-- t-owrt: an OpenWrt x86-64 appliance whose only channel is the serial console (tests/testbed/README.md). -->
+<!-- t-owrt: an OpenWrt x86-64 appliance whose only channel is the serial console (tests/testbed/guests.md). -->
 <domain type='kvm'>
   <name>t-owrt</name>
   <memory unit='MiB'>256</memory>
