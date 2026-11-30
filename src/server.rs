@@ -2701,10 +2701,7 @@ impl State {
             let why = undone.lock().unwrap_or_else(PoisonError::into_inner).take();
             return Err(match why {
                 None => refusal,
-                Some(why) => {
-                    let meta = crate::volnames::template_meta_name(&name);
-                    refusal.context(manage::orphan_note(&self.hv.config, &meta, &why))
-                }
+                Some(note) => refusal.context(note),
             });
         }
         self.await_transfer(&id, &name)

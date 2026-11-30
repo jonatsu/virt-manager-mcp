@@ -1079,7 +1079,7 @@ fn delete_by_handle(vol: &StorageVol) -> std::result::Result<(), String> {
 }
 
 /// What a failed create tells about a volume it could not delete, so the operator can.
-pub(crate) fn orphan_note(config: &crate::config::Config, volume: &str, cause: &str) -> String {
+fn orphan_note(config: &crate::config::Config, volume: &str, cause: &str) -> String {
     let (uri, pool) = (&config.uri, &config.manage.disk_pool);
     format!(
         "the volume '{volume}' could not be deleted ({cause}) and stays in the pool '{pool}'; remove it with: virsh -c \

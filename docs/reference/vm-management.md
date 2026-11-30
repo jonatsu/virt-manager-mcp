@@ -251,10 +251,12 @@ MiB of a qcow2 image goes as data whatever it holds, and the reservation include
 transfer slot taken deletes its record again and is refused.
 
 A failed copy deletes the volume and the record. When the server cannot delete one, the error names the volume and the
-`virsh vol-delete` command that removes it. A record that cannot be written as `ready`, because it does not read
-back after two more tries, stays with the volume as an incomplete template, and the error names both. The template has
-no firmware variables of its own: each VM made from it starts from the firmware's stock variables, and may choose
-firmware and Secure Boot. Its disk must boot on a virtio disk, as every template's does.
+`virsh vol-delete` command that removes it. The server reads the record before it deletes or finishes it, and leaves one
+that carries another import's ID, which the error names, because the name has passed to that import. A record that
+cannot be written as `ready`, because it does not read back after two more tries, stays with the volume as an
+incomplete template, and the error names both. The template has no firmware variables of its own: each VM made from it
+starts from the firmware's stock variables, and may choose firmware and Secure Boot. Its disk must boot on a virtio
+disk, as every template's does.
 
 `list_templates` returns an object with two lists. `templates` has each usable template's name, description, origin
 (`config`, `captured` or `imported`), ID, OS, firmware, Secure Boot mode, seed choice, TPM, hibernation, memory,
