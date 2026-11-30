@@ -274,6 +274,16 @@ Reviews of earlier work found these. None blocks the server's use.
     unusual: Proxmox and VMware call it converting to a template. Settle the terms before units 10 to 26 put them
     into tool names and documentation, while nothing writes the attribute yet. Done when the design, the plan and the
     code use the settled terms.
+45. **Finish the documentation rewrite.** The audit in
+    [`2026-11-30-docs-audit.md`](../research/2026-11-30-docs-audit.md) found the docs accurate but hard for a newcomer
+    to use. The goals, layout, README, landing files, changelog and agent routes are rewritten. Left: fix
+    `config.example.toml` (live example VM names that grant access when copied, its header, the guessable token, and
+    relative doc paths); make the README's links work in the release tarball, which ships no `docs/`; add a real
+    example session to the README; dissolve `docs/limitations.md` into the pages that own each subject; split RDP out
+    of the guest setup guide; give `docs/reference/vm-management.md` headings; give `docs/reference/tools.md` one row
+    per tool; split `tests/testbed/README.md` into running, cases and guests; then a reader test against the goal 3
+    signal. Done when each audit finding is fixed or recorded as declined, and a reader with only the docs gets from
+    the README to an agent using a VM.
 
 ## Outcomes
 
@@ -375,10 +385,11 @@ inventing those parts from scratch.
 
 ## Next
 
-Outcome 5 continues with its plan's release B, units 10 to 15. Units 1 to 9 are built: 0.5.0 shipped release A, and
-0.5.1 shipped unit 9 with follow-up 40. Follow-up 38 comes first, because the kept owned VMs `t-win11net` and
-`cachyos-gnome` now fill `max_vms` in the test configs and every capped case fails until it lands; 39 is small and
-fits beside it. Follow-up 44 settles outcome 5's vocabulary before unit 10 names anything. Then comes outcome 6,
+Follow-up 45 finishes the documentation rewrite first. Then outcome 5 continues with its plan's release B, units 10
+to 15. Units 1 to 9 are built: 0.5.0 shipped release A, and 0.5.1 shipped unit 9 with follow-up 40. Follow-up 38
+comes before unit 10, because owned VMs that other sessions keep, such as `t-win11net`, count toward `max_vms` in the
+test configs, and capped cases fail while they fill it; 39 is small and fits beside it. Follow-up 44 settles outcome
+5's vocabulary before unit 10 names anything. Then comes outcome 6,
 which needs a design that settles the open question above. Of the other open follow-ups, 36 needs a short design, 16
 waits on a newer `virtio-win`, 27 waits on `rmcp` and `schemars`, 32 lands with the next change to the event worker,
 and 37 waits until an agent without a shell needs it.
