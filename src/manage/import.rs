@@ -60,10 +60,24 @@ struct PoolFacts {
 }
 
 /// What the image is, as `image::open_source` measured it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct ImageSize {
     virtual_size: u64,
+    /// The data the file held when it was checked.
     data_len: u64,
+    /// The bytes beyond `data_len` that the upload sends as data whatever they hold: the start of a qcow2 image.
+    dense: u64,
+}
+
+impl ImageSize {
+    fn of(source: &Source) -> Self {
+        Self {
+            virtual_size: source.checked.virtual_size,
+            data_len: source.data_len,
+            // `Source::plan` adds the start of a qcow2 image to a budget; its difference from a budget of 0 is that start.
+            dense: source.plan(0).budget,
+        }
+    }
 }
 
 /// The extensions of the volumes that belong to a template, which `volnames` derives from its name.
@@ -172,11 +186,11 @@ fn check_name_free(config: &Config, volumes: &[(String, u64)], name: &str) -> Re
 /// What `plan_import` allows an import.
 #[derive(Debug, PartialEq, Eq)]
 struct ImportPlan {
-    /// The most data the upload may send: the smaller of what the cap leaves and the free space. The check measured the
-    /// file once, and the upload stops at this much, however much the file holds by then.
+    /// The data the check measured, which `Source::plan` turns into the upload's hard stop by adding the start of a
+    /// qcow2 image. A file with more data than it had at the check fails the upload.
     budget: u64,
-    /// The space the import holds against the copies that run beside it: the data the image held when it was checked.
-    /// The budget would hold the whole pool, and no other copy could run.
+    /// The space the import holds against the copies that run beside it, which is the most its upload may send: the
+    /// budget and the qcow2 start.
     reserve: u64,
 }
 
@@ -212,7 +226,10 @@ fn plan_import(
         );
     }
     let cap = m.max_template_gib.saturating_mul(GIB);
-    if used.bytes.saturating_add(size.data_len) > cap {
+    // What the upload may send: the data the check found, and the start of a qcow2 image that goes as data whatever
+    // it holds.
+    let send = size.data_len.saturating_add(size.dense);
+    if used.bytes.saturating_add(send) > cap {
         bail!(
             "the agent-made templates occupy {} GiB and the image holds {} GiB of data, together above \
              manage.max_template_gib = {}",
@@ -221,7 +238,7 @@ fn plan_import(
             m.max_template_gib
         );
     }
-    if size.data_len > facts.free {
+    if send > facts.free {
         bail!(
             "the image holds {} GiB of data, and the disk pool's filesystem has {} GiB free for an ordinary user",
             image::gib_text(size.data_len),
@@ -229,8 +246,8 @@ fn plan_import(
         );
     }
     Ok(ImportPlan {
-        budget: (cap - used.bytes).min(facts.free),
-        reserve: size.data_len,
+        budget: size.data_len,
+        reserve: send,
     })
 }
 
@@ -516,10 +533,7 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
         &request.image,
         request.forced_raw,
     )?;
-    let size = ImageSize {
-        virtual_size: source.checked.virtual_size,
-        data_len: source.data_len,
-    };
+    let size = ImageSize::of(&source);
     let _lock = lock_for_create(hv)?;
     let facts = hv.with_conn(|conn| read_pool(hv, conn))?;
     let ImportPlan { budget, reserve } = plan_import(&hv.config, &facts, size, &request.name)?;
@@ -554,6 +568,8 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: u64 = 1 << 20;
 
     fn config() -> Config {
         let mut config = Config::default();
@@ -700,6 +716,7 @@ mod tests {
         ImageSize {
             virtual_size: 10 * GIB,
             data_len: 2 * GIB,
+            dense: 0,
         }
     }
 
@@ -795,6 +812,7 @@ mod tests {
         let four = ImageSize {
             virtual_size: 20 * GIB,
             data_len: 4 * GIB,
+            dense: 0,
         };
         plan_import(&config, &held, four, "t-img").unwrap();
         let over = ImageSize {
@@ -812,6 +830,7 @@ mod tests {
         let sparse = ImageSize {
             virtual_size: 30 * GIB,
             data_len: GIB,
+            dense: 0,
         };
         config.manage.max_disk_gib = 32;
         plan_import(&config, &facts(vec![], 50), sparse, "t-img").unwrap();
@@ -825,6 +844,7 @@ mod tests {
         let at = ImageSize {
             virtual_size: 32 * GIB,
             data_len: GIB,
+            dense: 0,
         };
         plan_import(&config, &free, at, "t-img").unwrap();
         let msg = plan(
@@ -847,6 +867,7 @@ mod tests {
         let size = ImageSize {
             virtual_size: 10 * GIB,
             data_len: 5 * GIB,
+            dense: 0,
         };
         plan_import(&config, &facts(vec![], 5), size, "t-img").unwrap();
         let tight = PoolFacts {
@@ -861,26 +882,127 @@ mod tests {
     }
 
     #[test]
-    fn the_upload_budget_is_what_the_cap_leaves_or_the_free_space_and_the_reserve_is_the_data() {
-        let mut config = config();
-        config.manage.max_template_gib = 100;
-        let held = vec![vol("tpl@a.qcow2", 30)];
-        let plan = plan_import(&config, &facts(held.clone(), 500), small(), "t-img").unwrap();
+    fn the_budget_and_the_reservation_are_the_data_the_check_measured_and_a_qcow2_start() {
+        let config = config();
+        let empty = facts(vec![vol("tpl@a.qcow2", 30)], 500);
+        // A raw image may send what it held at the check, and reserves exactly that.
+        let plan = plan_import(&config, &empty, small(), "t-img").unwrap();
         assert_eq!(
             plan,
             ImportPlan {
-                budget: 70 * GIB,
+                budget: 2 * GIB,
                 reserve: 2 * GIB
             }
         );
-        let plan = plan_import(&config, &facts(held, 40), small(), "t-img").unwrap();
+        // A qcow2 image also sends its first MiB as data whatever it holds, which `Source::plan` adds to the budget
+        // itself, so the budget is the measured data and the reservation includes the start.
+        let qcow2 = ImageSize {
+            dense: MIB,
+            ..small()
+        };
+        let plan = plan_import(&config, &empty, qcow2, "t-img").unwrap();
         assert_eq!(
             plan,
             ImportPlan {
-                budget: 40 * GIB,
-                reserve: 2 * GIB
+                budget: 2 * GIB,
+                reserve: 2 * GIB + MIB
             }
         );
+        // The cap and the free space are checked against what may be sent, the start included.
+        let mut tight = config.clone();
+        tight.manage.max_template_gib = 32;
+        plan_import(&tight, &empty, small(), "t-img").unwrap();
+        let msg = format!(
+            "{:#}",
+            plan_import(&tight, &empty, qcow2, "t-img").unwrap_err()
+        );
+        assert!(msg.contains("manage.max_template_gib = 32"), "{msg}");
+        let exact = PoolFacts {
+            free: 2 * GIB + MIB,
+            ..facts(vec![], 0)
+        };
+        plan_import(&config, &exact, qcow2, "t-img").unwrap();
+        let short = PoolFacts {
+            free: 2 * GIB + MIB - 1,
+            ..exact
+        };
+        assert!(plan_import(&config, &short, qcow2, "t-img").is_err());
+    }
+
+    /// Collects the bytes `send_sparse` sends as data.
+    #[derive(Default)]
+    struct Counted {
+        data: u64,
+    }
+
+    impl image::SparseSink for Counted {
+        fn data(&mut self, bytes: &[u8]) -> Result<()> {
+            self.data += bytes.len() as u64;
+            Ok(())
+        }
+
+        fn hole(&mut self, _len: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A 4 MiB file of data in every block, opened as a source whose measured data is `data_len`, the way a
+    /// compressing filesystem or a file filled after the check reports less than the file holds.
+    fn undercounted(format: Format, data_len: u64) -> Source {
+        let dir = std::env::temp_dir().join(format!(
+            "virtmanager-mcp-import-{}-{:?}",
+            std::process::id(),
+            format
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.img");
+        let bytes: Vec<u8> = (0..4 * MIB).map(|i| (i % 251) as u8 | 1).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        Source {
+            file,
+            path,
+            head: bytes[..image::HEAD_LEN].to_vec(),
+            checked: image::Checked {
+                format,
+                virtual_size: 4 * MIB,
+            },
+            file_len: 4 * MIB,
+            data_len,
+        }
+    }
+
+    #[test]
+    fn an_upload_stops_at_the_reservation_when_the_file_holds_more_than_the_check_found() {
+        let config = config();
+        for (format, dense) in [(Format::Raw, 0), (Format::Qcow2, MIB)] {
+            let source = undercounted(format, 64 * 1024);
+            let size = ImageSize::of(&source);
+            assert_eq!(size.dense, dense, "{format:?}");
+            let plan = plan_import(&config, &facts(vec![], 50), size, "t-img").unwrap();
+            assert_eq!(plan.reserve, 64 * 1024 + dense, "{format:?}");
+            let mut sink = Counted::default();
+            let err = image::send_sparse(
+                &mut sink,
+                &source.head,
+                &source.file,
+                source.plan(plan.budget),
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("has more data than it had when it was checked"),
+                "{format:?}: {msg}"
+            );
+            // Nothing past the reservation went out, so the pool cannot fill beyond what the import held.
+            assert!(
+                sink.data <= plan.reserve,
+                "{format:?}: sent {} of {}",
+                sink.data,
+                plan.reserve
+            );
+        }
     }
 
     #[test]
@@ -937,6 +1059,7 @@ mod tests {
         let size = ImageSize {
             virtual_size: 4 * GIB,
             data_len: GIB,
+            dense: 0,
         };
         let plain = import_reply(
             "t-img",

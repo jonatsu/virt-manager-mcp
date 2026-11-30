@@ -243,9 +243,10 @@ An import that would pass either is refused with the numbers, and so is one whos
 neither `manage.max_vms` nor `limits.max_disk_image_gib`, but it takes one of `limits.max_transfers`, and it shares
 the free space with `disk_image` copies: it reserves the data the image held when it was checked, and a copy that
 would pass the free space with the reservations running is refused, naming the figures. The upload stops with an
-error and deletes the volume when it sends more than the smaller of what `manage.max_template_gib` leaves and the free
-space, which happens when the file grows after the check. A call that finds every transfer slot taken deletes its
-record again and is refused.
+error and deletes the volume when it sends more data than that reservation, which happens when the file grows or
+fills in after the check, or sits on a filesystem that compresses and so reports less data than it holds. The first
+MiB of a qcow2 image goes as data whatever it holds, and the reservation includes it. A call that finds every
+transfer slot taken deletes its record again and is refused.
 
 A failed copy deletes the volume and the record. When the server cannot delete one, the error names the volume and the
 `virsh vol-delete` command that removes it. A record that cannot be written as `ready`, because it does not read
