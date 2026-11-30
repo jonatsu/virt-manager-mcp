@@ -1,7 +1,7 @@
 # Custom templates and images: implementation plan
 
 Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 9 are built
-and released (release A as 0.5.0, unit 9 in the interim 0.5.1). Unit 10 is next, after roadmap follow-ups 45, 38,
+and released (release A as 0.5.0, unit 9 in the interim 0.5.1). Unit 10 is next, after roadmap fixes 45, 38,
 39 and 44. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`, which owns behaviour,
 and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
@@ -206,7 +206,7 @@ its push and tag, waits for approval.
 | D | 22 to 26 | Snapshots and resets that keep variables and TPM state, the docs and the closing checks |
 
 Unit 9, the seal lock, is built in its place between A and B, but nothing uses it before C. Release A shipped as
-0.5.0. Unit 9 shipped in 0.5.1, an interim release with roadmap follow-up 40 (VNC displays), so release B holds units
+0.5.0. Unit 9 shipped in 0.5.1, an interim release with roadmap fix 40 (VNC displays), so release B holds units
 10 to 15 only.
 
 ## Units
@@ -1054,7 +1054,7 @@ the cloudbase-init probe, and the roadmap edit.
 7. **Roadmap.** Outcome 5 in `fork-roadmap.md` is marked done, with the exceptions below beside it, and the "Next"
    section follows.
 
-**Leaves out.** Device passthrough (follow-up 36) and the EK certificate.
+**Leaves out.** Device passthrough (fix 36) and the EK certificate.
 
 ## Exceptions the run records
 

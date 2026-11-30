@@ -2,7 +2,7 @@
 
 Status: accepted, after an architecture review.
 Once built, the code wins and this design follows it.
-Basis: roadmap follow-up 23 in [`fork-roadmap.md`](fork-roadmap.md), with evidence in
+Basis: roadmap fix 23 in [`fork-roadmap.md`](fork-roadmap.md), with evidence in
 [`2026-11-23-windows-handle-steps-probe.md`](../research/2026-11-23-windows-handle-steps-probe.md) and
 [`2026-11-23-windows-push-staging-probe.md`](../research/2026-11-23-windows-push-staging-probe.md).
 

@@ -26,7 +26,7 @@ builds, under BIOS, UEFI and UEFI with its own Secure Boot keys and a TPM, and t
 
 ## Decisions
 
-Device passthrough was settled in the same interview but is its own roadmap item, follow-up 36, outside this design.
+Device passthrough was settled in the same interview but is its own roadmap item, fix 36, outside this design.
 
 | Decision | Recommended | Chosen | Why | Status |
 | -- | -- | -- | -- | -- |

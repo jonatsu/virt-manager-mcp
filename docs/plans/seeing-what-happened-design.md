@@ -12,7 +12,7 @@ that usually follows it. It records libvirt's events for each VM (crashes, reboo
 tells an agent in the next reply about any event that agent did not cause, and lets `wait_for` wait for one. A new
 `vm_stats` tool reports CPU, memory, disk, network and filesystem use. VMs the server creates get a panic device and
 balloon statistics, so a guest panic becomes an event and guest memory becomes visible. The outcome lands in one run,
-after the run of follow-ups 17 and 19 to 21.
+after the run of fixes 17 and 19 to 21.
 
 ## Decisions
 
