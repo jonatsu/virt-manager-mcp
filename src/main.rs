@@ -13,6 +13,7 @@ mod fsops;
 mod graphics;
 mod guestpath;
 mod hypervisor;
+mod image;
 mod jobs;
 mod manage;
 mod mouse;
