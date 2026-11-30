@@ -15,7 +15,7 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
 - Use image, volume and template only as the Terms section of `docs/concepts.md` defines them.
 - Use Conventional Commits, one logical change per commit.
 - Record each change that operators or agents notice under `## Unreleased` in `CHANGELOG.md`, in the commit that makes
-  it. `CONTRIBUTING.md` defines the version rules and the release steps.
+  it. `CONTRIBUTING.md` defines the version rules, and `docs/how-to/release.md` the release steps.
 - Keep designs in `docs/plans/<name>-design.md` short and plain: summary, decisions, behaviour, invariants, risks,
   open questions. Do not use arc42 or other heavy document formats.
 - Write plans and designs in the project's own voice. State what holds and what was decided, not who decided it or
@@ -29,7 +29,7 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
   [the documentation index](docs/README.md).
 - Read when you plan, record or close work: [the roadmap](docs/plans/fork-roadmap.md).
 - Read before a libvirt-backed test: [the test bed](tests/testbed/README.md).
-- Read before a release or a version bump: [CONTRIBUTING.md](CONTRIBUTING.md).
+- Read before a release or a version bump: [the release steps](docs/how-to/release.md).
 
 ## Build gate
 

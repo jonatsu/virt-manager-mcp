@@ -194,8 +194,8 @@ These apply to every unit, which names only its additions.
 
 ## Release points
 
-The run cuts a release, by the steps in `CONTRIBUTING.md`, after each group of units below. Each release, with its push
-and tag, waits for approval.
+The run cuts a release, by the steps in `docs/how-to/release.md`, after each group of units below. Each release, with
+its push and tag, waits for approval.
 
 | Release | Units | What it delivers |
 | -- | -- | -- |

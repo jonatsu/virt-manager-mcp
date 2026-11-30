@@ -1,0 +1,5 @@
+# Blank issues stay on: the bug report is the only form, and questions and ideas need somewhere to go.
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/jonatsu/virt-manager-mcp/security/advisories/new
+    about: Report a vulnerability privately. Do not open a public issue for it.

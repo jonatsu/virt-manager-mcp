@@ -1,5 +1,5 @@
 # Build gate for every push and pull request to main, and for version tags, where
-# the release job publishes a GitHub release once the gate passes (CONTRIBUTING.md).
+# the release job publishes a GitHub release once the gate passes (docs/how-to/release.md).
 # The libvirt test bed (tests/testbed/) stays local, because hosted runners have no
 # VMs to drive. Actions are pinned by commit SHA; the comment names the release.
 name: CI

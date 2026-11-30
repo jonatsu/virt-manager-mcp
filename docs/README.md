@@ -37,3 +37,4 @@ with the [README](../README.md) to install the server and connect a first VM.
 - [Contributing](../CONTRIBUTING.md): how to send a change.
 - [Test bed](../tests/testbed/README.md): run the libvirt-backed test cases.
 - [Roadmap](plans/fork-roadmap.md): planned work and its evidence.
+- [Make a release](how-to/release.md): tag a version and publish its GitHub release.
