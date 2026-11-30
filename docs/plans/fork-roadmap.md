@@ -32,8 +32,9 @@ flowchart LR
 
 Work runs in this order, top to bottom.
 
-1. **Build units 10 to 15 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1. Its
-   [plan](custom-templates-implementation-plan.md) ships units 10 to 15 together as its next release.
+1. **Build units 16 to 26 of custom templates and images (outcome 5).** Units 1 to 9 shipped in 0.5.0 and 0.5.1, and
+   units 10 to 15 are committed as 0.6.0, which waits for its push and tag. Its
+   [plan](custom-templates-implementation-plan.md) ships units 9 and 16 to 21 as its next release, and 22 to 26 last.
 2. **Design several VMs together (outcome 6).** The design settles the open question under Outcomes.
 
 ### Waiting
