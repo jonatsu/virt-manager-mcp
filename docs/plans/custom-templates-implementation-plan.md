@@ -1137,6 +1137,9 @@ Judgement calls and parked questions:
 - Unit 10: `resolve`, `has_source` and `names` take `&Manage`, not `&Config`, because the server instructions only have
   `Manage`. `create_vm_from_template` resolves the template under the manage lock, so an unknown template is reported
   after the name, size and network checks. Undo: resolve before the lock.
+- Unit 11: a guard, `Made<T>` in `src/templates.rs`, deletes the volumes of a create that fails, and the create defines
+  the VM through `define_new_vm`. The create reply appends `; UEFI…`, `; TPM` and `; hibernation on`. A recorded
+  memory or vCPU value over the limit is refused after the template resolves, under the lock. Undo: revert `ba8723e`.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1150,7 +1153,7 @@ Judgement calls and parked questions:
 | 8 Firmware record in the owner element | `6132091`, `d630fa2`, `f614bb8`, `15549f3`, `e7824ba` | Gate green, 532 tests; the first start records `firmware_code` and a `firmware_sha256` equal to `sha256sum` of the code file; `uefi-vars`, `hibernate`, `templates-reset-uefi` and `tpm` pass (18 passed, `tpm-refused` skipped), including a reset of a running recorded VM that keeps its record | `code-reviewer` (Sonnet): request changes; the blocking finding (a reset of a running VM dropped the record) and the should-fix findings (no `can_manage` check, a stale redefine) fixed in `d630fa2`, `f614bb8`, `15549f3` |
 | 9 Capture mark, capture lock and refusals | `498fb23`, `bb793d8`, `91c91d7`, `68fc45f`, `2d6bd46` | Gate green, 576 tests; a hand-written live mark refused every changing call and the expiry sweep and left the definition unchanged, a stale mark was cleared, an unreadable one refused; `manage-lock` passes, and the capped cases pass with `max_vms` raised in scratch copies, because the kept owned VMs `t-win11net` and `cachyos-gnome` fill the cap (follow-up 38) | `code-reviewer` (Sonnet, not Opus, under the safeguard rule): no deadlock or coverage hole; its should-fix findings (start and stop of unowned VMs took the lock, expiry counted a deleted VM as failed) and two nits fixed in `bb793d8`, `91c91d7`, `68fc45f` |
 | 10 Resolver and `agent_templates` | `3b91929` | Gate green, 592 tests, also on Rust 1.94; `templates-create`, `templates-reset`, `templates-reset-missing`, `agent-templates-gating` and `agent-templates-gating-config` pass | Self-review by the main session; the worker wrote the tests first |
-| 11 Config templates: hardware |  |  |  |
+| 11 Config templates: hardware | `ba8723e`, `b754312` | Gate green, 604 tests, also on Rust 1.94; `templates-hardware`, `hibernate` with its template part, `tpm`, `templates-tpm`, `templates-create`, `templates-reset` and `uefi-vars` pass; `tpm-refused` skips because the gate passes | Self-review by the main session; tests were written beside the code, not first |
 | 12 Config templates: seed and raw disks |  |  |  |
 | 13 Template records and the pool resolver |  |  |  |
 | 14 Image source checks |  |  |  |
