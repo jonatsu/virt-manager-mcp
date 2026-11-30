@@ -286,6 +286,9 @@ pub struct Limits {
     pub max_transfers: usize,
     /// Most events the server keeps for each VM; older ones are dropped and counted.
     pub max_events: usize,
+    /// Most GiB of data a `create_vm` `disk_image` upload may carry. The upload runs inside the call, so the cap keeps
+    /// it inside a client's call timeout at disk speed; a larger image goes through a template.
+    pub max_disk_image_gib: u64,
 }
 
 /// What libvirt does with a VM the server created when its guest crashes.
@@ -382,6 +385,7 @@ impl Default for Limits {
             max_pull_entries: 100_000,
             max_transfers: 4,
             max_events: 256,
+            max_disk_image_gib: 8,
         }
     }
 }
@@ -451,6 +455,9 @@ impl Config {
         }
         if self.limits.max_wait_secs == 0 {
             bail!("limits.max_wait_secs must be positive");
+        }
+        if self.limits.max_disk_image_gib == 0 {
+            bail!("limits.max_disk_image_gib must be positive");
         }
         canonicalize_dirs(&mut self.host_share_dirs, "host_share_dirs")?;
         canonicalize_dirs(&mut self.manage.iso_dirs, "manage.iso_dirs")?;
@@ -840,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn max_disk_image_gib_defaults_to_8_and_refuses_zero() {
+        assert_eq!(parse("").unwrap().limits.max_disk_image_gib, 8);
+        assert_eq!(
+            parse("[limits]\nmax_disk_image_gib = 20")
+                .unwrap()
+                .limits
+                .max_disk_image_gib,
+            20
+        );
+        let err = parse("[limits]\nmax_disk_image_gib = 0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("limits.max_disk_image_gib must be positive"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn templates_parse_with_defaults() {
         let config = parse(
             r#"
@@ -1044,6 +1070,8 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         assert!(config.manage.templates.is_empty());
         assert!(!config.manage.agent_templates);
+        assert_eq!(config.limits.max_disk_image_gib, 8);
+        assert!(include_str!("../config.example.toml").contains("max_disk_image_gib = 8"));
     }
 
     #[test]

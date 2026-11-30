@@ -28,6 +28,7 @@ use crate::events::{self, Cause, Events, Kind, Record};
 use crate::graphics::DisplayKind;
 use crate::guestpath::GuestPath;
 use crate::hypervisor::{self, Hypervisor};
+use crate::image::ForcedFormat;
 use crate::start::Starting;
 use crate::templates;
 use crate::{
@@ -529,8 +530,19 @@ pub struct CreateVmParams {
     pub os: OsKind,
     pub vcpus: u32,
     pub memory_mib: u64,
-    /// Size of the system disk (a new qcow2 volume in the disk pool).
-    pub disk_gib: u64,
+    /// Size of the system disk, a new empty qcow2 volume in the disk pool. Needed unless `disk_image` is given, and
+    /// refused beside it.
+    pub disk_gib: Option<u64>,
+    /// A disk image on the host, an absolute path inside the server's `host_share_dirs`, whose copy becomes the VM's
+    /// system disk and goes with the VM. The file is raw or qcow2, read from its content: an image that names a backing
+    /// file or an external data file, is encrypted or compressed, or is another format is refused. The copy is sparse,
+    /// runs inside the call and is limited to `limits.max_disk_image_gib` GiB of data; a larger image goes through a
+    /// template. Its virtual size, in place of `disk_gib`, must fit `manage.max_disk_gib`. Boot it with the
+    /// `firmware` the image was built for.
+    pub disk_image: Option<String>,
+    /// With `disk_image`: `"raw"` treats the file as a raw image and refuses one that starts with the qcow2 magic.
+    /// Leave it out to let the server read the format from the file.
+    pub format: Option<ForcedFormat>,
     /// Default uefi.
     #[serde(default)]
     pub firmware: Firmware,
@@ -1952,11 +1964,13 @@ impl VirtServer {
             destructive_hint = false,
             idempotent_hint = false
         ),
-        description = "Create a new VM (shut off; start it with start_vm). It gets a new qcow2 system disk, an empty \
+        description = "Create a new VM (shut off; start it with start_vm). It gets a new empty qcow2 system disk of \
+        disk_gib, or, with disk_image, a sparse copy of a raw or qcow2 image from the host's share directories that goes \
+        with the VM, an empty \
         or ISO-loaded SATA CD-ROM it boots from after the disk (driver_iso and up to 4 extra_isos add more), a virtio NIC, the QEMU guest agent channel, a serial \
         console and a SPICE display (display: \"vnc\" or \"both\" gives a VNC display on 127.0.0.1 instead or as well). \
-        The guest agent must still be installed inside the guest. Limits and allowed \
-        networks are named in the server instructions."
+        The guest agent must still be installed inside the guest. The copy of a disk_image runs inside the call. \
+        Limits and allowed networks are named in the server instructions."
     )]
     async fn create_vm(
         &self,
@@ -1970,7 +1984,7 @@ impl VirtServer {
                     windows: p.os == OsKind::Windows,
                     vcpus: p.vcpus,
                     memory_mib: p.memory_mib,
-                    disk_gib: p.disk_gib,
+                    disk: manage::disk_source(p.disk_gib, p.disk_image, p.format)?,
                     uefi: p.firmware == Firmware::Uefi,
                     tpm: p.tpm,
                     secure_boot: p.secure_boot,
@@ -3065,6 +3079,44 @@ mod tests {
         for bad in [json!("/isos/a.iso"), json!([1]), json!({"a": 1})] {
             assert!(base(Some(bad.clone())).is_err(), "{bad} was accepted");
         }
+    }
+
+    #[test]
+    fn create_vm_takes_a_disk_size_or_an_image() {
+        let base = |extra: Value| {
+            let mut params = json!({ "name": "t-x", "os": "linux", "vcpus": 1, "memory_mib": 512 });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<CreateVmParams>(params)
+        };
+        let sized = base(json!({ "disk_gib": 4 })).unwrap();
+        assert_eq!(
+            (sized.disk_gib, sized.disk_image.as_deref()),
+            (Some(4), None)
+        );
+        assert!(sized.format.is_none());
+        let imaged = base(json!({ "disk_image": "/share/a.img", "format": "raw" })).unwrap();
+        assert_eq!(imaged.disk_image.as_deref(), Some("/share/a.img"));
+        assert_eq!(imaged.format, Some(ForcedFormat::Raw));
+        for bad in [
+            json!({ "disk_image": "/share/a.img", "format": "qcow2" }),
+            json!({ "disk_image": "/share/a.img", "format": "vmdk" }),
+            json!({ "disk_gib": 4, "image": "/share/a.img" }),
+        ] {
+            assert!(base(bad.clone()).is_err(), "{bad} was accepted");
+        }
+        // Neither field is required by the schema: manage::disk_source refuses a call with both or neither.
+        let schema = serde_json::to_value(schemars::schema_for!(CreateVmParams)).unwrap();
+        let required = schema["required"].as_array().unwrap();
+        for name in ["disk_gib", "disk_image", "format"] {
+            assert!(!required.iter().any(|r| r == name), "{name} is required");
+        }
+        assert_eq!(
+            schema["properties"]["disk_image"]["type"],
+            json!(["string", "null"])
+        );
     }
 
     #[test]

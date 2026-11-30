@@ -5,6 +5,8 @@ uri = "qemu:///system"
 allowed_vms = ["t-listed"]
 power_vms = ["t-listed"]
 share_project_dir = false
+# run-all.sh sets this for the image cases to the directory it builds the images in.
+host_share_dirs = []
 read_only = false
 
 [manage]

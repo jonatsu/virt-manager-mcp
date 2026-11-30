@@ -1,0 +1,28 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idc",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/sparse.img"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "limits.max_disk_image_gib = 1",
+        "template_create",
+        "GiB of data"
+      ]
+    }
+  },
+  {
+    "tool": "list_vms",
+    "args": {},
+    "expect": {
+      "absent": "t-idc"
+    }
+  }
+]

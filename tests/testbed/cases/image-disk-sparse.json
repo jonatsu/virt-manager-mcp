@@ -1,0 +1,43 @@
+[
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idsp",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/sparse.img"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-idsp'",
+        "copied from",
+        "raw disk"
+      ]
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idq",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 1024,
+      "firmware": "bios",
+      "disk_image": "${share}/debian13.qcow2"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-idq'",
+        "qcow2 disk"
+      ]
+    }
+  }
+]

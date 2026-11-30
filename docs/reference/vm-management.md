@@ -30,13 +30,14 @@ VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VM
 
 ## Create a VM
 
-`create_vm` takes a name, `os` (`linux` or `windows`), vCPUs, memory, disk size, `firmware`, an optional TPM 2.0, an
-install ISO and a network. It also takes a second driver ISO, such as `virtio-win.iso` for Windows, and up to four
-`extra_isos`, such as an answer-file ISO. The VM is created shut off.
+`create_vm` takes a name, `os` (`linux` or `windows`), vCPUs, memory, either a disk size or a disk image,
+`firmware`, an optional TPM 2.0, an install ISO and a network. It also takes a second driver ISO, such as
+`virtio-win.iso` for Windows, and up to four `extra_isos`, such as an answer-file ISO. The VM is created shut off.
 
 Every VM gets a q35 machine with the host's CPU model, its vCPUs as the cores of one socket, and these devices:
 
-- a virtio disk, which is a new qcow2 volume `<name>.qcow2` in `disk_pool`;
+- a system disk, which is a new qcow2 volume `<name>.qcow2` in `disk_pool` or a copy of an image
+  ([below](#boot-from-a-disk-image)), on the virtio bus;
 - a SATA CD-ROM that the VM boots from after the disk;
 - a virtio network interface, the guest agent channel and a serial console;
 - a display, SPICE by default;
@@ -56,6 +57,33 @@ crashed event. Linux and Windows guests differ in three places:
 
 The driver ISO and each extra ISO are read-only SATA CD-ROMs after the install drive. The install drive is the only
 CD-ROM the VM boots from. The q35 SATA controller has six ports, one per CD-ROM or SATA disk.
+
+### Boot from a disk image
+
+`disk_gib` makes a new empty disk. `disk_image` instead makes the VM's system disk a copy of an image file on the host,
+such as one built with a tool outside libvirt. The two are exclusive, and the call needs one of them. The image's own
+virtual size is the disk's size, so it must fit `manage.max_disk_gib`.
+
+The file must be a raw or qcow2 image inside `host_share_dirs`, and it may not lie in any libvirt storage pool's
+directory. The server reads the format from the file: a qcow2 header means qcow2, and anything else is raw. Pass
+`format: "raw"` to refuse a file that starts with the qcow2 magic instead of reading it as qcow2. The server refuses
+these, naming the reason:
+
+- a qcow2 image that names a backing file or an external data file, or that is encrypted;
+- a file in another image format, such as VMDK or VHD, and a compressed file, which you decompress first;
+- a path outside `host_share_dirs`, including a symlink that leads out of it.
+
+The copy runs inside the call, on its own libvirt connection and without the management lock, which the call takes only
+to define the VM. It is sparse: runs of zeros in the image become holes, so a raw image costs about its data. The
+volume is `<name>.img` for raw and `<name>.qcow2` for qcow2, in `disk_pool`, and the VM's definition names the format,
+so libvirt never has to guess it. The copy belongs to the VM, and `delete_vm` removes it. The server refuses a volume
+of that name that already exists, names it, and leaves it alone: remove it with the `virsh vol-delete` command in the
+error. Before the copy starts, the call checks the pool's free space for an ordinary user. After the copy, it reads the
+volume back from libvirt, and deletes it and fails when libvirt shows a backing file or another format. A failure at any
+step deletes the volume.
+
+`limits.max_disk_image_gib`, 8 by default, caps the data in the image, which keeps the copy within a client's call
+timeout. A larger image is refused.
 
 ### Firmware and Secure Boot
 
@@ -256,8 +284,8 @@ The same applies to VMs in `manage_vms`.
 
 ## Limits
 
-`max_vcpus`, `max_memory_mib` and `max_disk_gib` apply to create and reconfigure. `max_vms` caps how many VMs the
-server created may exist at once.
+`max_vcpus`, `max_memory_mib` and `max_disk_gib` apply to create and reconfigure; for `disk_image`, `max_disk_gib`
+applies to the image's virtual size. `max_vms` caps how many VMs the server created may exist at once.
 
 When you set `max_total_memory_mib`, it caps the memory of every VM the server created that runs, is paused or is
 suspended, taken together. Every start of such a VM checks it. That covers `start_vm`, `create_vm_from_template`,

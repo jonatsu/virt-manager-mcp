@@ -1,0 +1,155 @@
+[
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-id1",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 1024,
+      "firmware": "bios",
+      "disk_image": "${share}/debian13.img"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-id1'",
+        "copied from",
+        "raw disk"
+      ]
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-id1",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-id1': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-id1",
+      "command": "lsblk -ndo NAME,SIZE,TRAN /dev/vda; findmnt -no SOURCE,FSTYPE /"
+    },
+    "expect": {
+      "contains": [
+        "vda",
+        "3G",
+        "\"exit_code\":0"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-id1",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-id1' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-id1"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-id1'",
+        "t-id1.img"
+      ]
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-id2",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 1024,
+      "firmware": "uefi",
+      "disk_image": "${share}/debian13.img",
+      "secure_boot": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-id2'",
+        "copied from",
+        "raw disk"
+      ]
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-id2",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-id2': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-id2",
+      "command": "ls /sys/firmware/efi >/dev/null && echo uefi; lsblk -ndo NAME /dev/vda"
+    },
+    "expect": {
+      "contains": [
+        "uefi",
+        "vda",
+        "\"exit_code\":0"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-id2",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-id2' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-id2"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-id2'",
+        "t-id2.img"
+      ]
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "__time__"
+  }
+]

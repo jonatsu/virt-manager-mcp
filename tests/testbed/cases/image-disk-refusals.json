@@ -1,0 +1,216 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "/etc/hostname"
+    },
+    "expect": {
+      "error": true,
+      "contains": "host_share_dirs"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/link-outside.img"
+    },
+    "expect": {
+      "error": true,
+      "contains": "host_share_dirs"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/backing.qcow2"
+    },
+    "expect": {
+      "error": true,
+      "contains": "backing file"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/datafile.qcow2"
+    },
+    "expect": {
+      "error": true,
+      "contains": "external data file"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/encrypted.qcow2"
+    },
+    "expect": {
+      "error": true,
+      "contains": "encrypted"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/tiny.qcow2",
+      "format": "raw"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "declared raw",
+        "qcow2 magic"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/debian13.img.zst"
+    },
+    "expect": {
+      "error": true,
+      "contains": "decompress"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/no-such-file.img"
+    },
+    "expect": {
+      "error": true,
+      "contains": "No such file"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/big-virtual.qcow2"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "manage.max_disk_gib",
+        "11."
+      ]
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/tiny.qcow2",
+      "disk_gib": 1
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "disk_gib",
+        "disk_image",
+        "exclude each other"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "give either disk_gib"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_gib": 1,
+      "format": "raw"
+    },
+    "expect": {
+      "error": true,
+      "contains": "format applies to disk_image"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idr",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/tiny.qcow2",
+      "format": "qcow2"
+    },
+    "expect": {
+      "error": true
+    }
+  },
+  {
+    "tool": "list_vms",
+    "args": {},
+    "expect": {
+      "absent": "t-idr"
+    }
+  }
+]

@@ -33,6 +33,16 @@ Notable changes for people who run the server and for the agents that use it, ne
   agent-made templates that are still building, do not read or are missing a volume, with the reason. No tool makes a
   template yet.
 
+- `create_vm` has a new parameter `disk_image`: a raw or qcow2 image from `host_share_dirs` that becomes the VM's own
+  system disk and goes with the VM. The server reads the format from the file; the new `format: "raw"` refuses a file
+  that starts with the qcow2 magic instead of reading it as qcow2. The copy is sparse, runs inside the call and takes
+  the management lock only to define the VM. An image with a backing file or an external data file, an encrypted or
+  compressed image, another image format, and a file outside `host_share_dirs` or in a storage pool are refused.
+  `disk_gib` is no longer required, and it is refused beside `disk_image`.
+
+- `limits.max_disk_image_gib`, 8 by default, caps the data a `disk_image` may carry, and the image's virtual size must
+  fit `manage.max_disk_gib`. A larger image is refused.
+
 ### Fixed
 
 - A Windows VM the server creates uses every vCPU it is given. New VMs present their vCPUs as the cores of one

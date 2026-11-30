@@ -44,7 +44,7 @@ readonly UNITS=(
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
   diag-hidden
-  agent-templates-gating
+  agent-templates-gating image-disk
   screen-installer screen-windows win-exec win-screen win-network win-rdp
 )
 # Memory the host must have available before an OCR case starts its VM, in MiB: the VM's own plus 1 GiB.
@@ -56,6 +56,7 @@ declare -A MEMBERS=(
   ["display"]="display display-after"
   ["display-password"]="display-password display-clipboard display-spicevmc display-saved display-vnc-managed display-vnc-unmanaged"
   ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
+  ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
@@ -1349,6 +1350,144 @@ unit_agent_templates_gating() {
   vsh vol-delete --pool "${POOL}" tpl@t-broken.meta > /dev/null || record agent-templates-gating failed "could not delete tpl@t-broken.meta"
 }
 
+# The directory the image cases read host images from, in the repository on the disk filesystem, not on tmpfs, which
+# uses RAM. The large images stay between runs, and .scratch/ is not tracked.
+readonly SHARE=${REPO}/.scratch/testbed-share
+readonly MIB=1048576
+
+# Builds the images the image cases use in ${SHARE}. debian13.qcow2 is a download of the template volume, which the
+# pool file's owner keeps the account from reading, and debian13.img is its raw conversion, which skips zero blocks.
+# sparse.img is a 4 GiB raw file with 1040 MiB of random data at its start and 1 MiB at 3 GiB. The large images stay
+# when they exist; the small refusal images are made again each run.
+build_share_images() {
+  mkdir -p -- "${SHARE}" || return 1
+  if [[ ! -s ${SHARE}/debian13.qcow2 || ! -s ${SHARE}/debian13.img ]]; then
+    rm -f -- "${SHARE:?}/debian13.qcow2" "${SHARE:?}/debian13.img" "${SHARE:?}/debian13.part"
+    vsh vol-download --pool "${POOL}" "${TEMPLATE}" "${SHARE}/debian13.part" \
+      && qemu-img convert -O raw "${SHARE}/debian13.part" "${SHARE}/debian13.img" \
+      && mv -- "${SHARE}/debian13.part" "${SHARE}/debian13.qcow2" || return 1
+  fi
+  if [[ ! -s ${SHARE}/sparse.img ]]; then
+    rm -f -- "${SHARE:?}/sparse.part"
+    truncate -s 4G "${SHARE}/sparse.part" \
+      && dd if=/dev/urandom of="${SHARE}/sparse.part" bs=1M count=1040 conv=notrunc status=none \
+      && dd if=/dev/urandom of="${SHARE}/sparse.part" bs=1M count=1 seek=3072 conv=notrunc status=none \
+      && mv -- "${SHARE}/sparse.part" "${SHARE}/sparse.img" || return 1
+  fi
+  local small
+  for small in backing.qcow2 datafile.qcow2 datafile.bin encrypted.qcow2 tiny.qcow2 big-virtual.qcow2 link-outside.img; do
+    rm -f -- "${SHARE:?}/${small}"
+  done
+  qemu-img create -q -f qcow2 -b debian13.qcow2 -F qcow2 "${SHARE}/backing.qcow2" \
+    && qemu-img create -q -f qcow2 -o data_file="${SHARE}/datafile.bin" "${SHARE}/datafile.qcow2" 1G \
+    && qemu-img create -q -f qcow2 --object secret,id=sec0,data=testbed -o encrypt.format=luks,encrypt.key-secret=sec0 \
+      "${SHARE}/encrypted.qcow2" 1G \
+    && qemu-img create -q -f qcow2 "${SHARE}/tiny.qcow2" 1G \
+    && qemu-img create -q -f qcow2 "${SHARE}/big-virtual.qcow2" 11G \
+    && ln -s /etc/hostname "${SHARE}/link-outside.img"
+}
+
+# The names of the volumes in the pool, sorted, one per line.
+pool_volumes() { vsh vol-list "${POOL}" | awk '{ print $1 }' | sort; }
+
+# Reads the Capacity or Allocation of volume $2 in bytes, given the field name $1.
+vol_bytes() { vsh vol-info --bytes --pool "${POOL}" "$2" | awk -v field="$1:" '$1 == field { print $2 }'; }
+
+# Whether the $3 bytes at offset $2 of volume $1 equal the bytes of file $4 from its offset $5. The volume is read with
+# virsh vol-download, since the pool file is not readable by this account.
+vol_part_equals() { # volume offset length file file_offset
+  local part=${WORK}/vol.part status
+  vsh vol-download --pool "${POOL}" "$1" "${part}" --offset "$2" --length "$3" > /dev/null || return 1
+  cmp -s -n "$3" -i "0:$5" "${part}" "$4"
+  status=$?
+  rm -f -- "${part}"
+  return "${status}"
+}
+
+# After create_vm made t-idsp.img from sparse.img: libvirt shows the raw volume as sparse as its source, 4 GiB in
+# capacity and about 1 GiB allocated, and the data and the holes read back as the file holds them.
+check_sparse_import() {
+  local vol=t-idsp.img capacity allocation
+  capacity=$(vol_bytes Capacity "${vol}")
+  allocation=$(vol_bytes Allocation "${vol}")
+  if [[ -z ${capacity} || -z ${allocation} ]]; then
+    record image-disk-sparse failed "no volume ${vol}"
+    return
+  fi
+  echo "sparse check: ${vol} Capacity ${capacity} B, Allocation ${allocation} B" | tee -a "${WORK}/logs/image-disk-sparse.out"
+  ((capacity == 4096 * MIB)) || record image-disk-sparse failed "capacity ${capacity} is not 4 GiB"
+  ((allocation >= 1041 * MIB && allocation <= 1100 * MIB)) \
+    || record image-disk-sparse failed "allocation ${allocation} is not about 1 GiB"
+  vol_part_equals "${vol}" 0 $((1040 * MIB)) "${SHARE}/sparse.img" 0 \
+    || record image-disk-sparse failed "the data at the start differs from the source"
+  vol_part_equals "${vol}" $((3072 * MIB)) "${MIB}" "${SHARE}/sparse.img" $((3072 * MIB)) \
+    || record image-disk-sparse failed "the data at 3 GiB differs from the source"
+  vol_part_equals "${vol}" $((2048 * MIB)) "${MIB}" /dev/zero 0 \
+    || record image-disk-sparse failed "the hole at 2 GiB does not read as zeros"
+  vol_part_equals "${vol}" $((4095 * MIB)) "${MIB}" /dev/zero 0 \
+    || record image-disk-sparse failed "the trailing hole does not read as zeros"
+}
+
+# After create_vm made t-idq.qcow2 from debian13.qcow2: the capacity is the image's virtual size, and the volume holds
+# the same disk as the source, which qemu-img compare reads as the guest would.
+check_qcow2_import() {
+  local vol=t-idq.qcow2 copy=${WORK}/idq.qcow2 capacity virtual
+  capacity=$(vol_bytes Capacity "${vol}")
+  if [[ -z ${capacity} ]]; then
+    record image-disk-sparse failed "no volume ${vol}"
+    return
+  fi
+  virtual=$(qemu-img info --output=json "${SHARE}/debian13.qcow2" | jq -r '."virtual-size"')
+  echo "qcow2 check: ${vol} Capacity ${capacity} B, source virtual size ${virtual} B" | tee -a "${WORK}/logs/image-disk-sparse.out"
+  [[ ${capacity} == "${virtual}" ]] || record image-disk-sparse failed "capacity ${capacity} is not the virtual size ${virtual}"
+  if vsh vol-download --pool "${POOL}" "${vol}" "${copy}" > /dev/null; then
+    qemu-img check "${copy}" > /dev/null 2>&1 || record image-disk-sparse failed "qemu-img check finds the uploaded qcow2 damaged"
+    qemu-img compare -f qcow2 -F qcow2 "${SHARE}/debian13.qcow2" "${copy}" > /dev/null \
+      || record image-disk-sparse failed "the uploaded qcow2 differs from its source"
+  else
+    record image-disk-sparse failed "could not download ${vol}"
+  fi
+  rm -f -- "${copy}"
+}
+
+# image-disk makes VMs with create_vm disk_image from the images build_share_images writes, under
+# config-agent-templates.toml with host_share_dirs set to ${SHARE}. The refusals and the cap, which is 1 GiB in the
+# second config, leave no volume in the pool. The boots follow, then the sparse raw import and the qcow2 import, which
+# this unit checks against their sources before image-disk-after boots the qcow2 VM and deletes both. Afterwards the
+# pool lists what it listed before.
+unit_image_disk() {
+  local config=${WORK}/config-image-disk.toml cap_config=${WORK}/config-image-disk-cap.toml avail before after
+  avail=$(avail_mib)
+  if ((avail < 2048)); then
+    record image-disk failed "needs 2048 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  if ! build_share_images; then
+    record image-disk failed "could not build the images in ${SHARE}"
+    return
+  fi
+  if ! sed "s|^host_share_dirs = \\[\\]\$|host_share_dirs = [\"${SHARE}\"]|" "${TESTBED}/config-agent-templates.toml" > "${config}" \
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${config}"; then
+    record image-disk failed "could not write ${config}"
+    return
+  fi
+  { cat -- "${config}" && printf '\n[limits]\nmax_disk_image_gib = 1\n'; } > "${cap_config}"
+  printf '{"share": "%s"}\n' "${SHARE}" > "${WORK}/vars.json"
+  before=$(pool_volumes)
+  run_case image-disk-refusals "${config}"
+  run_case image-disk-cap "${cap_config}"
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] || record image-disk-cap failed "a refused create left a volume in ${POOL}"
+  run_case image-disk "${config}"
+  run_case image-disk-sparse "${config}"
+  check_sparse_import
+  check_qcow2_import
+  run_case image-disk-after "${config}"
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] || record image-disk-after failed "the pool lists other volumes than before the cases"
+  rm -f -- "${WORK:?}/vars.json"
+}
+
 # trial-deb13 is outside config-templates.toml's allowed_vms. It starts from virsh while the case's server runs and
 # creates t-dh, whose start is the positive control: the worker records events in that run, and no reply names
 # trial-deb13.
@@ -1425,6 +1564,7 @@ run_unit() {
     diag-stats) unit_diag_stats ;;
     diag-hidden) unit_diag_hidden ;;
     agent-templates-gating) unit_agent_templates_gating ;;
+    image-disk) unit_image_disk ;;
     transfer-* | addresses) unit_transfer "$1" ;;
     manage-lock) unit_manage_lock ;;
     memory-cap) unit_memory_cap ;;

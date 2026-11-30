@@ -19,7 +19,8 @@ The server refuses a file with an unknown key.
   which may also record `memory_mib`, `vcpus`, `tpm`, `hibernate` and `seed`; `manage.agent_templates` is the switch for
   templates that agents make, and it needs `manage.create`;
 - `[limits]`: timeouts and size caps, such as `exec_timeout_secs`, `max_output_bytes`, `max_wait_secs` and
-  `max_pull_bytes`, and `console_log_bytes` for the console logs written to the first pull directory;
+  `max_pull_bytes`, `max_disk_image_gib` for the data a `create_vm` `disk_image` may copy, and `console_log_bytes` for
+  the console logs written to the first pull directory;
 - `[display]`: `ocr_models`, the directory of text recognition models for the `screen_text` wait condition;
 - `[http]`: `bind`, which defaults to `127.0.0.1:8765`, and `token`, which the HTTP transport requires.
 

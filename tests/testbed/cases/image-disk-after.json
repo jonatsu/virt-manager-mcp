@@ -1,0 +1,63 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-idq",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-idq': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-idq",
+      "command": "lsblk -ndo NAME,SIZE /dev/vda; findmnt -no SOURCE,FSTYPE /"
+    },
+    "expect": {
+      "contains": [
+        "vda",
+        "3G",
+        "\"exit_code\":0"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-idq",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-idq' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-idsp"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-idsp'",
+        "t-idsp.img"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-idq"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-idq'",
+        "t-idq.qcow2"
+      ]
+    }
+  }
+]

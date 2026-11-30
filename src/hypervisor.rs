@@ -67,7 +67,6 @@ impl Hypervisor {
     /// # Errors
     ///
     /// Fails when libvirt refuses the connection.
-    #[expect(dead_code, reason = "first caller: create_vm disk_image")]
     pub fn open_private(&self) -> Result<Connect> {
         open(&self.config.uri)
     }

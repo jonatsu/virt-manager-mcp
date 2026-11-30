@@ -29,6 +29,7 @@ use crate::config::{Firmware, GuestOs, Manage, OnCrash, SecureBoot, Seed, is_hos
 use crate::firmware;
 use crate::graphics::{self, DisplayKind};
 use crate::hypervisor::{self, Hypervisor};
+use crate::image::{self, ForcedFormat, Format, Source};
 use crate::seed;
 use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
@@ -618,7 +619,8 @@ pub struct NewVm {
     pub windows: bool,
     pub vcpus: u32,
     pub memory_mib: u64,
-    pub disk_gib: u64,
+    /// The system disk: a new empty one, or a copy of an image.
+    pub disk: NewDisk,
     pub uefi: bool,
     pub tpm: bool,
     /// Only a UEFI VM may have it off or in setup mode.
@@ -634,12 +636,22 @@ pub struct NewVm {
     pub network: Option<String>,
 }
 
-pub fn create(hv: &Hypervisor, vm: NewVm) -> Result<String> {
+/// The host paths and the network a create resolved from its parameters.
+struct CreatePaths {
+    iso: Option<PathBuf>,
+    driver_iso: Option<PathBuf>,
+    extra_isos: Vec<PathBuf>,
+    network: Option<String>,
+}
+
+pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
     let m = &hv.config.manage;
     check_vm_name(&vm.name, "VM name")?;
     check_vcpus(m, vm.vcpus)?;
     check_memory(m, vm.memory_mib)?;
-    check_disk(m, vm.disk_gib)?;
+    if let NewDisk::Empty { gib } = &vm.disk {
+        check_disk(m, *gib)?;
+    }
     check_secure_boot(vm.uefi, vm.secure_boot)?;
     check_extra_isos(&vm.extra_isos)?;
     // The installer drive is always there, empty without an ISO.
@@ -647,116 +659,350 @@ pub fn create(hv: &Hypervisor, vm: NewVm) -> Result<String> {
         &vm.name,
         1 + usize::from(vm.driver_iso.is_some()) + vm.extra_isos.len(),
     )?;
-    let iso = vm
-        .iso
-        .as_deref()
-        .map(|p| hv.config.iso_file(p))
-        .transpose()?;
-    let driver_iso = vm
-        .driver_iso
-        .as_deref()
-        .map(|p| hv.config.iso_file(p))
-        .transpose()?;
-    let extra_isos = vm
-        .extra_isos
-        .iter()
-        .map(|p| hv.config.iso_file(p))
-        .collect::<Result<Vec<_>>>()?;
-    let network = match vm.network.clone() {
-        Some(n) => Some(n),
-        None => m.networks.first().cloned(),
+    let paths = CreatePaths {
+        iso: vm
+            .iso
+            .as_deref()
+            .map(|p| hv.config.iso_file(p))
+            .transpose()?,
+        driver_iso: vm
+            .driver_iso
+            .as_deref()
+            .map(|p| hv.config.iso_file(p))
+            .transpose()?,
+        extra_isos: vm
+            .extra_isos
+            .iter()
+            .map(|p| hv.config.iso_file(p))
+            .collect::<Result<Vec<_>>>()?,
+        network: match vm.network.take() {
+            Some(n) => Some(n),
+            None => m.networks.first().cloned(),
+        },
     };
+    match &vm.disk {
+        NewDisk::Empty { gib } => create_empty(hv, &vm, &paths, *gib),
+        NewDisk::Image { path, forced_raw } => {
+            create_from_image(hv, &vm, &paths, path, *forced_raw)
+        }
+    }
+}
 
+/// Checks what a create needs before it makes anything: the network, a free name and room under `max_vms`. Returns
+/// the disk pool.
+fn check_create_room(
+    hv: &Hypervisor,
+    conn: &Connect,
+    vm: &NewVm,
+    paths: &CreatePaths,
+) -> Result<StoragePool> {
+    let m = &hv.config.manage;
+    if let Some(n) = &paths.network {
+        check_network(conn, m, n)?;
+    }
+    if Domain::lookup_by_name(conn, &vm.name).is_ok() {
+        bail!("a VM named '{}' already exists", vm.name);
+    }
+    let owned = conn
+        .list_all_domains(0)?
+        .iter()
+        .filter(|d| is_owned(d))
+        .count();
+    if owned >= m.max_vms as usize {
+        bail!(
+            "this server already has {owned} VMs (manage.max_vms = {}); delete one first",
+            m.max_vms
+        );
+    }
+    disk_pool(conn, m)
+}
+
+/// A VM with a new empty qcow2 disk, all under the manage lock.
+fn create_empty(hv: &Hypervisor, vm: &NewVm, paths: &CreatePaths, gib: u64) -> Result<String> {
+    let m = &hv.config.manage;
     let _guard = lock_for_create(hv)?;
     hv.with_conn(|conn| {
-        if let Some(n) = &network {
-            check_network(conn, m, n)?;
-        }
-        if Domain::lookup_by_name(conn, &vm.name).is_ok() {
-            bail!("a VM named '{}' already exists", vm.name);
-        }
-        let owned = conn.list_all_domains(0)?.iter().filter(|d| is_owned(d)).count();
-        if owned >= m.max_vms as usize {
-            bail!("this server already has {owned} VMs (manage.max_vms = {}); delete one first", m.max_vms);
-        }
-        let pool = disk_pool(conn, m)?;
+        let pool = check_create_room(hv, conn, vm, paths)?;
         if vm.uefi {
             check_no_leftover_vars(hv, &pool, &vm.name)?;
         }
         // The TPM state is made before anything is created in the pool, so a missing swtpm-tools or swtpm user fails
         // a create that has nothing to undo.
-        let tpm_state = if vm.tpm {
-            tpm::check_libvirt(conn.get_lib_version()?)?;
-            check_no_leftover_tpm(hv, &pool, &vm.name)?;
-            Some((tpm::swtpm_ids()?, tpm::generate_state()?))
-        } else {
-            None
-        };
+        let tpm_state = prepare_tpm(hv, conn, &pool, vm)?;
         let vol_name = format!("{}.qcow2", vm.name);
-        let vol = create_volume(&pool, &vol_name, vm.disk_gib)?;
-        let tpm_vol = match make_tpm_volume(conn, &pool, &vm.name, tpm_state.as_ref()) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = vol.delete(0);
-                return Err(e);
-            }
+        let vol = create_volume(&pool, &vol_name, gib)?;
+        let description = format!("{gib} GiB disk {}/{vol_name}", m.disk_pool);
+        let boot = BootVolume {
+            vol: &vol,
+            format: DiskFormat::Qcow2,
+            description: &description,
         };
-        let disk = match vol.get_path() {
-            Ok(path) => path,
-            Err(e) => {
-                let _ = vol.delete(0);
-                if let Some(tpm_vol) = &tpm_vol {
-                    let _ = tpm_vol.delete(0);
-                }
-                return Err(e.into());
-            }
-        };
-        let nvram = vm.uefi.then(|| vars_path(&disk, &vm.name));
-        let tpm_file = tpm_vol.is_some().then(|| tpm_path(&disk, &vm.name));
-        let disks = create_disks(&disk, iso.as_deref(), driver_iso.as_deref(), &extra_isos);
-        let spec = DomainSpec {
-            name: &vm.name,
-            windows: vm.windows,
-            vcpus: vm.vcpus,
-            memory_mib: vm.memory_mib,
-            uefi: vm.uefi,
-            tpm: tpm_file.as_deref(),
-            secure_boot: vm.secure_boot,
-            hibernate: vm.hibernate,
-            display: vm.display,
-            pinned: None,
-            nvram: nvram.as_deref(),
-            on_crash: m.on_crash,
-            disks,
-            network: network.as_deref(),
-            uuid: None,
-            mac: None,
-            owner: Owner::for_new_vm(vm.uefi, vm.secure_boot),
-        };
-        let mut volumes = vec![&vol];
-        volumes.extend(tpm_vol.as_ref());
-        define_new_vm(&spec, &mut LibvirtDefiner { conn, name: &vm.name, volumes })?;
-        let mut msg = format!(
-            "created VM '{}' ({} vCPUs, {} MiB, {} GiB disk {}/{}, {}{}); it is shut off, start it with start_vm",
-            vm.name,
-            vm.vcpus,
-            vm.memory_mib,
-            vm.disk_gib,
-            m.disk_pool,
-            vol_name,
-            match (vm.uefi, vm.secure_boot) {
-                (false, _) => "BIOS",
-                (true, SecureBoot::On) => "UEFI",
-                (true, SecureBoot::Off) => "UEFI without Secure Boot",
-                (true, SecureBoot::Setup) => "UEFI with Secure Boot in setup mode, no keys enrolled",
-            },
-            if vm.tpm { ", TPM" } else { "" },
-        );
-        if let Some(n) = &network {
-            msg.push_str(&format!("; network '{n}'"));
-        }
-        Ok(msg)
+        define_vm(hv, conn, &pool, vm, paths, &boot, tpm_state)
     })
+}
+
+/// The TPM state of a create with `tpm`, generated up front, or nothing.
+fn prepare_tpm(
+    hv: &Hypervisor,
+    conn: &Connect,
+    pool: &StoragePool,
+    vm: &NewVm,
+) -> Result<Option<(SwtpmIds, Vec<u8>)>> {
+    if !vm.tpm {
+        return Ok(None);
+    }
+    tpm::check_libvirt(conn.get_lib_version()?)?;
+    check_no_leftover_tpm(hv, pool, &vm.name)?;
+    Ok(Some((tpm::swtpm_ids()?, tpm::generate_state()?)))
+}
+
+/// The volume a VM boots from, which exists before the VM is defined.
+struct BootVolume<'a> {
+    vol: &'a StorageVol,
+    /// The format the domain XML pins for it.
+    format: DiskFormat,
+    /// What the reply says about the disk.
+    description: &'a str,
+}
+
+/// Makes the TPM volume, defines the VM around the boot volume and describes it. A failure deletes the boot volume and
+/// the TPM volume.
+fn define_vm(
+    hv: &Hypervisor,
+    conn: &Connect,
+    pool: &StoragePool,
+    vm: &NewVm,
+    paths: &CreatePaths,
+    boot: &BootVolume<'_>,
+    tpm_state: Option<(SwtpmIds, Vec<u8>)>,
+) -> Result<String> {
+    let m = &hv.config.manage;
+    let vol = boot.vol;
+    let tpm_vol = match make_tpm_volume(conn, pool, &vm.name, tpm_state.as_ref()) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = vol.delete(0);
+            return Err(e);
+        }
+    };
+    let disk = match vol.get_path() {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = vol.delete(0);
+            if let Some(tpm_vol) = &tpm_vol {
+                let _ = tpm_vol.delete(0);
+            }
+            return Err(e.into());
+        }
+    };
+    let nvram = vm.uefi.then(|| vars_path(&disk, &vm.name));
+    let tpm_file = tpm_vol.is_some().then(|| tpm_path(&disk, &vm.name));
+    let disks = create_disks(
+        Disk::System {
+            path: &disk,
+            format: boot.format,
+        },
+        paths.iso.as_deref(),
+        paths.driver_iso.as_deref(),
+        &paths.extra_isos,
+    );
+    let spec = DomainSpec {
+        name: &vm.name,
+        windows: vm.windows,
+        vcpus: vm.vcpus,
+        memory_mib: vm.memory_mib,
+        uefi: vm.uefi,
+        tpm: tpm_file.as_deref(),
+        secure_boot: vm.secure_boot,
+        hibernate: vm.hibernate,
+        display: vm.display,
+        pinned: None,
+        nvram: nvram.as_deref(),
+        on_crash: m.on_crash,
+        disks,
+        network: paths.network.as_deref(),
+        uuid: None,
+        mac: None,
+        owner: Owner::for_new_vm(vm.uefi, vm.secure_boot),
+    };
+    let mut volumes = vec![vol];
+    volumes.extend(tpm_vol.as_ref());
+    define_new_vm(
+        &spec,
+        &mut LibvirtDefiner {
+            conn,
+            name: &vm.name,
+            volumes,
+        },
+    )?;
+    let mut msg = format!(
+        "created VM '{}' ({} vCPUs, {} MiB, {}, {}{}); it is shut off, start it with start_vm",
+        vm.name,
+        vm.vcpus,
+        vm.memory_mib,
+        boot.description,
+        match (vm.uefi, vm.secure_boot) {
+            (false, _) => "BIOS",
+            (true, SecureBoot::On) => "UEFI",
+            (true, SecureBoot::Off) => "UEFI without Secure Boot",
+            (true, SecureBoot::Setup) => "UEFI with Secure Boot in setup mode, no keys enrolled",
+        },
+        if vm.tpm { ", TPM" } else { "" },
+    );
+    if let Some(n) = &paths.network {
+        msg.push_str(&format!("; network '{n}'"));
+    }
+    Ok(msg)
+}
+
+/// A VM whose disk is a sparse copy of an image from `host_share_dirs`. The checks and the upload run with no lock;
+/// the manage lock covers only the recheck of the name and `max_vms` and the definition.
+fn create_from_image(
+    hv: &Hypervisor,
+    vm: &NewVm,
+    paths: &CreatePaths,
+    path: &str,
+    forced_raw: bool,
+) -> Result<String> {
+    let m = &hv.config.manage;
+    let source = open_checked(&hv.config, &hv.pool_targets()?, path, forced_raw)?;
+    let free = hv.with_conn(|conn| {
+        let pool = disk_pool(conn, m)?;
+        let dir = pool_dir(&pool)?.context("the disk pool has no directory to measure")?;
+        image::unprivileged_free_bytes(&dir)
+    })?;
+    image::check_size_limits(
+        m.max_disk_gib,
+        hv.config.limits.max_disk_image_gib,
+        source.checked.virtual_size,
+        source.data_len,
+        free,
+    )?;
+    // The same checks run again under the lock. Running them first refuses a doomed create before the copy starts.
+    hv.with_conn(|conn| check_create_room(hv, conn, vm, paths).map(drop))?;
+    run_image_create(&mut LibvirtImageCreate {
+        hv,
+        vm,
+        paths,
+        source,
+        guard: None,
+    })
+}
+
+/// The libvirt side of `ImageCreate`.
+struct LibvirtImageCreate<'a> {
+    hv: &'a Hypervisor,
+    vm: &'a NewVm,
+    paths: &'a CreatePaths,
+    source: Source,
+    /// The manage lock, once taken.
+    guard: Option<Held>,
+}
+
+impl LibvirtImageCreate<'_> {
+    fn volume_name(&self) -> String {
+        format!(
+            "{}.{}",
+            self.vm.name,
+            self.source.checked.format.extension()
+        )
+    }
+}
+
+impl ImageCreate for LibvirtImageCreate<'_> {
+    fn upload(&mut self) -> Result<()> {
+        let mut conn = self.hv.open_private()?;
+        let staged = stage_image(
+            self.hv,
+            &conn,
+            &self.vm.name,
+            &self.volume_name(),
+            &self.source,
+        );
+        let _ = conn.close();
+        staged
+    }
+
+    fn lock(&mut self) -> Result<()> {
+        self.guard = Some(lock_for_create(self.hv)?);
+        Ok(())
+    }
+
+    fn recheck(&mut self) -> Result<()> {
+        self.hv
+            .with_conn(|conn| check_create_room(self.hv, conn, self.vm, self.paths).map(drop))
+    }
+
+    fn define(&mut self) -> Result<String> {
+        let (hv, vm) = (self.hv, self.vm);
+        let m = &hv.config.manage;
+        let name = self.volume_name();
+        hv.with_conn(|conn| {
+            let pool = disk_pool(conn, m)?;
+            if vm.uefi {
+                check_no_leftover_vars(hv, &pool, &vm.name)?;
+            }
+            let tpm_state = prepare_tpm(hv, conn, &pool, vm)?;
+            let vol = StorageVol::lookup_by_name(&pool, &name)
+                .map_err(|e| anyhow!("the uploaded volume '{name}': {}", e.message()))?;
+            let description = format!(
+                "{} GiB {} disk {}/{name} copied from {} ({} GiB of data)",
+                image::gib_text(self.source.checked.virtual_size),
+                self.source.checked.format.as_str(),
+                m.disk_pool,
+                self.source.path.display(),
+                image::gib_text(self.source.data_len),
+            );
+            let boot = BootVolume {
+                vol: &vol,
+                format: self.source.checked.format.into(),
+                description: &description,
+            };
+            define_vm(hv, conn, &pool, vm, self.paths, &boot, tpm_state)
+        })
+    }
+
+    fn delete_volume(&mut self) {
+        let name = self.volume_name();
+        let m = &self.hv.config.manage;
+        let deleted = self.hv.with_conn(|conn| {
+            let pool = disk_pool(conn, m)?;
+            let vol =
+                StorageVol::lookup_by_name(&pool, &name).map_err(|e| anyhow!("{}", e.message()))?;
+            vol.delete(0).map_err(|e| anyhow!("{}", e.message()))
+        });
+        if let Err(e) = deleted {
+            // A failed define has usually deleted it already.
+            tracing::debug!("volume '{name}' was not deleted after the failed create: {e:#}");
+        }
+    }
+}
+
+/// Makes the volume `name` over `conn`, uploads the image into it sparsely and checks libvirt's view of the result.
+/// A failure leaves no volume.
+fn stage_image(
+    hv: &Hypervisor,
+    conn: &Connect,
+    vm: &str,
+    name: &str,
+    source: &Source,
+) -> Result<()> {
+    let m = &hv.config.manage;
+    let pool = disk_pool(conn, m)?;
+    check_no_leftover(&pool, name, || {
+        leftover_disk_error(&hv.config.uri, &m.disk_pool, vm, name)
+    })?;
+    let format = source.checked.format;
+    let xml = image_volume_xml(name, format, source.checked.virtual_size);
+    let vol = StorageVol::create_xml(&pool, &xml, 0)
+        .map_err(|e| anyhow!("cannot create volume '{name}': {}", e.message()))?;
+    let uploaded = image::upload_sparse(conn, &vol, source);
+    if let Err(e) = uploaded {
+        let _ = vol.delete(0);
+        return Err(e.context(format!("cannot upload volume '{name}'")));
+    }
+    image::verify_volume(&vol, format)
+        .with_context(|| format!("the uploaded volume '{name}' was deleted"))
 }
 
 /// Makes the volume `<vm>.tpm` from `state`, the swtpm user and the state `create` made, or nothing for a VM without
@@ -2968,6 +3214,48 @@ enum Disk<'a> {
     ReadOnlyRaw(&'a str),
     /// A SATA CD-ROM, empty when `None`.
     Cdrom(Option<&'a Path>),
+    /// A writable disk of a new VM on the virtio bus in `format`, pinned in the XML: the system disk `create_vm`
+    /// makes.
+    System { path: &'a str, format: DiskFormat },
+}
+
+/// Where a new VM's system disk comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewDisk {
+    /// A new empty qcow2 volume of this many GiB.
+    Empty { gib: u64 },
+    /// A copy of an image file from `host_share_dirs`.
+    Image { path: String, forced_raw: bool },
+}
+
+/// Reads the parameters that choose the system disk: an empty disk needs `disk_gib`, an image comes with
+/// `disk_image` and may carry `format`.
+///
+/// # Errors
+///
+/// Fails when both or neither of `disk_gib` and `disk_image` are given, and on `format` without `disk_image`.
+pub fn disk_source(
+    disk_gib: Option<u64>,
+    disk_image: Option<String>,
+    format: Option<ForcedFormat>,
+) -> Result<NewDisk> {
+    match (disk_gib, disk_image, format) {
+        (Some(_), Some(_), _) => bail!(
+            "disk_gib and disk_image exclude each other: the image sets the disk's size; to make the disk larger, \
+             resize it in the guest or give a larger image"
+        ),
+        (None, None, _) => bail!(
+            "give either disk_gib, for a new empty disk, or disk_image, for a disk made from an image"
+        ),
+        (Some(gib), None, None) => Ok(NewDisk::Empty { gib }),
+        (Some(_), None, Some(_)) => {
+            bail!("format applies to disk_image only, and no disk_image was given")
+        }
+        (None, Some(path), format) => Ok(NewDisk::Image {
+            path,
+            forced_raw: format == Some(ForcedFormat::Raw),
+        }),
+    }
 }
 
 /// Everything `domain_xml` puts into a new domain.
@@ -3026,6 +3314,18 @@ fn disk_xml(disks: &[Disk<'_>]) -> Vec<String> {
                     esc(path)
                 )
             }
+            Disk::System { path, format } => {
+                let dev = format!("vd{}", char::from(virtio));
+                virtio += 1;
+                let boot = if disk_boot { "" } else { "<boot order='1'/>" };
+                disk_boot = true;
+                format!(
+                    "<disk type='file' device='disk'><driver name='qemu' type='{}' discard='unmap'/>\
+                     <source file='{}'/><target dev='{dev}' bus='virtio'/>{boot}</disk>",
+                    format.as_str(),
+                    esc(path),
+                )
+            }
             Disk::Cdrom(iso) => {
                 let dev = format!("sd{}", char::from(sata));
                 sata += 1;
@@ -3066,12 +3366,12 @@ fn check_extra_isos(isos: &[String]) -> Result<()> {
 /// ISO), the driver ISO, then the extra ISOs. `disk_xml` gives the boot order to the first writable disk and the
 /// first CD-ROM only.
 fn create_disks<'a>(
-    disk: &'a str,
+    boot: Disk<'a>,
     iso: Option<&'a Path>,
     driver_iso: Option<&'a Path>,
     extra_isos: &'a [PathBuf],
 ) -> Vec<Disk<'a>> {
-    let mut disks = vec![Disk::Qcow2(disk), Disk::Cdrom(iso)];
+    let mut disks = vec![boot, Disk::Cdrom(iso)];
     disks.extend(driver_iso.map(|p| Disk::Cdrom(Some(p))));
     disks.extend(extra_isos.iter().map(|p| Disk::Cdrom(Some(p.as_path()))));
     disks
@@ -3091,6 +3391,67 @@ fn check_sata_ports(name: &str, devices: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The XML of the volume a `disk_image` is uploaded into: the probed format, exactly the image's virtual size, and no
+/// allocation, so the sparse upload decides what the volume occupies.
+fn image_volume_xml(name: &str, format: Format, capacity: u64) -> String {
+    format!(
+        "<volume><name>{}</name><capacity unit='bytes'>{capacity}</capacity><allocation>0</allocation>\
+         <target><format type='{}'/></target></volume>",
+        esc(name),
+        format.as_str()
+    )
+}
+
+/// The refusal for a create that finds the boot disk's volume `volume` in the pool already.
+fn leftover_disk_error(uri: &str, pool: &str, vm: &str, volume: &str) -> anyhow::Error {
+    anyhow!(
+        "volume '{volume}' already exists in the disk pool '{pool}', and the new VM '{vm}' would claim its name for its \
+         disk; nothing was created. A volume left by an earlier crash is neither reused nor deleted here: remove it \
+         with: virsh -c {uri} vol-delete --pool {pool} {volume}"
+    )
+}
+
+/// Opens the image `path` for a `create_vm` against every storage pool of the connection, whose targets
+/// `Hypervisor::pool_targets` lists, and not only `disk_pool`: a file inside any pool directory is a volume.
+fn open_checked(
+    config: &crate::config::Config,
+    pool_targets: &[(String, PathBuf)],
+    path: &str,
+    forced_raw: bool,
+) -> Result<Source> {
+    let dirs: Vec<PathBuf> = pool_targets.iter().map(|(_, dir)| dir.clone()).collect();
+    image::open_source(config, &dirs, path, forced_raw)
+}
+
+/// The steps of a `create_vm` with a `disk_image`, apart so that a test can drive their order. The upload runs
+/// first, with no lock held; only the definition runs under the manage lock.
+trait ImageCreate {
+    /// Makes the volume and uploads the image into it. A failure leaves no volume.
+    fn upload(&mut self) -> Result<()>;
+    /// Takes the manage lock.
+    fn lock(&mut self) -> Result<()>;
+    /// Under the lock, checks again that the name is free and `max_vms` is not reached.
+    fn recheck(&mut self) -> Result<()>;
+    /// Under the lock, defines the VM and returns the reply.
+    fn define(&mut self) -> Result<String>;
+    /// Deletes the uploaded volume.
+    fn delete_volume(&mut self);
+}
+
+/// Runs the steps in order. The upload deletes its own volume when it fails, so a failure there takes no lock and
+/// deletes nothing more; a failure after it deletes the volume, whatever step failed.
+fn run_image_create(steps: &mut impl ImageCreate) -> Result<String> {
+    steps.upload()?;
+    let defined = steps
+        .lock()
+        .and_then(|()| steps.recheck())
+        .and_then(|()| steps.define());
+    if defined.is_err() {
+        steps.delete_volume();
+    }
+    defined
 }
 
 /// What `set_cdrom` does with a drive.
@@ -4767,7 +5128,7 @@ mod tests {
             PathBuf::from("/isos/x3.iso"),
         ];
         let xml = domain_xml(&spec(create_disks(
-            "/pool/t.qcow2",
+            Disk::Qcow2("/pool/t.qcow2"),
             Some(Path::new("/isos/install.iso")),
             Some(Path::new("/isos/drivers.iso")),
             &extras,
@@ -4822,7 +5183,12 @@ mod tests {
     #[test]
     fn create_without_a_driver_iso_puts_the_extras_right_after_the_installer() {
         let extras = [PathBuf::from("/isos/x1.iso")];
-        let xml = domain_xml(&spec(create_disks("/pool/t.qcow2", None, None, &extras)));
+        let xml = domain_xml(&spec(create_disks(
+            Disk::Qcow2("/pool/t.qcow2"),
+            None,
+            None,
+            &extras,
+        )));
         let targets: Vec<_> = parse_disks(&xml)
             .unwrap()
             .into_iter()
@@ -4846,7 +5212,7 @@ mod tests {
             PathBuf::from("/isos/x3.iso"),
         ];
         let xml = domain_xml(&spec(create_disks(
-            "/pool/t.qcow2",
+            Disk::Qcow2("/pool/t.qcow2"),
             None,
             Some(Path::new("/isos/drivers.iso")),
             &extras,
@@ -6412,5 +6778,256 @@ mod tests {
         let owner = owner_in_domain_xml(&recorded).unwrap().unwrap();
         assert_eq!(owner.mark().unwrap(), Some(capture_mark()));
         assert!(owner.has_firmware_record());
+    }
+
+    /// A disk's target, bus, driver type, `removable` and boot order.
+    type SystemDisk = (String, String, String, Option<String>, Option<String>);
+
+    /// The writable `<disk>` elements of a definition.
+    fn system_disks(xml: &str) -> Vec<SystemDisk> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        doc.descendants()
+            .filter(|n| n.has_tag_name("disk") && n.attribute("device") == Some("disk"))
+            .map(|d| {
+                let target = child(d, "target").unwrap();
+                (
+                    target.attribute("dev").unwrap().to_string(),
+                    target.attribute("bus").unwrap().to_string(),
+                    child(d, "driver")
+                        .unwrap()
+                        .attribute("type")
+                        .unwrap()
+                        .to_string(),
+                    target.attribute("removable").map(str::to_string),
+                    child(d, "boot")
+                        .and_then(|b| b.attribute("order"))
+                        .map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn disk_source_takes_a_size_or_an_image_and_refuses_both_neither_and_a_stray_format() {
+        assert_eq!(
+            disk_source(Some(20), None, None).unwrap(),
+            NewDisk::Empty { gib: 20 }
+        );
+        assert_eq!(
+            disk_source(None, Some("/share/a.img".into()), None).unwrap(),
+            NewDisk::Image {
+                path: "/share/a.img".into(),
+                forced_raw: false
+            }
+        );
+        assert_eq!(
+            disk_source(None, Some("/share/a.img".into()), Some(ForcedFormat::Raw)).unwrap(),
+            NewDisk::Image {
+                path: "/share/a.img".into(),
+                forced_raw: true
+            }
+        );
+        let msg = disk_source(Some(20), Some("/share/a.img".into()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("disk_gib") && msg.contains("disk_image"),
+            "{msg}"
+        );
+        let msg = disk_source(None, None, None).unwrap_err().to_string();
+        assert!(
+            msg.contains("disk_gib") && msg.contains("disk_image"),
+            "{msg}"
+        );
+        let msg = disk_source(Some(20), None, Some(ForcedFormat::Raw))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("format") && msg.contains("disk_image"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_system_disk_pins_its_format() {
+        for format in [DiskFormat::Qcow2, DiskFormat::Raw] {
+            let xml = domain_xml(&spec(create_disks(
+                Disk::System {
+                    path: "/pool/t.img",
+                    format,
+                },
+                None,
+                None,
+                &[],
+            )));
+            let want = (
+                "vda".to_string(),
+                "virtio".to_string(),
+                format.as_str().to_string(),
+                None,
+                Some("1".to_string()),
+            );
+            assert_eq!(system_disks(&xml), [want], "{format:?}: {xml}");
+            let parsed = parse_disks(&xml).unwrap();
+            assert_eq!(parsed[0].file.as_deref(), Some("/pool/t.img"));
+        }
+    }
+
+    #[test]
+    fn an_image_volume_has_the_probed_format_the_exact_capacity_and_no_allocation() {
+        for (format, word) in [(Format::Raw, "raw"), (Format::Qcow2, "qcow2")] {
+            let xml = image_volume_xml("t-<x>.img", format, 4_294_967_296);
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let root = doc.root_element();
+            assert_eq!(child(root, "name").unwrap().text(), Some("t-<x>.img"));
+            let capacity = child(root, "capacity").unwrap();
+            assert_eq!(capacity.attribute("unit"), Some("bytes"));
+            assert_eq!(capacity.text(), Some("4294967296"));
+            assert_eq!(child(root, "allocation").unwrap().text(), Some("0"));
+            let target = child(root, "target").unwrap();
+            assert_eq!(
+                child(target, "format").unwrap().attribute("type"),
+                Some(word)
+            );
+            assert!(child(root, "backingStore").is_none());
+        }
+    }
+
+    #[test]
+    fn the_leftover_disk_refusal_names_the_volume_and_the_command_that_removes_it() {
+        let msg = leftover_disk_error("qemu:///system", "agent-vms", "t-x", "t-x.img").to_string();
+        assert!(
+            msg.contains("t-x.img") && msg.contains("agent-vms"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("virsh -c qemu:///system vol-delete --pool agent-vms t-x.img"),
+            "{msg}"
+        );
+        assert!(msg.contains("nothing was created"), "{msg}");
+    }
+
+    #[test]
+    fn a_disk_image_inside_any_storage_pool_is_refused_not_only_one_in_disk_pool() {
+        let root = std::env::temp_dir()
+            .join(format!("vmm-manage-image-{}", std::process::id()))
+            .canonicalize_or_self();
+        let _ = std::fs::remove_dir_all(&root);
+        let share = root.join("share");
+        let (disk_pool, other_pool) = (share.join("agent-vms"), share.join("other-pool"));
+        std::fs::create_dir_all(&disk_pool).unwrap();
+        std::fs::create_dir_all(&other_pool).unwrap();
+        let share = share.canonicalize().unwrap();
+        let (disk_pool, other_pool) = (share.join("agent-vms"), share.join("other-pool"));
+        let config = crate::config::Config {
+            host_share_dirs: vec![share.clone()],
+            ..crate::config::Config::default()
+        };
+        let targets = vec![
+            ("agent-vms".to_string(), disk_pool.clone()),
+            ("other-pool".to_string(), other_pool.clone()),
+        ];
+        let ok = share.join("ok.img");
+        std::fs::write(&ok, vec![7u8; 8192]).unwrap();
+        let source = open_checked(&config, &targets, ok.to_str().unwrap(), false).unwrap();
+        assert_eq!(source.file_len, 8192);
+        for pool in [&disk_pool, &other_pool] {
+            let inside = pool.join("vol.img");
+            std::fs::write(&inside, vec![7u8; 8192]).unwrap();
+            let err = open_checked(&config, &targets, inside.to_str().unwrap(), false)
+                .expect_err("a file in a storage pool is refused");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("storage pool") && msg.contains(pool.to_str().unwrap()),
+                "{msg}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    trait CanonicalizeOrSelf {
+        fn canonicalize_or_self(self) -> PathBuf;
+    }
+
+    impl CanonicalizeOrSelf for PathBuf {
+        fn canonicalize_or_self(self) -> PathBuf {
+            self.canonicalize().unwrap_or(self)
+        }
+    }
+
+    /// Records the steps of an image create, and fails at the one named.
+    struct FakeImageCreate {
+        log: Vec<&'static str>,
+        fail: Option<&'static str>,
+    }
+
+    impl FakeImageCreate {
+        fn new(fail: Option<&'static str>) -> Self {
+            Self {
+                log: Vec::new(),
+                fail,
+            }
+        }
+
+        fn step(&mut self, name: &'static str) -> Result<()> {
+            self.log.push(name);
+            if self.fail == Some(name) {
+                bail!("{name} failed");
+            }
+            Ok(())
+        }
+    }
+
+    impl ImageCreate for FakeImageCreate {
+        fn upload(&mut self) -> Result<()> {
+            self.step("upload")
+        }
+        fn lock(&mut self) -> Result<()> {
+            self.step("lock")
+        }
+        fn recheck(&mut self) -> Result<()> {
+            self.step("recheck")
+        }
+        fn define(&mut self) -> Result<String> {
+            self.step("define").map(|()| "defined".to_string())
+        }
+        fn delete_volume(&mut self) {
+            self.log.push("delete_volume");
+        }
+    }
+
+    #[test]
+    fn the_upload_comes_first_and_the_lock_only_after_it() {
+        let mut steps = FakeImageCreate::new(None);
+        assert_eq!(run_image_create(&mut steps).unwrap(), "defined");
+        assert_eq!(steps.log, ["upload", "lock", "recheck", "define"]);
+    }
+
+    #[test]
+    fn a_failed_upload_takes_no_lock_and_leaves_the_cleanup_to_the_upload() {
+        let mut steps = FakeImageCreate::new(Some("upload"));
+        let err = run_image_create(&mut steps).unwrap_err().to_string();
+        assert!(err.contains("upload failed"), "{err}");
+        assert_eq!(steps.log, ["upload"]);
+    }
+
+    #[test]
+    fn a_failure_after_the_upload_deletes_the_volume_and_reports_the_cause() {
+        for (fail, log) in [
+            ("lock", vec!["upload", "lock", "delete_volume"]),
+            (
+                "recheck",
+                vec!["upload", "lock", "recheck", "delete_volume"],
+            ),
+            (
+                "define",
+                vec!["upload", "lock", "recheck", "define", "delete_volume"],
+            ),
+        ] {
+            let mut steps = FakeImageCreate::new(Some(fail));
+            let err = run_image_create(&mut steps).unwrap_err().to_string();
+            assert!(err.contains(&format!("{fail} failed")), "{err}");
+            assert_eq!(steps.log, log, "failing at {fail}");
+        }
     }
 }
