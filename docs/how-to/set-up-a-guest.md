@@ -22,9 +22,24 @@ virt-manager adds a guest agent channel automatically for new VMs. Check the XML
 
 If it is missing, add it (*Add Hardware → Channel → org.qemu.guest_agent.0*) and power-cycle the VM.
 
+Without virt-manager, check from the host's shell instead:
+
+```sh
+virsh -c qemu:///system dumpxml VM_NAME | grep org.qemu.guest_agent
+```
+
+Replace `VM_NAME` with the VM's name from `virsh -c qemu:///system list --all`. The command prints the channel's
+`<target type='virtio' name='org.qemu.guest_agent.0' ...>` line when the channel exists, and nothing when it is missing.
+To add a missing channel, run `virsh -c qemu:///system edit VM_NAME`, paste the XML above inside the `<devices>`
+element, and power-cycle the VM.
+
 ## Linux guest
 
 ### Install the agent
+
+Run the commands in this section in a shell inside the guest. Open one in the VM's console window in virt-manager, or
+over SSH. `virsh -c qemu:///system console VM_NAME` also works once the guest has a serial login, which "Enable the
+serial console" below sets up.
 
 Install the package for your distribution:
 
@@ -71,7 +86,7 @@ sudo systemctl enable --now serial-getty@ttyS0.service
 
 To also see kernel and boot messages there, add `console=ttyS0` to the kernel command line.
 
-Then [check that the agent works](#check-that-the-agent-works).
+Then [check that the agent works](#check-that-the-agent-works), once the server is set up.
 
 ## Windows guest
 
@@ -88,8 +103,8 @@ Then [check that the agent works](#check-that-the-agent-works).
    ([virtio-win-guest-tools-installer][installer]).
 4. Check that the QEMU Guest Agent service is running (`services.msc`).
 
-Then [check that the agent works](#check-that-the-agent-works). If it does not answer after the install, power the VM
-off and on.
+Then [check that the agent works](#check-that-the-agent-works), once the server is set up. If it does not answer after
+the install, power the VM off and on.
 
 ### What differs from Linux
 
@@ -112,6 +127,9 @@ Windows support is tested on English Windows 11 Pro guests, one offline and one 
 - A graceful stop of a Windows guest relies on the guest agent. [`stop_vm`](../reference/tools.md#stop_vm) says why.
 
 ## Check that the agent works
+
+This check needs the server configured and registered with your client. The README's Quick start does that in steps 3
+and 4, and links to this section from its last step.
 
 Ask an agent to call `list_vms` with the VM running. The VM must be in `allowed_vms`, or one the server created. The
 reply shows `guest_agent: true` for the VM, and `os` names the guest's OS family. Then call `exec` with the command

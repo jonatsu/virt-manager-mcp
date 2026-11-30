@@ -16,9 +16,10 @@ with the [README](../README.md) to install the server and connect a first VM.
 - [Enable RDP in a guest](how-to/enable-rdp-in-a-guest.md): reach a Windows or GNOME guest with a remote desktop client.
 - [Connect an MCP client](how-to/connect-an-mcp-client.md): register the server over stdio or HTTP, and give your
   agents instructions.
-- [Create a template by hand](how-to/create-a-template-by-hand.md): build a template volume and register it in the
-  config.
-- [Let agents run their own test VMs](how-to/agent-test-vms.md): give agents VMs of their own while yours stay hidden.
+- [Give agents their own test VMs, and none of yours](how-to/agent-test-vms.md): create the storage pool and give
+  agents VMs of their own while yours stay hidden.
+- [Create a template by hand](how-to/create-a-template-by-hand.md): build a template volume in that pool, state what a
+  template must hold, and register it in the config.
 - [Install the text recognition models](how-to/ocr-models.md): enable the `screen_text` wait condition.
 
 ## Look up a tool or behaviour

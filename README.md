@@ -61,6 +61,11 @@ VM 't-demo' is shut off
 deleted VM 't-demo'; deleted disk /var/lib/libvirt/images/agent-vms/t-demo-g1.qcow2; deleted disk /var/lib/libvirt/images/agent-vms/t-demo-g1-seed.img
 ```
 
+The disk `t-demo-g1.qcow2` is the VM's overlay: a thin qcow2 disk on the template that holds only this VM's changes. The
+`g1` is the disk generation, a number that `reset_vm` raises when it gives the VM new disks. `t-demo-g1-seed.img` is
+the seed disk, a small read-only disk that carries the VM's hostname to cloud-init, the tool that Linux cloud images
+run at first boot. [Terms](docs/concepts.md#terms) defines template, image and volume.
+
 ## Before you start
 
 You need:
@@ -73,7 +78,8 @@ You need:
 
 ## Install
 
-Install a release build, or build from source. Either way, the host needs the libvirt client library at run time.
+Install a release build, or build from source. Either way, the host needs the libvirt client library at run time. The
+package is `libvirt0` on Debian and Ubuntu, `libvirt-libs` on Fedora and `libvirt` on Arch.
 
 ### From a release
 
@@ -90,8 +96,18 @@ sha256sum -c $name.tar.gz.sha256
 tar -xzf $name.tar.gz
 ```
 
-Copy the `virtmanager-mcp` binary from the unpacked directory to a directory on your `PATH`. The directory also holds
-`config.example.toml`, the helper scripts and the documentation for that version.
+Copy the `virtmanager-mcp` binary from the unpacked directory to a directory on your `PATH`, such as `~/.local/bin`.
+Then check that it runs:
+
+```sh
+mkdir -p ~/.local/bin
+cp $name/virtmanager-mcp ~/.local/bin/
+virtmanager-mcp --version
+```
+
+The command prints the version. If it says `command not found`, `~/.local/bin` is not on your `PATH`: use another
+directory that is. The unpacked directory also holds `config.example.toml`, the helper scripts and the documentation
+for that version.
 
 ### From source
 
@@ -102,27 +118,40 @@ Fedora, or `libvirt` on Arch. Then build the binary:
 cargo build --release --locked   # binary: target/release/virtmanager-mcp
 ```
 
+Copy the binary to a directory on your `PATH` and run `virtmanager-mcp --version`, as in the release steps above.
+
 ## Quick start: let an agent use a VM you have
 
 These steps assume Claude Code. [Connect an MCP client](docs/how-to/connect-an-mcp-client.md) covers other clients and
 the HTTP transport.
 
-1. Add your user to the `libvirt` group, then log in again:
+1. Add your user to the `libvirt` group, then log in again, so that the shell that starts Claude Code has the group:
 
    ```sh
    sudo usermod -aG libvirt $USER
    ```
 
-2. Install and start the QEMU guest agent in the VM, as [Set up a guest](docs/how-to/set-up-a-guest.md) shows.
+2. Install and start the QEMU guest agent in the VM, as [Set up a guest](docs/how-to/set-up-a-guest.md) shows. Stop
+   before its last section: that check needs the server, so step 6 runs it.
 
-3. Grant the VM in a new config file. No VM is reachable until the config lists it. If you already have a config
-   file, add the two lines to it instead, because this command refuses to overwrite it:
+3. Grant the VM in a config file. No VM is reachable until the config lists it. List your VMs and their names with
+   `virsh -c qemu:///system list --all`. Set `vm` in the first line below to the name in the Name column. The commands
+   write the file only when it does not exist yet. If it exists, they say so, and you add the two lines to it
+   yourself, above any `[table]` header:
 
    ```sh
+   vm=my-vm
    mkdir -p ~/.config/virtmanager-mcp
    f=~/.config/virtmanager-mcp/config.toml
-   [ -e "$f" ] || printf 'allowed_vms = ["my-vm"]\npower_vms = ["my-vm"]\n' > "$f"
+   if [ -e "$f" ]; then
+     echo "$f exists: add allowed_vms and power_vms to it yourself"
+   else
+     printf 'allowed_vms = ["%s"]\npower_vms = ["%s"]\n' "$vm" "$vm" > "$f"
+     echo "wrote $f"
+   fi
    ```
+
+   The steps below call the VM `my-vm`.
 
 4. Register the server with Claude Code. It talks to the client over stdio:
 
@@ -130,10 +159,23 @@ the HTTP transport.
    claude mcp add virtmanager -- virtmanager-mcp
    ```
 
+   Then run `claude mcp list`. It shows a status for each server, and `virtmanager` should read `✔ Connected`. If it
+   reads `✘ Failed to connect`, run `virtmanager-mcp --version` in the same shell to check that the binary is on your
+   `PATH`. Inside a Claude Code session, `/mcp` shows the same status. An open session may not list a server you added
+   after it started, so start a new Claude Code session before the next step.
+
 5. Ask the agent to list your VMs. It answers with the `list_vms` tool, and shows `my-vm`.
 
-To let agents create VMs of their own, from templates or installer ISOs, follow
-[Let agents run their own test VMs](docs/how-to/agent-test-vms.md).
+6. Start `my-vm` if it is shut off: ask the agent to start it, which `power_vms` allows. Wait for the guest to boot,
+   then ask the agent to run `uname -a` in `my-vm`. On a Windows guest, ask for `hostname` instead. The agent calls
+   `exec`. It works when the reply shows `"exit_code":0` and, under `--- stdout ---`, the guest's kernel line. If the
+   call fails, or `list_vms` shows `guest_agent: false`, follow
+   [Check that the agent works](docs/how-to/set-up-a-guest.md#check-that-the-agent-works).
+
+To let agents create VMs of their own, start with
+[Create the storage pool](docs/how-to/agent-test-vms.md#create-the-storage-pool). For disposable VMs from templates,
+then follow [Create a template by hand](docs/how-to/create-a-template-by-hand.md). For VMs installed from ISOs,
+continue with [Give agents their own test VMs, and none of yours](docs/how-to/agent-test-vms.md).
 
 ## Learn more
 

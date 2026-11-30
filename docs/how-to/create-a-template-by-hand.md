@@ -1,27 +1,37 @@
 # Create a template by hand
 
 A template is a qcow2 volume in `manage.disk_pool`, registered under a name, that the server makes VMs from. Each VM
-gets a thin overlay on the template and a small seed disk that sets its identity, so the template itself never changes.
-[Terms](../concepts.md#terms) defines template, image and volume.
+gets an overlay on the template and a seed disk, so the template itself never changes. The overlay is a thin qcow2 disk
+that holds only that VM's changes and reads everything else from the template, its backing file. The seed disk is a
+small read-only disk that carries the VM's hostname and your optional cloud-config to the guest, where cloud-init reads
+it. cloud-init is the tool that Linux cloud images run at first boot. [Terms](../concepts.md#terms) defines template,
+image and volume.
 
 `scripts/make-template.sh` builds a template from the official Debian 13 cloud image. It installs the QEMU guest agent
 and cleans the image's cloud-init state and machine ID. The script covers Debian 13 only. Templates for other systems,
-and templates that agents make from VMs, are an open item in the [roadmap](../plans/fork-roadmap.md), outcome 5.
+and templates that agents make from VMs, are an open item in the [roadmap](../plans/fork-roadmap.md), outcome 5. You can
+still register a volume you built another way. [What a template volume must hold](#what-a-template-volume-must-hold)
+says what it needs.
 
-This guide builds the volume, registers it, checks it and shows how to replace it.
+This guide builds the volume, states what a volume must hold, registers it, checks it and shows how to replace it.
 
 ## What you need
 
 - A libvirt host, with access to `qemu:///system` through membership of the `libvirt` group.
-- The storage pool the server uses for disks. [Give agents their own test VMs](agent-test-vms.md) creates `agent-vms`.
+- The storage pool the server uses for disks. [Create the storage pool](agent-test-vms.md#create-the-storage-pool)
+  makes `agent-vms`, the pool this guide uses.
 - Network access, for the image download and for the guest's package install.
+- The libvirt `default` network, running. The build VM uses it for the package install.
+  `virsh -c qemu:///system net-list` lists it with the state `active`. If it is missing, `net-list --all` shows whether
+  it exists but is stopped. Start a stopped one with `virsh -c qemu:///system net-start default`.
 - These commands: `virsh`, `virt-install`, `curl`, `sha512sum`, `xorriso`, `jq` and `base64`. On Debian and Ubuntu,
   install `libvirt-clients`, `virt-install`, `curl`, `xorriso` and `jq` with `apt`. `sha512sum` and `base64` come with
   `coreutils`.
 
 ## Build the volume
 
-Run the script on the libvirt host:
+Run the script on the libvirt host, from the directory that holds `scripts/`. That is the root of the repository
+checkout, or the unpacked release directory, which ships `scripts/make-template.sh`:
 
 ```sh
 scripts/make-template.sh --pool agent-vms --volume tpl-debian13.qcow2
@@ -72,16 +82,51 @@ The last line of a successful run says that the template volume is ready.
   `destroy` reports an error when the temporary VM is not running. Go on with the next command. Never delete a volume
   that existed before the run: it may be a finished template.
 
+## What a template volume must hold
+
+The script builds a volume that meets these requirements. Meet them yourself for any other system. The server checks the
+volume in the pool, then defines the VM around it. It does not look inside the guest, so a volume that passes the checks
+can still boot without the hostname or the guest agent.
+
+- The disk. The volume is a qcow2 volume in `manage.disk_pool`, and no VM uses it as a disk. Registration names the
+  volume, not a path. The VM boots from its overlay alone, with no installer ISO. It is a q35 machine with a virtio
+  disk and a virtio network interface, so the guest needs drivers for both. The `firmware` key must match how the volume
+  boots, BIOS or UEFI.
+- The seed disk. It is a 2 MiB raw disk, formatted FAT12 and labelled `CIDATA`, with two files in its root directory.
+  `meta-data` holds `instance-id`, which is the VM's UUID and its disk generation, and `local-hostname`, which is the
+  VM's name. `user-data` holds the template's `user_data` file, or only the line `#cloud-config` when the template
+  sets none. This is the layout of the NoCloud data source, the one cloud-init reads from a disk.
+- A reader for the seed. The guest must read the seed, or its hostname and `user_data` have no effect. cloud-init does
+  this, and the server's code names no other reader. The server doesn't check that the guest has one.
+- A clean first-boot state. cloud-init uses the instance ID to tell a first boot from a later one, and each VM gets a
+  new ID. Run `cloud-init clean --logs --machine-id` as the last step in the guest, as the script does, then shut the
+  guest down. It removes cloud-init's stored state, so every VM boots like a new instance. It also resets
+  `/etc/machine-id` on a systemd guest, so each VM makes its own machine ID. The
+  [cloud-init CLI reference](https://docs.cloud-init.io/en/latest/reference/cli.html) describes both options. A guest
+  without cloud-init needs the equivalent: no machine ID or other per-machine state in the volume.
+- The guest agent. Every VM has the agent's virtio channel, but only an agent running in the guest answers it.
+  `create_vm_from_template` and `reset_vm` wait for it after they start the VM: 60 seconds unless the call sets
+  `wait_for_agent_secs`, at most 300. The reply says whether it answered. A silent agent doesn't fail the call, but
+  `exec` and the file tools need it. [Set up a guest](set-up-a-guest.md) shows how to install it.
+
+`os = "windows"` changes only how the server defines the VM. It turns on the Hyper-V enlightenments, uses the `hyperv`
+panic device instead of `isa`, and sets the guest clock to local time instead of UTC.
+[VM management](../reference/vm-management.md) lists the three. The seed disk, the checks and the absence of a TPM
+stay the same for Windows. What a Windows volume needs to take its hostname from the seed, and whether it needs a
+sysprep step, isn't covered yet. It belongs to the [roadmap](../plans/fork-roadmap.md), outcome 5.
+
 ## Register the template
 
 Add the pool, the switch that allows creating VMs, and one table per template to the config file,
-`~/.config/virtmanager-mcp/config.toml` by default:
+`~/.config/virtmanager-mcp/config.toml` by default. If the file already has a `[manage]` table, add the keys to it
+instead of a second table, because TOML allows each table once:
 
 ```toml
 [manage]
 create = true
 delete = true           # also needed for reset_vm
 disk_pool = "agent-vms"
+networks = ["default"]  # optional: without it, VMs get no network interface
 
 [manage.templates.debian13]
 volume = "tpl-debian13.qcow2" # qcow2 volume in disk_pool
@@ -126,9 +171,15 @@ The template name is the table name. It uses lowercase letters, digits and hyphe
 with a hyphen, and has at most 63 characters, the rule for a hostname. The server refuses to start when a name or a
 `volume` breaks these rules, or when `secure_boot` is `"off"` or `"setup"` with `firmware = "bios"`.
 
+`networks` is optional for templates. Without `manage.networks`, a VM made from a template gets no network interface.
+Its guest agent still works, because the agent talks to the host over its own virtio channel, not over a network. With
+the key, the VM joins the first listed network unless the call names another listed one.
+
 `max_lifetime_minutes` in `[manage]` sets the longest lifetime an agent may give a VM made from a template.
-[`config.example.toml`](../../config.example.toml) shows its default. Restart the server, or the client or proxy that
-starts it, so it reads the file.
+[`config.example.toml`](../../config.example.toml) shows its default.
+
+The server reads the file only when it starts. With Claude Code, start a new session, which starts the server again.
+With another client, restart the client, or the proxy that starts the server.
 
 ## Check it
 
@@ -145,9 +196,9 @@ The server log says why a template is hidden, and the server logs each such temp
 
 Then ask the agent to call `create_vm_from_template` with a template name, a VM name and `lifetime_minutes: 60`. The
 reply reports that the guest agent responds. The VM's name follows the hostname rule above and is also its hostname
-inside the guest. The VM gets a thin qcow2 overlay on the template, `<name>-g1.qcow2`, and a small read-only seed disk,
-`<name>-g1-seed.img`, that cloud-init reads for the VM's identity. The server starts the VM and waits for the guest
-agent unless the call says otherwise. After the lifetime, the server deletes the VM and its disks.
+inside the guest. The VM's overlay is `<name>-g1.qcow2`, and its seed disk is `<name>-g1-seed.img`. The `g1` is the disk
+generation, a number that `reset_vm` raises when it gives the VM new disks. The server starts the VM and waits for the
+guest agent unless the call says otherwise. After the lifetime, the server deletes the VM and its disks.
 [VM management](../reference/vm-management.md) covers expiry and `reset_vm`.
 
 ## Update a template
