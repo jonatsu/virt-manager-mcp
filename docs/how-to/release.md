@@ -76,6 +76,10 @@ version=0.6.0
    Check that `conclusion` is `success` and that `headSha` matches `git rev-parse HEAD`. Tag only after both match.
    Then `git tag --points-at HEAD` prints `v` plus the version.
 
+   If commits for the next release landed after the release commit, `HEAD` is not the release. Tag the release commit
+   by its hash instead, `git tag -a "v$version" -m "v$version" <hash>`, and skip the `headSha` check. The tag's own CI
+   run in step 5 tests that commit, and its release job publishes nothing unless every job passes.
+
 5. Push the tag:
 
    ```sh
