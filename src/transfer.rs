@@ -83,6 +83,18 @@ impl Transfers {
         max_running: usize,
         work: impl FnOnce(&AtomicU64) -> Result<String> + Send + 'static,
     ) -> Result<String> {
+        self.start_via(spawn_thread, id, owner, max_running, work)
+    }
+
+    /// `start_with_id` with the thread made by `spawn`, which a test replaces to make the thread fail.
+    fn start_via(
+        &self,
+        spawn: Spawn,
+        id: String,
+        owner: Owner,
+        max_running: usize,
+        work: impl FnOnce(&AtomicU64) -> Result<String> + Send + 'static,
+    ) -> Result<String> {
         let bytes = Arc::new(AtomicU64::new(0));
         {
             let (lock, _) = &*self.table;
@@ -112,9 +124,9 @@ impl Transfers {
         }
         let table = self.table.clone();
         let thread_id = id.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("transfer-{}", &id[..id.len().min(8)]))
-            .spawn(move || {
+        let spawned = spawn(
+            format!("transfer-{}", &id[..id.len().min(8)]),
+            Box::new(move || {
                 // A panic would otherwise leave the transfer running for good, holding a slot under the limit.
                 let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     work(&bytes)
@@ -123,7 +135,8 @@ impl Transfers {
                     Err(_) => Err("the transfer failed with an internal error (a panic)".into()),
                 };
                 finish(&table, &thread_id, outcome);
-            });
+            }),
+        );
         if let Err(e) = spawned {
             finish(
                 &self.table,
@@ -150,9 +163,27 @@ impl Transfers {
         work: impl FnOnce(T, &AtomicU64) -> Result<String> + Send + 'static,
         cancel: impl FnOnce(T),
     ) -> Result<String> {
+        self.start_owned_via(spawn_thread, id, owner, max_running, item, work, cancel)
+    }
+
+    /// `start_owned` with the thread made by `spawn`, which a test replaces to make the thread fail.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "start_owned's seven arguments and the spawner"
+    )]
+    fn start_owned_via<T: Send + 'static>(
+        &self,
+        spawn: Spawn,
+        id: String,
+        owner: Owner,
+        max_running: usize,
+        item: T,
+        work: impl FnOnce(T, &AtomicU64) -> Result<String> + Send + 'static,
+        cancel: impl FnOnce(T),
+    ) -> Result<String> {
         let slot = Arc::new(Mutex::new(Some(item)));
         let held = slot.clone();
-        let started = self.start_with_id(id, owner, max_running, move |bytes| {
+        let started = self.start_via(spawn, id, owner, max_running, move |bytes| {
             let item = held
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -214,6 +245,13 @@ impl Transfers {
             on_tick(started.elapsed());
         }
     }
+}
+
+/// Runs `body` on a new thread called `name`. A test passes a function that fails instead.
+type Spawn = fn(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn spawn_thread(name: String, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name).spawn(body).map(drop)
 }
 
 fn status_of(table: &Table, id: &str, vm: Option<&str>) -> Result<Status> {
@@ -700,6 +738,43 @@ mod tests {
         // The refused ID left no entry behind.
         assert!(transfers.status(&"c".repeat(32), None).is_err());
         go.send(()).unwrap();
+    }
+
+    fn no_thread(_name: String, _body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        Err(std::io::Error::other("no threads left"))
+    }
+
+    #[test]
+    fn a_thread_that_cannot_be_made_hands_the_item_to_cancel_and_ends_the_transfer_with_the_error()
+    {
+        let transfers = Transfers::default();
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let seen = cancelled.clone();
+        let id = transfers
+            .start_owned_via(
+                no_thread,
+                "d".repeat(32),
+                template_owner("t-a"),
+                4,
+                String::from("the import"),
+                |_, _| panic!("a transfer without a thread runs nothing"),
+                move |item| seen.lock().unwrap().push(item),
+            )
+            .unwrap();
+        // The call itself succeeds, so the caller learns of the failure from the transfer, and of the cleanup from
+        // what cancel recorded.
+        assert_eq!(*cancelled.lock().unwrap(), ["the import"]);
+        let status = transfers
+            .wait(&id, None, Duration::from_secs(5), &never_cancelled, &|_| {})
+            .unwrap();
+        assert_eq!(
+            status,
+            Status::Finished(Err("could not start the transfer: no threads left".into()))
+        );
+        // The slot is free again.
+        transfers
+            .start(owner("vm"), 1, |_| Ok(String::new()))
+            .unwrap();
     }
 
     #[test]

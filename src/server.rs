@@ -452,6 +452,16 @@ fn required_vm(vm: Option<&str>) -> Result<&str> {
     vm.context("vm is required, unless transfer_done is the only condition")
 }
 
+/// Adds `note`, what cleaning up after a transfer that did not start left behind, to a failure of that transfer. The
+/// note is given on every failure path: a refusal at the start, and a thread that could not be made, which the transfer
+/// reports itself.
+fn with_undo_note<T>(outcome: Result<T>, note: Option<String>) -> Result<T> {
+    match (outcome, note) {
+        (Err(failure), Some(note)) => Err(failure.context(note)),
+        (outcome, _) => outcome,
+    }
+}
+
 /// Whether a `wait_for` call attaches a screenshot to a match. Read-only mode refuses the attachment, which
 /// `validate_conditions` cannot see.
 fn attachment_wanted(config: &Config, screenshot: Option<bool>) -> Result<bool> {
@@ -2673,8 +2683,9 @@ impl State {
     }
 
     /// Runs a prepared template import as a transfer owned by the template, and waits for it up to
-    /// `limits.max_wait_secs`, as `copy` does. A transfer that cannot start, because `limits.max_transfers` run,
-    /// deletes the import's record first, so the name is free again.
+    /// `limits.max_wait_secs`, as `copy` does. A transfer that cannot start, because `limits.max_transfers` run or
+    /// no thread could be made, deletes the import's record first, so the name is free again; what that cleanup could not
+    /// undo is named in the error.
     fn import(self: &Arc<Self>, prepared: manage::PreparedImport) -> Result<Vec<ContentBlock>> {
         let (id, name) = (prepared.id().to_string(), prepared.name().to_string());
         let owner = transfer::Owner {
@@ -2697,14 +2708,11 @@ impl State {
                 }
             },
         );
-        if let Err(refusal) = started {
-            let why = undone.lock().unwrap_or_else(PoisonError::into_inner).take();
-            return Err(match why {
-                None => refusal,
-                Some(note) => refusal.context(note),
-            });
-        }
-        self.await_transfer(&id, &name)
+        // The cleanup note is read after the wait: a thread that could not be made is no refusal, so the transfer ends
+        // with the error and this call only finds that out by waiting.
+        let outcome = started.and_then(|_| self.await_transfer(&id, &name));
+        let why = undone.lock().unwrap_or_else(PoisonError::into_inner).take();
+        with_undo_note(outcome, why)
     }
 
     /// Waits up to `limits.max_wait_secs` for transfer `id` of `owner`: the reply is the copy's own once it finished
@@ -3151,6 +3159,28 @@ mod tests {
         assert!(!attachment_wanted(&read_only, None).unwrap());
         assert!(attachment_wanted(&Config::default(), Some(true)).unwrap());
         assert!(!attachment_wanted(&Config::default(), None).unwrap());
+    }
+
+    #[test]
+    fn a_cleanup_note_joins_every_failure_of_a_transfer_that_did_not_start() {
+        let refusal = || -> Result<()> { Err(anyhow!("1 transfers are running")) };
+        let spawn = || -> Result<()> { Err(anyhow!("could not start the transfer: no threads")) };
+        for failure in [refusal(), spawn()] {
+            let text = failure.as_ref().unwrap_err().to_string();
+            let joined =
+                with_undo_note(failure, Some("record 'tpl@t-a.meta' stays".into())).unwrap_err();
+            let joined = format!("{joined:#}");
+            assert!(
+                joined.contains("record 'tpl@t-a.meta' stays") && joined.contains(&text),
+                "{joined}"
+            );
+        }
+        // Without a note the failure is as it was, and a success stays one.
+        assert_eq!(
+            format!("{:#}", with_undo_note(refusal(), None).unwrap_err()),
+            "1 transfers are running"
+        );
+        assert_eq!(with_undo_note(Ok(7), None).unwrap(), 7);
     }
 
     #[test]
