@@ -44,7 +44,7 @@ readonly UNITS=(
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
   diag-hidden
-  agent-templates-gating image-disk template-import template-delete
+  agent-templates-gating image-disk template-import template-delete template-capture
   screen-installer screen-windows win-exec win-screen win-network win-rdp
 )
 # Memory the host must have available before an OCR case starts its VM, in MiB: the VM's own plus 1 GiB.
@@ -58,6 +58,7 @@ declare -A MEMBERS=(
   ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
   ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms"
+  ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-capture-delete"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
@@ -1620,6 +1621,141 @@ unit_template_delete() {
   rm -f -- "${WORK:?}/vars.json"
 }
 
+# The SHA-256 of the content of pool volume $1, read with virsh vol-download.
+vol_sha() {
+  vsh vol-download --pool "${POOL}" "$1" /dev/stdout | sha256sum | cut -d' ' -f1
+}
+
+# Whether the lock file $1 is free: no capture holds it. A file that does not exist is free.
+capture_lock_free() {
+  [[ ! -e $1 ]] || flock --nonblock --shared "$1" true
+}
+
+# After the capture of t-cs as t-capture and of t-cb as t-capbios: what the pool holds of them and what they are. The
+# captured disk has no backing file, even in libvirt's listing after a rescan; its variables are the source VM's, byte for
+# byte; the source template is unchanged; the disk holds what t-cs's disk holds, which qemu-img compare reads on a flat
+# copy that libvirt makes of t-cs; and the BIOS VM's TPM state is not in its template. Neither VM keeps a capture mark,
+# and no capture lock is held. $1 is the SHA-256 of the source template before the run, and $2 that of t-cs's variables.
+check_captured_templates() { # template_sha vars_sha
+  local label=template-capture xml flat=${SHARE}/capture-flat.qcow2 copy=${SHARE}/capture-copy.qcow2 vm vol lock sum
+  vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
+  for vol in tpl@t-capture.qcow2 tpl@t-capture.vars tpl@t-capture.meta tpl@t-capbios.qcow2 tpl@t-capbios.meta; do
+    has_vol "${vol}" || record "${label}" failed "${vol} is not in the pool"
+  done
+  has_vol tpl@t-capbios.tpm && record "${label}" failed "a template carries TPM state: tpl@t-capbios.tpm"
+  has_vol tpl@t-capbios.vars && record "${label}" failed "the BIOS template has variables: tpl@t-capbios.vars"
+  if xml=$(vsh vol-dumpxml --pool "${POOL}" tpl@t-capture.qcow2); then
+    [[ $(xmllint --xpath 'count(//backingStore/path)' - <<< "${xml}") == 0 ]] \
+      || record "${label}" failed "tpl@t-capture.qcow2 names a backing file after a rescan"
+    [[ $(xmllint --xpath 'string(//target/format/@type)' - <<< "${xml}") == qcow2 ]] \
+      || record "${label}" failed "tpl@t-capture.qcow2 is not a qcow2 volume"
+  else
+    record "${label}" failed "could not read tpl@t-capture.qcow2"
+  fi
+  sum=$(vol_sha tpl@t-capture.vars) && [[ ${sum} == "$2" ]] \
+    || record "${label}" failed "tpl@t-capture.vars (${sum:-unreadable}) differs from t-cs.vars ($2)"
+  echo "checksum: tpl@t-capture.vars ${sum:-unreadable}, t-cs.vars $2"
+  sum=$(vol_sha "${TEMPLATE}") && [[ ${sum} == "$1" ]] \
+    || record "${label}" failed "${TEMPLATE} changed during the capture: ${sum:-unreadable}, was $1"
+  echo "checksum: ${TEMPLATE} ${sum:-unreadable} before and after the capture"
+  rm -f -- "${flat}" "${copy}"
+  if vsh vol-clone --pool "${POOL}" t-cs-g1.qcow2 t-flat.qcow2 > /dev/null \
+    && vsh vol-download --pool "${POOL}" t-flat.qcow2 "${flat}" > /dev/null \
+    && vsh vol-download --pool "${POOL}" tpl@t-capture.qcow2 "${copy}" > /dev/null; then
+    [[ $(qemu-img info --output=json "${copy}" | jq -r '."backing-filename" // "none"') == none ]] \
+      || record "${label}" failed "the downloaded copy names a backing file"
+    qemu-img check "${copy}" > /dev/null 2>&1 || record "${label}" failed "qemu-img check finds tpl@t-capture.qcow2 damaged"
+    if qemu-img compare -f qcow2 -F qcow2 "${flat}" "${copy}" > "${WORK}/logs/template-capture-compare.out" 2>&1; then
+      echo "qemu-img compare: tpl@t-capture.qcow2 and a flat copy of t-cs-g1.qcow2 hold the same disk"
+    else
+      record "${label}" failed "tpl@t-capture.qcow2 differs from t-cs's disk: $(cat -- "${WORK}/logs/template-capture-compare.out")"
+    fi
+  else
+    record "${label}" failed "could not make or download the copies to compare"
+  fi
+  rm -f -- "${flat}" "${copy}"
+  has_vol t-flat.qcow2 && { vsh vol-delete --pool "${POOL}" t-flat.qcow2 > /dev/null || record "${label}" failed "could not delete t-flat.qcow2"; }
+  for vm in t-cs t-cb; do
+    [[ -z $(owner_attr "${vm}" capturing) ]] || record "${label}" failed "${vm} keeps a capture mark"
+  done
+  for lock in capture-t-capture.lock capture-t-capbios.lock; do
+    capture_lock_free "${HOME}/.cache/virtmanager-mcp/${lock}" || record "${label}" failed "${lock} is still held"
+  done
+}
+
+# template-capture captures VMs into templates, under config-templates.toml with agent_templates on, max_vms 4 and
+# max_wait_secs 1. The prepare case makes t-cs from debian13-uefi, has its guest write a marker file, 1.5 GiB of random data
+# and an EFI variable, refuses a capture while it runs, and shuts it off; it also makes t-cb (BIOS with a TPM) and t-cv
+# (UEFI), which this unit starts once with virsh so that the server's first start did not record its firmware. The
+# refusals run with max_template_gib 1. The main case captures t-cs, which replies with a transfer, and t-cb, which
+# finishes within the call. Between it and the case that boots t-cs again, this unit checks the templates (see
+# check_captured_templates), so nothing writes t-cs in between. The count case runs with max_templates 2. The unit deletes
+# the templates and VMs and checks that the pool lists what it listed before.
+unit_template_capture() {
+  local base=${WORK}/config-template-capture.toml gib=${WORK}/config-template-capture-gib.toml
+  local count=${WORK}/config-template-capture-count.toml slow=${WORK}/config-template-capture-slow.toml
+  local avail before after template_sha vars_sha free dir
+  avail=$(avail_mib)
+  if ((avail < 2048)); then
+    record template-capture failed "needs 2048 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  mkdir -p -- "${SHARE}" || {
+    record template-capture failed "could not make ${SHARE}"
+    return
+  }
+  for dir in "$(pool_path)" "${SHARE}"; do
+    free=$(df --output=avail -BG -- "${dir}" | tail -n 1 | tr -dc '0-9')
+    if ((free < 10)); then
+      record template-capture failed "needs 10 GiB free in ${dir}; it has ${free} GiB"
+      return
+    fi
+  done
+  if [[ -n $(vols_named '^tpl@.*\.meta$') ]]; then
+    record template-capture failed "the pool holds agent-made templates already, which would change the cap cases"
+    return
+  fi
+  if ! sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 4/' \
+    "${TESTBED}/config-templates.toml" > "${base}" \
+    || ! grep -qxF 'agent_templates = true' "${base}" || ! grep -qxF 'max_vms = 4' "${base}"; then
+    record template-capture failed "could not write ${base}"
+    return
+  fi
+  if ! sed -e 's/^agent_templates = true$/&\nmax_template_gib = 1/' "${base}" > "${gib}" \
+    || ! sed -e 's/^agent_templates = true$/&\nmax_templates = 2/' "${base}" > "${count}" \
+    || ! { cat -- "${base}" && printf '\n[limits]\nmax_wait_secs = 1\n'; } > "${slow}" \
+    || ! grep -qxF 'max_template_gib = 1' "${gib}" || ! grep -qxF 'max_templates = 2' "${count}"; then
+    record template-capture failed "could not write the configs"
+    return
+  fi
+  before=$(pool_volumes)
+  template_sha=$(vol_sha "${TEMPLATE}") || {
+    record template-capture failed "could not read ${TEMPLATE}"
+    return
+  }
+  run_case template-capture-prepare "${base}"
+  vars_sha=
+  if vsh start t-cv > /dev/null; then
+    wait_until 30 is_state t-cv running || record template-capture-refusals failed "t-cv did not start with virsh"
+    vsh destroy t-cv > /dev/null || record template-capture-refusals failed "could not stop t-cv"
+  else
+    record template-capture-refusals failed "virsh could not start t-cv"
+  fi
+  vsh pool-refresh "${POOL}" > /dev/null || record template-capture failed "could not refresh the pool"
+  vars_sha=$(vol_sha t-cs.vars) || record template-capture failed "could not read t-cs.vars"
+  run_case template-capture-refusals "${gib}"
+  run_case template-capture "${slow}"
+  check_captured_templates "${template_sha}" "${vars_sha}"
+  run_case template-capture-count "${count}"
+  run_case template-capture-after "${base}"
+  delete_test_templates template-capture "${base}" t-capture t-capbios
+  run_case template-capture-delete "${base}"
+  vsh pool-refresh "${POOL}" > /dev/null || record template-capture-delete failed "could not refresh the pool"
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] \
+    || record template-capture-delete failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
+}
+
 # trial-deb13 is outside config-templates.toml's allowed_vms. It starts from virsh while the case's server runs and
 # creates t-dh, whose start is the positive control: the worker records events in that run, and no reply names
 # trial-deb13.
@@ -1699,6 +1835,7 @@ run_unit() {
     image-disk) unit_image_disk ;;
     template-import) unit_template_import ;;
     template-delete) unit_template_delete ;;
+    template-capture) unit_template_capture ;;
     transfer-* | addresses) unit_transfer "$1" ;;
     manage-lock) unit_manage_lock ;;
     memory-cap) unit_memory_cap ;;

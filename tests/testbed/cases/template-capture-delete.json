@@ -1,0 +1,29 @@
+[
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cs"
+    },
+    "expect": {
+      "contains": "t-cs"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cb"
+    },
+    "expect": {
+      "contains": "t-cb"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cv"
+    },
+    "expect": {
+      "contains": "t-cv"
+    }
+  }
+]

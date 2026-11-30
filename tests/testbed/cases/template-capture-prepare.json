@@ -1,0 +1,80 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cs",
+      "template": "debian13-uefi",
+      "memory_mib": 768
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-cs' from template 'debian13-uefi'",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-cs",
+      "command": "echo capture-marker-19 > /root/marker.txt && dd if=/dev/urandom of=/root/random.bin bs=1M count=1536 status=none && sync && printf '\\007\\000\\000\\000capture19' > /sys/firmware/efi/efivars/Capture19-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && sync && echo written",
+      "timeout_secs": 300
+    },
+    "expect": {
+      "contains": "written"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "t-early"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "VM 't-cs' is running, not shut off",
+        "shut it down before capturing it"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cs"
+    },
+    "expect": {
+      "contains": "VM 't-cs' is shut off"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-cb",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "disk_gib": 1,
+      "firmware": "bios",
+      "tpm": true
+    },
+    "expect": {
+      "contains": "created VM 't-cb' (1 vCPUs, 512 MiB, 1 GiB disk agent-vms/t-cb.qcow2, BIOS, TPM"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-cv",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "disk_gib": 1,
+      "firmware": "uefi",
+      "secure_boot": false
+    },
+    "expect": {
+      "contains": "created VM 't-cv' (1 vCPUs, 512 MiB, 1 GiB disk agent-vms/t-cv.qcow2, UEFI without Secure Boot"
+    }
+  }
+]

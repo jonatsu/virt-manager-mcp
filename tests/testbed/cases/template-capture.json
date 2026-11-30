@@ -1,0 +1,105 @@
+[
+  {
+    "tool": "__list__",
+    "expect": {
+      "contains": [
+        "- template_create(",
+        "- wait_for("
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "t-capture"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 15
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 5
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "\"kind\":\"transfer_done\"",
+        "captured VM 't-cs' as template 't-capture'",
+        "qcow2 disk holding",
+        ", UEFI,",
+        "seed nocloud"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-capture\"",
+        "\"origin\": \"captured\"",
+        "\"firmware\": \"uefi\"",
+        "\"incomplete\": []"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "t-capture"
+    },
+    "expect": {
+      "error": true,
+      "contains": "a template named 't-capture' exists already"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cb",
+      "name": "t-capbios"
+    },
+    "expect": {
+      "contains": [
+        "captured VM 't-cb' as template 't-capbios'",
+        "1.00 GiB qcow2 disk",
+        ", BIOS, TPM,",
+        "seed nocloud"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-capbios\"",
+        "\"firmware\": \"bios\"",
+        "\"tpm\": true",
+        "\"incomplete\": []"
+      ]
+    }
+  }
+]

@@ -1,0 +1,38 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-cs",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-cs': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-cs",
+      "command": "cat /root/marker.txt; cat /sys/firmware/efi/efivars/Capture19-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5"
+    },
+    "expect": {
+      "contains": [
+        "capture-marker-19",
+        "capture19"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cs",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-cs' is shut off"
+    }
+  }
+]

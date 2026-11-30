@@ -1,0 +1,102 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-listed",
+      "name": "t-cr"
+    },
+    "expect": {
+      "error": true,
+      "contains": "was not created by this server, so it cannot be captured"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-nowhere",
+      "name": "t-cr"
+    },
+    "expect": {
+      "error": true,
+      "contains": "t-nowhere"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "Bad_Name"
+    },
+    "expect": {
+      "error": true,
+      "contains": "a template name uses lowercase letters"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "debian13"
+    },
+    "expect": {
+      "error": true,
+      "contains": "'debian13' is the name of a template in the server's config"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "image": "/share/a.img",
+      "name": "t-cr"
+    },
+    "expect": {
+      "error": true,
+      "contains": "not both"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "t-cr",
+      "os": "linux",
+      "tpm": true
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "from the VM; leave out",
+        "os, tpm"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cv",
+      "name": "t-cr"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "UEFI VM 't-cv' has no firmware record in its owner element",
+        "did not make this VM's first start"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cs",
+      "name": "t-cr"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "manage.max_template_gib = 1",
+        "the boot disk, with its backing chain, holds"
+      ]
+    }
+  }
+]

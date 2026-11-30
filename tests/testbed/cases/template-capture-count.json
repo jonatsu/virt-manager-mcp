@@ -1,0 +1,16 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cb",
+      "name": "t-capmore"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "the pool already holds 2 agent-made templates",
+        "manage.max_templates = 2"
+      ]
+    }
+  }
+]
