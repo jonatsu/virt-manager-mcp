@@ -39,5 +39,22 @@
         "qcow2 disk"
       ]
     }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-idc2",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "firmware": "bios",
+      "disk_image": "${share}/cluster2m.qcow2"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-idc2'",
+        "qcow2 disk"
+      ]
+    }
   }
 ]

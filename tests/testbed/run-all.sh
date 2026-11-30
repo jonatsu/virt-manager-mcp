@@ -1358,7 +1358,9 @@ readonly MIB=1048576
 # Builds the images the image cases use in ${SHARE}. debian13.qcow2 is a download of the template volume, which the
 # pool file's owner keeps the account from reading, and debian13.img is its raw conversion, which skips zero blocks.
 # sparse.img is a 4 GiB raw file with 1040 MiB of random data at its start and 1 MiB at 3 GiB. The large images stay
-# when they exist; the small refusal images are made again each run.
+# when they exist; the small refusal images and cluster2m.qcow2 are made again each run. cluster2m.qcow2 is a 1 GiB
+# qcow2 with 2 MiB clusters, whose first mebibyte past the header is zeros: a hole sent over it would leave the fresh
+# volume's own qcow2 metadata in place, so only a start sent as data copies it faithfully.
 build_share_images() {
   mkdir -p -- "${SHARE}" || return 1
   if [[ ! -s ${SHARE}/debian13.qcow2 || ! -s ${SHARE}/debian13.img ]]; then
@@ -1375,7 +1377,8 @@ build_share_images() {
       && mv -- "${SHARE}/sparse.part" "${SHARE}/sparse.img" || return 1
   fi
   local small
-  for small in backing.qcow2 datafile.qcow2 datafile.bin encrypted.qcow2 tiny.qcow2 big-virtual.qcow2 link-outside.img; do
+  for small in backing.qcow2 datafile.qcow2 datafile.bin encrypted.qcow2 tiny.qcow2 big-virtual.qcow2 link-outside.img \
+    cluster2m.qcow2; do
     rm -f -- "${SHARE:?}/${small}"
   done
   qemu-img create -q -f qcow2 -b debian13.qcow2 -F qcow2 "${SHARE}/backing.qcow2" \
@@ -1384,6 +1387,8 @@ build_share_images() {
       "${SHARE}/encrypted.qcow2" 1G \
     && qemu-img create -q -f qcow2 "${SHARE}/tiny.qcow2" 1G \
     && qemu-img create -q -f qcow2 "${SHARE}/big-virtual.qcow2" 11G \
+    && qemu-img create -q -f qcow2 -o cluster_size=2M "${SHARE}/cluster2m.qcow2" 1G \
+    && qemu-io -f qcow2 -c 'write -P 0x5a 8M 4M' -c 'write -P 0xa5 700M 2M' "${SHARE}/cluster2m.qcow2" > /dev/null \
     && ln -s /etc/hostname "${SHARE}/link-outside.img"
 }
 
@@ -1428,22 +1433,22 @@ check_sparse_import() {
     || record image-disk-sparse failed "the trailing hole does not read as zeros"
 }
 
-# After create_vm made t-idq.qcow2 from debian13.qcow2: the capacity is the image's virtual size, and the volume holds
-# the same disk as the source, which qemu-img compare reads as the guest would.
-check_qcow2_import() {
-  local vol=t-idq.qcow2 copy=${WORK}/idq.qcow2 capacity virtual
+# After create_vm made volume $1 from the qcow2 file $2 in ${SHARE}: the capacity is the image's virtual size, and the
+# volume holds the same disk as the source, which qemu-img compare reads as the guest would.
+check_qcow2_import() { # volume source
+  local vol=$1 source=${SHARE}/$2 copy=${WORK}/import-check.qcow2 capacity virtual
   capacity=$(vol_bytes Capacity "${vol}")
   if [[ -z ${capacity} ]]; then
     record image-disk-sparse failed "no volume ${vol}"
     return
   fi
-  virtual=$(qemu-img info --output=json "${SHARE}/debian13.qcow2" | jq -r '."virtual-size"')
+  virtual=$(qemu-img info --output=json "${source}" | jq -r '."virtual-size"')
   echo "qcow2 check: ${vol} Capacity ${capacity} B, source virtual size ${virtual} B" | tee -a "${WORK}/logs/image-disk-sparse.out"
-  [[ ${capacity} == "${virtual}" ]] || record image-disk-sparse failed "capacity ${capacity} is not the virtual size ${virtual}"
+  [[ ${capacity} == "${virtual}" ]] || record image-disk-sparse failed "capacity ${capacity} is not the virtual size ${virtual} of $2"
   if vsh vol-download --pool "${POOL}" "${vol}" "${copy}" > /dev/null; then
-    qemu-img check "${copy}" > /dev/null 2>&1 || record image-disk-sparse failed "qemu-img check finds the uploaded qcow2 damaged"
-    qemu-img compare -f qcow2 -F qcow2 "${SHARE}/debian13.qcow2" "${copy}" > /dev/null \
-      || record image-disk-sparse failed "the uploaded qcow2 differs from its source"
+    qemu-img check "${copy}" > /dev/null 2>&1 || record image-disk-sparse failed "qemu-img check finds ${vol} damaged"
+    qemu-img compare -f qcow2 -F qcow2 "${source}" "${copy}" > /dev/null \
+      || record image-disk-sparse failed "${vol} differs from its source $2"
   else
     record image-disk-sparse failed "could not download ${vol}"
   fi
@@ -1452,9 +1457,9 @@ check_qcow2_import() {
 
 # image-disk makes VMs with create_vm disk_image from the images build_share_images writes, under
 # config-agent-templates.toml with host_share_dirs set to ${SHARE}. The refusals and the cap, which is 1 GiB in the
-# second config, leave no volume in the pool. The boots follow, then the sparse raw import and the qcow2 import, which
-# this unit checks against their sources before image-disk-after boots the qcow2 VM and deletes both. Afterwards the
-# pool lists what it listed before.
+# second config, leave no volume in the pool. The boots follow, then the sparse raw import and the two qcow2 imports,
+# which this unit checks against their sources before image-disk-after boots the Debian qcow2 VM and deletes all three.
+# Afterwards the pool lists what it listed before.
 unit_image_disk() {
   local config=${WORK}/config-image-disk.toml cap_config=${WORK}/config-image-disk-cap.toml avail before after
   avail=$(avail_mib)
@@ -1481,7 +1486,8 @@ unit_image_disk() {
   run_case image-disk "${config}"
   run_case image-disk-sparse "${config}"
   check_sparse_import
-  check_qcow2_import
+  check_qcow2_import t-idq.qcow2 debian13.qcow2
+  check_qcow2_import t-idc2.qcow2 cluster2m.qcow2
   run_case image-disk-after "${config}"
   after=$(pool_volumes)
   [[ ${before} == "${after}" ]] || record image-disk-after failed "the pool lists other volumes than before the cases"

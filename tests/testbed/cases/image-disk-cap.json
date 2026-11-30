@@ -13,7 +13,6 @@
       "error": true,
       "contains": [
         "limits.max_disk_image_gib = 1",
-        "template_create",
         "GiB of data"
       ]
     }

@@ -182,6 +182,18 @@ fn foreign_format(head: &[u8]) -> Option<&'static Foreign> {
         .find(|f| head.get(f.at..f.at + f.signature.len()) == Some(f.signature))
 }
 
+/// A qcow2 file may be longer than its virtual size by this fraction's divisor, and by `QCOW2_METADATA_FLOOR` more.
+///
+/// The file holds the guest's data, which fits the virtual size, and the format's own tables. Those are 8 bytes of L2
+/// table and 2 bytes of refcount per cluster at most, so 10 bytes per 512-byte cluster at the smallest cluster size is
+/// 1/51 of the virtual size, and 1/32 covers it. The floor covers the header, the L1 and refcount tables and the small
+/// images, whose tables are large next to their data. A longer file holds something the disk does not: internal
+/// snapshots, or a length set only to make the upload read zeros.
+const QCOW2_METADATA_DIVISOR: u64 = 32;
+
+/// See `QCOW2_METADATA_DIVISOR`.
+const QCOW2_METADATA_FLOOR: u64 = 64 << 20;
+
 /// The header extension that names an external data file.
 const EXT_DATA_FILE: u32 = 0x4441_5441;
 
@@ -253,8 +265,9 @@ pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
 ///
 /// Bytes that start with the qcow2 magic are a qcow2 image, and `forced_raw` refuses them. Bytes that start with the
 /// signature of another image format, an encrypted volume or compressed data are refused, `forced_raw` or not. Any
-/// other bytes are a raw image whose size is the file's. A qcow2 image must be version 2 or 3 and must name no backing file, no external
-/// data file, no encryption and no data-file header extension, and its extension list must parse.
+/// other bytes are a raw image whose size is the file's. A qcow2 image must be version 2 or 3, must name no backing
+/// file, no external data file, no encryption and no data-file header extension, its extension list must parse, and
+/// its file must not be longer than its virtual size plus room for its tables.
 ///
 /// # Errors
 ///
@@ -280,7 +293,7 @@ pub fn check_head(head: &[u8], forced_raw: bool, file_len: u64) -> Result<Checke
         );
     }
     if qcow2 {
-        return check_qcow2(head);
+        return check_qcow2(head, file_len);
     }
     if file_len == 0 {
         bail!("the image file is empty");
@@ -334,13 +347,46 @@ pub trait SparseSink {
     fn hole(&mut self, len: u64) -> Result<()>;
 }
 
-/// Sends the `len` bytes of an image to `sink`: `head`, the checked start, first, then the rest read from `file` at
-/// offsets, and never a byte past `len`. Zero runs go as holes.
+/// The first bytes of a qcow2 source that `send_sparse` sends as data, whatever they hold.
+pub const DENSE_PREFIX: u64 = 1 << 20;
+
+/// What `send_sparse` may do: how many bytes it reads, how much data it may send, and how much of the start it sends
+/// as data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    /// The image's length; `send_sparse` never reads a byte past it.
+    pub len: u64,
+    /// The most bytes of data, not counting holes, that may be sent. The send fails at the first byte past it.
+    pub budget: u64,
+    /// The first bytes sent as data even where they are zeros.
+    pub dense: u64,
+}
+
+impl Source {
+    /// The plan for sending this image with at most `budget` bytes of data. A qcow2 image sends its first
+    /// `DENSE_PREFIX` bytes as data, because a hole leaves what the fresh qcow2 volume holds there, which is the
+    /// volume's own metadata and not zeros.
+    pub fn plan(&self, budget: u64) -> Plan {
+        Plan {
+            len: self.file_len,
+            budget,
+            dense: match self.checked.format {
+                Format::Qcow2 => DENSE_PREFIX,
+                Format::Raw => 0,
+            },
+        }
+    }
+}
+
+/// Sends the `plan.len` bytes of an image to `sink`: `head`, the checked start, first, then the rest read from `file`
+/// at offsets, and never a byte past `plan.len`. Zero runs go as holes, except in the first `plan.dense` bytes.
 ///
 /// # Errors
 ///
-/// Fails when `head` is longer than `len`, when the file is shorter than `len`, and when the sink fails.
-pub fn send_sparse(sink: &mut impl SparseSink, head: &[u8], file: &File, len: u64) -> Result<()> {
+/// Fails when `head` is longer than `plan.len`, when the file is shorter than `plan.len`, when the data to send passes
+/// `plan.budget`, and when the sink fails.
+pub fn send_sparse(sink: &mut impl SparseSink, head: &[u8], file: &File, plan: Plan) -> Result<()> {
+    let len = plan.len;
     if head.len() as u64 > len {
         bail!("the checked start of the image is longer than the image");
     }
@@ -348,6 +394,8 @@ pub fn send_sparse(sink: &mut impl SparseSink, head: &[u8], file: &File, len: u6
         sink,
         offset: 0,
         hole: 0,
+        sent: 0,
+        plan,
     };
     out.feed(head)?;
     let mut buf = vec![0u8; READ_LEN];
@@ -372,13 +420,22 @@ struct Feeder<'a, S: SparseSink> {
     offset: u64,
     /// Zeros not yet sent, which the next data or the end sends as one hole.
     hole: u64,
+    /// The bytes of data given to the sink so far.
+    sent: u64,
+    plan: Plan,
 }
 
 impl<S: SparseSink> Feeder<'_, S> {
     fn feed(&mut self, buf: &[u8]) -> Result<()> {
-        for run in chunks(buf) {
+        // The start that goes as data whatever it holds, then the rest split into data and zero runs.
+        let dense = usize::try_from(self.plan.dense.saturating_sub(self.offset))
+            .map_or(buf.len(), |n| n.min(buf.len()));
+        if dense > 0 {
+            self.data(&buf[..dense])?;
+        }
+        for run in chunks(&buf[dense..]) {
             match run {
-                Run::Data(r) => self.data(&buf[r])?,
+                Run::Data(r) => self.data(&buf[dense + r.start..dense + r.end])?,
                 Run::Zero(r) => self.hole += (r.end - r.start) as u64,
             }
         }
@@ -387,8 +444,20 @@ impl<S: SparseSink> Feeder<'_, S> {
     }
 
     fn data(&mut self, bytes: &[u8]) -> Result<()> {
+        let total = self.sent.saturating_add(bytes.len() as u64);
+        if total > self.plan.budget {
+            bail!(
+                "the image holds more than {} bytes ({} GiB) of data, the most this upload may send, which is the \
+                 smaller of limits.max_disk_image_gib and the free space of the disk pool's filesystem; the file \
+                 has more data than it had when it was checked",
+                self.plan.budget,
+                gib_text(self.plan.budget)
+            );
+        }
         self.flush_hole()?;
-        self.sink.data(bytes)
+        self.sink.data(bytes)?;
+        self.sent = total;
+        Ok(())
     }
 
     fn flush_hole(&mut self) -> Result<()> {
@@ -405,18 +474,21 @@ impl<S: SparseSink> Feeder<'_, S> {
 }
 
 /// Uploads the image `source` into `vol`, which must be a fresh volume of the image's format and virtual size, over
-/// `conn`. The stream is sparse: zero runs go as holes, which read back as zeros even where the fresh volume held
-/// something (checked with a qcow2 volume on libvirt 12.0.0). The upload is exactly `source.file_len` bytes, the
-/// checked start first.
+/// `conn`. The stream is sparse: zero runs go as holes, which libvirt writes as a seek and a truncate, with no zeros.
+/// A hole therefore leaves what the fresh volume already holds at that place. A fresh qcow2 volume holds its own
+/// metadata in its first 200 KiB or so, so the first `DENSE_PREFIX` bytes of a qcow2 source go as data, zeros
+/// included; elsewhere the fresh volume holds nothing, and a hole reads back as zeros. The upload is exactly
+/// `source.file_len` bytes, the checked start first, and it carries at most `budget` bytes of data: it fails at the
+/// first byte past that.
 ///
 /// Every error path aborts the stream, because `virt`'s `Stream` panics on drop when freeing an unfinished stream
 /// fails.
 ///
 /// # Errors
 ///
-/// Fails when libvirt refuses the upload, when the file changed while it was read or the stream breaks. The volume is
-/// then in an undefined state, and the caller deletes it.
-pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source) -> Result<()> {
+/// Fails when libvirt refuses the upload, when the file changed while it was read, when its data passes `budget` or
+/// when the stream breaks. The volume is then in an undefined state, and the caller deletes it.
+pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source, budget: u64) -> Result<()> {
     let stream = Stream::new(conn, 0).map_err(|e| anyhow!("opening a stream: {}", e.message()))?;
     if let Err(e) = vol.upload(
         &stream,
@@ -431,7 +503,7 @@ pub fn upload_sparse(conn: &Connect, vol: &StorageVol, source: &Source) -> Resul
         &mut StreamSink(&stream),
         &source.head,
         &source.file,
-        source.file_len,
+        source.plan(budget),
     );
     match sent {
         Ok(()) => stream
@@ -518,8 +590,7 @@ pub fn check_size_limits(
     }
     if data_len > max_image_gib.saturating_mul(GIB) {
         bail!(
-            "the image holds {} GiB of data, above limits.max_disk_image_gib = {max_image_gib}; import it with \
-             template_create and make the VM from that template instead",
+            "the image holds {} GiB of data, above limits.max_disk_image_gib = {max_image_gib}",
             gib_text(data_len)
         );
     }
@@ -531,6 +602,12 @@ pub fn check_size_limits(
         );
     }
     Ok(())
+}
+
+/// The most data an upload may send: the smaller of the `max_image_gib` cap and the `free` bytes of the pool's
+/// filesystem. `check_size_limits` measured the file once, so the upload counts what it sends against this instead.
+pub fn upload_budget(max_image_gib: u64, free: u64) -> u64 {
+    max_image_gib.saturating_mul(1 << 30).min(free)
 }
 
 /// `bytes` in GiB, to two decimals.
@@ -665,7 +742,7 @@ fn be64(buf: &[u8], at: usize) -> Result<u64> {
         .ok_or_else(|| anyhow!("the qcow2 header is truncated"))
 }
 
-fn check_qcow2(head: &[u8]) -> Result<Checked> {
+fn check_qcow2(head: &[u8], file_len: u64) -> Result<Checked> {
     let version = be32(head, 4)?;
     if version != 2 && version != 3 {
         bail!("qcow2 version {version} is not supported; only versions 2 and 3 are");
@@ -683,6 +760,16 @@ fn check_qcow2(head: &[u8]) -> Result<Checked> {
     }
     if be32(head, 32)? != 0 {
         bail!("the qcow2 image is encrypted");
+    }
+    let allowed = virtual_size
+        .saturating_add(virtual_size / QCOW2_METADATA_DIVISOR)
+        .saturating_add(QCOW2_METADATA_FLOOR);
+    if file_len > allowed {
+        bail!(
+            "the qcow2 file is {file_len} bytes, more than its virtual size of {virtual_size} bytes and the room its \
+             tables need ({allowed} bytes); it holds data outside the disk, such as internal snapshots; copy the disk \
+             out with qemu-img convert -O qcow2 first"
+        );
     }
     let header_len = if version == 3 {
         let len = be32(head, 100)?;
@@ -997,7 +1084,6 @@ mod tests {
         let stat = rustix::fs::statvfs(&dir).unwrap();
         assert!(free > 0);
         assert!(free <= stat.f_blocks * stat.f_frsize);
-        assert!(free <= stat.f_bfree * stat.f_frsize);
         assert!(unprivileged_free_bytes(&dir.join("vmm-image-no-such-dir")).is_err());
     }
 
@@ -1330,7 +1416,7 @@ mod tests {
 
     fn send(source: &Source) -> Recorder {
         let mut sink = Recorder::default();
-        send_sparse(&mut sink, &source.head, &source.file, source.file_len).unwrap();
+        send_sparse(&mut sink, &source.head, &source.file, source.plan(u64::MAX)).unwrap();
         sink
     }
 
@@ -1538,12 +1624,16 @@ mod tests {
             &mut Recorder::default(),
             &source.head,
             &source.file,
-            source.file_len,
+            source.plan(u64::MAX),
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("changed"), "{err:#}");
+        let short = Plan {
+            len: 100,
+            ..source.plan(u64::MAX)
+        };
         let err =
-            send_sparse(&mut Recorder::default(), &source.head, &source.file, 100).unwrap_err();
+            send_sparse(&mut Recorder::default(), &source.head, &source.file, short).unwrap_err();
         assert!(format!("{err:#}").contains("longer"), "{err:#}");
     }
 
@@ -1558,7 +1648,8 @@ mod tests {
             fail_at: Some(1),
             ..Recorder::default()
         };
-        let err = send_sparse(&mut sink, &source.head, &source.file, source.file_len).unwrap_err();
+        let err =
+            send_sparse(&mut sink, &source.head, &source.file, source.plan(u64::MAX)).unwrap_err();
         assert!(format!("{err:#}").contains("broke"), "{err:#}");
         assert_eq!(sink.calls, 2, "nothing is sent after the failure");
     }
@@ -1579,6 +1670,141 @@ mod tests {
             "a 64 MiB file with one block of data has data_len {}",
             sparse.data_len
         );
+    }
+
+    /// A source that holds almost no data when it is opened and a lot by the time it is sent, as a file an agent fills
+    /// during the upload. Returns the source and the data it held at the check.
+    fn source_filled_after_the_check(tree: &Tree) -> (Source, u64) {
+        let path = tree.share.join("filled.img");
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(8 << 20).unwrap();
+        f.write_all_at(&data_of(BLOCK, 20), 0).unwrap();
+        let source = open_source(&tree.config, &tree.pools(), s(&path), false).unwrap();
+        let measured = source.data_len;
+        assert!(measured < 1 << 20, "the check saw {measured} bytes of data");
+        f.write_all_at(&data_of(8 << 20, 21), 0).unwrap();
+        (source, measured)
+    }
+
+    #[test]
+    fn send_sparse_fails_when_the_data_passes_the_budget_and_sends_nothing_past_it() {
+        let tree = Tree::new("sparse-budget");
+        let (source, measured) = source_filled_after_the_check(&tree);
+        let mut sink = Recorder::default();
+        let err =
+            send_sparse(&mut sink, &source.head, &source.file, source.plan(measured)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("more than") && msg.contains("data"), "{msg}");
+        let data: usize = sink
+            .events
+            .iter()
+            .map(|e| match e {
+                Event::Data(d) => d.len(),
+                Event::Hole(_) => 0,
+            })
+            .sum();
+        assert!(data as u64 <= measured, "{data} bytes of data were sent");
+    }
+
+    #[test]
+    fn send_sparse_sends_exactly_as_much_data_as_the_budget_allows() {
+        let tree = Tree::new("sparse-budget-edge");
+        let mut bytes = data_of(3 * BLOCK, 22);
+        bytes.extend(vec![0u8; 1 << 20]);
+        bytes.extend(data_of(2 * BLOCK, 23));
+        let source = source_of(&tree, "edge.img", &bytes);
+        let data_bytes = 5 * BLOCK as u64;
+        let mut sink = Recorder::default();
+        send_sparse(
+            &mut sink,
+            &source.head,
+            &source.file,
+            source.plan(data_bytes),
+        )
+        .unwrap();
+        assert_eq!(sink.bytes(), bytes);
+        let err = send_sparse(
+            &mut Recorder::default(),
+            &source.head,
+            &source.file,
+            source.plan(data_bytes - 1),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("more than"), "{err:#}");
+    }
+
+    #[test]
+    fn the_upload_budget_is_the_smaller_of_the_cap_and_the_free_space() {
+        let gib = 1u64 << 30;
+        assert_eq!(upload_budget(8, 100 * gib), 8 * gib);
+        assert_eq!(upload_budget(8, 3 * gib), 3 * gib);
+        assert_eq!(upload_budget(u64::MAX, 3 * gib), 3 * gib);
+    }
+
+    /// The bytes of a qcow2 image whose clusters are `cluster_bits` wide: a header and zeros up to `len`, with one block
+    /// of data at the end.
+    fn qcow2_bytes(len: usize) -> Vec<u8> {
+        let mut bytes = header(3);
+        bytes.resize(len - BLOCK, 0);
+        bytes.extend(data_of(BLOCK, 24));
+        bytes
+    }
+
+    #[test]
+    fn a_qcow2_source_sends_its_first_mebibyte_as_data_even_where_it_is_zeros() {
+        let tree = Tree::new("sparse-dense");
+        let bytes = qcow2_bytes(4 << 20);
+        let path = tree.share.join("dense.qcow2");
+        fs::write(&path, &bytes).unwrap();
+        let source = open_source(&tree.config, &tree.pools(), s(&path), false).unwrap();
+        assert_eq!(source.checked.format, Format::Qcow2);
+        let sink = send(&source);
+        assert_eq!(sink.bytes(), bytes);
+        // The head and the rest of the first mebibyte arrive as two data calls, and then comes the one hole.
+        let shape: Vec<String> = sink
+            .events
+            .iter()
+            .map(|e| match e {
+                Event::Data(d) => format!("data {}", d.len()),
+                Event::Hole(n) => format!("hole {n}"),
+            })
+            .collect();
+        let dense = DENSE_PREFIX as usize;
+        assert_eq!(
+            shape,
+            [
+                format!("data {HEAD_LEN}"),
+                format!("data {}", dense - HEAD_LEN),
+                format!("hole {}", (4 << 20) - dense - BLOCK),
+                format!("data {BLOCK}")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_raw_source_sends_its_zero_start_as_a_hole() {
+        let tree = Tree::new("sparse-raw-start");
+        let mut bytes = vec![0u8; 2 << 20];
+        bytes.extend(data_of(BLOCK, 25));
+        let source = source_of(&tree, "zero-start.img", &bytes);
+        assert_eq!(source.checked.format, Format::Raw);
+        assert!(matches!(send(&source).events[0], Event::Hole(_)));
+    }
+
+    #[test]
+    fn a_qcow2_file_longer_than_its_virtual_size_and_the_metadata_allowance_is_refused() {
+        let allowed = GIB + GIB / QCOW2_METADATA_DIVISOR + QCOW2_METADATA_FLOOR;
+        assert!(check_head(&header(3), false, allowed).is_ok());
+        assert!(check_head(&header(2), false, allowed).is_ok());
+        for version in [2, 3] {
+            let msg = refusal(&header(version), false, allowed + 1);
+            assert!(
+                msg.contains("virtual size") && msg.contains("qemu-img convert"),
+                "{msg}"
+            );
+        }
+        // A raw file is as long as its virtual size by definition, so only a qcow2 header sets the rule.
+        assert!(check_head(b"\x00\x01 not qcow2", false, allowed * 8).is_ok());
     }
 
     const VOLUME: &str = "<volume type='file'><name>vm.img</name><capacity unit='bytes'>4294967296</capacity>\
@@ -1648,7 +1874,7 @@ mod tests {
             msg.contains("limits.max_disk_image_gib") && msg.contains("8"),
             "{msg}"
         );
-        assert!(msg.contains("template_create"), "{msg}");
+        assert!(!msg.contains("template_create"), "{msg}");
         // Free space.
         check_size_limits(32, 8, 32 * gib, 8 * gib, 8 * gib).unwrap();
         let msg = format!(

@@ -70,7 +70,8 @@ directory. The server reads the format from the file: a qcow2 header means qcow2
 `format: "raw"` to refuse a file that starts with the qcow2 magic instead of reading it as qcow2. The server refuses
 these, naming the reason:
 
-- a qcow2 image that names a backing file or an external data file, or that is encrypted;
+- a qcow2 image that names a backing file or an external data file, or that is encrypted, or whose file is longer
+  than its virtual size plus 1/32 of it and 64 MiB, which holds data outside the disk, such as internal snapshots;
 - a file in another image format, such as VMDK or VHD, and a compressed file, which you decompress first;
 - a path outside `host_share_dirs`, including a symlink that leads out of it.
 
@@ -84,9 +85,10 @@ volume back from libvirt, and deletes it and fails when libvirt shows a backing 
 step deletes the volume.
 
 `limits.max_disk_image_gib`, 8 by default, caps the data in the image, which keeps the copy within a client's call
-timeout. A larger image is refused. `disk_bus` puts the system disk, imported or new, on `virtio` (the default),
-`sata` or `usb`. SATA suits an installer or an image whose guest has no virtio driver. A USB disk is attached as
-removable, as a flashed stick is.
+timeout. A larger image is refused. The copy counts the data it sends, and stops with an error and deletes the volume
+when that passes the smaller of the cap and the pool's free space, which happens when the file grows after the check.
+`disk_bus` puts the system disk, imported or new, on `virtio` (the default), `sata` or `usb`. SATA suits an installer
+or an image whose guest has no virtio driver. A USB disk is attached as removable, as a flashed stick is.
 
 ### Firmware and Secure Boot
 

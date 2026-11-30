@@ -891,11 +891,14 @@ fn create_from_image(
     )?;
     // The same checks run again under the lock. Running them first refuses a doomed create before the copy starts.
     hv.with_conn(|conn| check_create_room(hv, conn, vm, paths).map(drop))?;
+    // The check above read the file's size once; the upload stops at this much data, whatever the file holds by then.
+    let budget = image::upload_budget(hv.config.limits.max_disk_image_gib, free);
     run_image_create(&mut LibvirtImageCreate {
         hv,
         vm,
         paths,
         source,
+        budget,
         guard: None,
     })
 }
@@ -906,6 +909,8 @@ struct LibvirtImageCreate<'a> {
     vm: &'a NewVm,
     paths: &'a CreatePaths,
     source: Source,
+    /// The most data the upload may send.
+    budget: u64,
     /// The manage lock, once taken.
     guard: Option<Held>,
 }
@@ -929,6 +934,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
             &self.vm.name,
             &self.volume_name(),
             &self.source,
+            self.budget,
         );
         let _ = conn.close();
         staged
@@ -997,6 +1003,7 @@ fn stage_image(
     vm: &str,
     name: &str,
     source: &Source,
+    budget: u64,
 ) -> Result<()> {
     let m = &hv.config.manage;
     let pool = disk_pool(conn, m)?;
@@ -1007,7 +1014,7 @@ fn stage_image(
     let xml = image_volume_xml(name, format, source.checked.virtual_size);
     let vol = StorageVol::create_xml(&pool, &xml, 0)
         .map_err(|e| anyhow!("cannot create volume '{name}': {}", e.message()))?;
-    let uploaded = image::upload_sparse(conn, &vol, source);
+    let uploaded = image::upload_sparse(conn, &vol, source, budget);
     if let Err(e) = uploaded {
         let _ = vol.delete(0);
         return Err(e.context(format!("cannot upload volume '{name}'")));
