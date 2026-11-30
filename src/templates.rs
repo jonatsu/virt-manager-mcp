@@ -9,7 +9,7 @@ use virt::connect::Connect;
 use virt::storage_vol::StorageVol;
 use virt::sys;
 
-use crate::config::{Firmware, GuestOs, Manage, SecureBoot, Template};
+use crate::config::{Firmware, GuestOs, Manage, SecureBoot, Seed, Template};
 use crate::manage::{
     check_memory, check_secure_boot, check_vcpus, disk_pool, parse_disks, uses_volume,
     volume_format,
@@ -23,6 +23,36 @@ pub enum Origin {
     Config,
 }
 
+/// The format of a template's volume, which its overlays name as their backing format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFormat {
+    Qcow2,
+    Raw,
+}
+
+impl DiskFormat {
+    /// The format libvirt reports for a volume, if a template may have it.
+    ///
+    /// # Errors
+    ///
+    /// Fails for any format but qcow2 and raw.
+    pub fn of_volume(format: &str) -> Result<Self> {
+        match format {
+            "qcow2" => Ok(Self::Qcow2),
+            "raw" => Ok(Self::Raw),
+            other => bail!("the format is {other}, not qcow2 or raw"),
+        }
+    }
+
+    /// The word libvirt's XML uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Qcow2 => "qcow2",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 /// A template that passed its checks.
 pub struct Resolved {
     #[expect(dead_code, reason = "first reader: unit 13")]
@@ -33,9 +63,13 @@ pub struct Resolved {
     pub hardware: Hardware,
     /// Host path of the template's disk.
     pub path: String,
+    /// Format of the disk, which a VM's overlay names as its backing format.
+    pub format: DiskFormat,
     /// Virtual size of the disk in bytes.
     pub capacity: u64,
-    /// The cloud-config for a new VM's seed.
+    /// Whether a new VM gets a seed disk.
+    pub seed: Seed,
+    /// The cloud-config for a new VM's seed. Empty when `seed` is `None`, which has no user data.
     pub user_data: String,
 }
 
@@ -50,7 +84,8 @@ pub fn names(m: &Manage) -> impl Iterator<Item = &str> {
 }
 
 /// Finds template `name` and checks it as the design requires on every use: its volume is a qcow2 in the disk pool
-/// that no domain uses as a disk, and its user data, if any, is readable cloud-config that fits the seed.
+/// that no domain uses as a disk, and its user data, if any, is readable cloud-config that fits the seed. The volume
+/// is a qcow2 or a raw file.
 pub fn resolve(conn: &Connect, m: &Manage, name: &str) -> Result<Resolved> {
     let t = m
         .templates
@@ -65,10 +100,8 @@ pub fn resolve(conn: &Connect, m: &Manage, name: &str) -> Result<Resolved> {
             e.message()
         )
     })?;
-    let format = volume_format(&vol.get_xml_desc(0)?)?;
-    if format != "qcow2" {
-        bail!("template volume '{}' is {format}, not qcow2", t.volume);
-    }
+    let format = DiskFormat::of_volume(&volume_format(&vol.get_xml_desc(0)?)?)
+        .with_context(|| format!("template volume '{}'", t.volume))?;
     let path = vol.get_path()?;
     for dom in conn.list_all_domains(0)? {
         // The live XML too, for a disk hot-plugged into a running VM only. A domain that went away after the
@@ -98,20 +131,27 @@ pub fn resolve(conn: &Connect, m: &Manage, name: &str) -> Result<Resolved> {
             );
         }
     }
-    let user_data = match &t.user_data {
-        Some(file) => std::fs::read_to_string(file).map_err(|e| {
+    let seed_choice = t.seed();
+    let user_data = match (seed_choice, &t.user_data) {
+        (Seed::None, _) => String::new(),
+        (Seed::Nocloud, Some(file)) => std::fs::read_to_string(file).map_err(|e| {
             tracing::warn!("template '{name}': cannot read user data {}: {e}", file.display());
             anyhow!("the user data file of template '{name}' cannot be read; the server log has the reason")
         })?,
-        None => format!("{}\n", seed::CLOUD_CONFIG_HEADER),
+        (Seed::Nocloud, None) => format!("{}\n", seed::CLOUD_CONFIG_HEADER),
     };
-    seed::check_user_data(&user_data).with_context(|| format!("user data of template '{name}'"))?;
+    if seed_choice == Seed::Nocloud {
+        seed::check_user_data(&user_data)
+            .with_context(|| format!("user data of template '{name}'"))?;
+    }
     Ok(Resolved {
         origin: Origin::Config,
         spec: t.clone(),
         hardware: Hardware::of(t),
         path,
+        format,
         capacity: vol.get_info()?.capacity,
+        seed: seed_choice,
         user_data,
     })
 }
@@ -257,6 +297,7 @@ pub fn describe(
         "secure_boot_mode": if uefi { spec.secure_boot.as_str() } else { "off" },
         "tpm": hw.tpm,
         "hibernate": hw.hibernate,
+        "seed": spec.seed().as_str(),
         "memory_mib": hw.memory_mib,
         "vcpus": hw.vcpus,
         "vms_using_it": vms_using_it,
@@ -568,7 +609,7 @@ mod tests {
             serde_json::json!({
                 "name": "win", "description": "Windows 11", "os": "windows", "firmware": "uefi",
                 "secure_boot": false, "secure_boot_mode": "setup", "tpm": true, "hibernate": false,
-                "memory_mib": 4096, "vcpus": 4, "vms_using_it": 2,
+                "seed": "none", "memory_mib": 4096, "vcpus": 4, "vms_using_it": 2,
             })
         );
         // A template that records nothing shows null for memory and vCPUs, and a BIOS one has Secure Boot off.
@@ -579,6 +620,24 @@ mod tests {
         assert_eq!(v["memory_mib"], serde_json::Value::Null);
         assert_eq!(v["vcpus"], serde_json::Value::Null);
         assert_eq!(v["tpm"], false);
+        assert_eq!(v["seed"], "nocloud");
+        let linux_without = tpl("seed = 'none'");
+        assert_eq!(
+            describe("n", &linux_without, &Hardware::of(&linux_without), 0)["seed"],
+            "none"
+        );
+    }
+
+    #[test]
+    fn a_template_volume_is_qcow2_or_raw_and_nothing_else() {
+        assert_eq!(DiskFormat::of_volume("qcow2").unwrap(), DiskFormat::Qcow2);
+        assert_eq!(DiskFormat::of_volume("raw").unwrap(), DiskFormat::Raw);
+        assert_eq!(DiskFormat::Qcow2.as_str(), "qcow2");
+        assert_eq!(DiskFormat::Raw.as_str(), "raw");
+        for other in ["vmdk", "iso", "unknown", "qcow"] {
+            let err = DiskFormat::of_volume(other).unwrap_err().to_string();
+            assert!(err.contains(other) && err.contains("qcow2 or raw"), "{err}");
+        }
     }
 
     /// A volume that logs its deletion.

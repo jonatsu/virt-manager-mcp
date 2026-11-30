@@ -68,16 +68,19 @@ on_crash = "preserve"       # or "destroy": what a crashed VM made by this serve
 agent_templates = false
 
 # Templates disposable VMs are made from, one table each. Each VM gets a thin overlay on the template
-# volume and a seed disk with its hostname. Needs create = true. How to make one:
+# volume and, by default, a seed disk with its hostname. Needs create = true. How to make one:
 # https://github.com/jonatsu/virt-manager-mcp/blob/main/docs/how-to/create-a-template-by-hand.md
 # [manage.templates.debian13]
-# volume = "tpl-debian13.qcow2"                    # qcow2 volume in disk_pool; never change it while VMs use it
+# volume = "tpl-debian13.qcow2"                    # qcow2 or raw volume in disk_pool; never change it while VMs use it
 # os = "linux"                                     # or "windows"
 # firmware = "bios"                                # or "uefi"
 # UEFI only, so leave it commented with firmware = "bios": secure_boot = "on" (default), "off" for a boot loader
 # that is not signed, or "setup" for firmware with no keys enrolled
 # description = "Debian 13 with qemu-guest-agent"
 # user_data = "/etc/virtmanager-mcp/debian13.yaml" # optional; must start with a #cloud-config line
+# seed = "nocloud"                                 # or "none": no seed disk, so a VM keeps the template's hostname;
+#                                                  # without it, "nocloud" for Linux and "none" for Windows.
+#                                                  # "none" refuses user_data
 # Hardware a VM from this template gets, which the create call may override within the limits above. A value
 # above max_vcpus or max_memory_mib refuses the create and names the limit.
 # memory_mib = 2048                                # at least 256; without it, 1024 or the limit if lower

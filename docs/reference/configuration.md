@@ -16,7 +16,7 @@ The server refuses a file with an unknown key.
 - top-level keys: `uri`, `allowed_vms`, `power_vms`, `host_share_dirs`, `share_project_dir`, `host_pull_dirs` and
   `read_only`;
 - `[manage]`: VM management, which is off by default, and `[manage.templates.<name>]` for VMs made from templates,
-  which may also record `memory_mib`, `vcpus`, `tpm` and `hibernate`; `manage.agent_templates` is the switch for
+  which may also record `memory_mib`, `vcpus`, `tpm`, `hibernate` and `seed`; `manage.agent_templates` is the switch for
   templates that agents make, and it needs `manage.create`;
 - `[limits]`: timeouts and size caps, such as `exec_timeout_secs`, `max_output_bytes`, `max_wait_secs` and
   `max_pull_bytes`, and `console_log_bytes` for the console logs written to the first pull directory;

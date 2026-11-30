@@ -96,7 +96,7 @@ pub struct Manage {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
-    /// qcow2 volume in `manage.disk_pool`. VMs made from it use it as their backing file.
+    /// qcow2 or raw volume in `manage.disk_pool`. VMs made from it use it as their backing file.
     pub volume: String,
     #[serde(default)]
     pub os: GuestOs,
@@ -108,6 +108,9 @@ pub struct Template {
     pub secure_boot: SecureBoot,
     #[serde(default)]
     pub description: String,
+    /// Whether a new VM gets a NoCloud seed disk. Without it, a Linux template uses `"nocloud"` and a Windows one
+    /// `"none"`. With `"none"` a VM keeps the template's hostname and identity, and `user_data` is refused.
+    pub seed: Option<Seed>,
     /// cloud-config file put into each new VM's seed. It must start with a `#cloud-config` line.
     pub user_data: Option<PathBuf>,
     /// Memory of a new VM, at least 256 MiB. Without it, a VM gets the default. A value above `manage.max_memory_mib`
@@ -122,6 +125,36 @@ pub struct Template {
     /// Lets a new VM hibernate, as `hibernate` does for `create_vm`.
     #[serde(default)]
     pub hibernate: bool,
+}
+
+impl Template {
+    /// The seed choice, with the default of the template's operating system when the config sets none.
+    pub fn seed(&self) -> Seed {
+        self.seed.unwrap_or(match self.os {
+            GuestOs::Linux => Seed::Nocloud,
+            GuestOs::Windows => Seed::None,
+        })
+    }
+}
+
+/// Whether VMs made from a template get a NoCloud seed disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Seed {
+    /// A seed disk gives the VM its own identity and the template's user data.
+    Nocloud,
+    /// No seed disk: the VM keeps the template's hostname and identity.
+    None,
+}
+
+impl Seed {
+    /// The word an operator writes for this choice.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nocloud => "nocloud",
+            Self::None => "none",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -447,6 +480,12 @@ impl Config {
             if t.volume.is_empty() || t.volume.contains('/') || t.volume.starts_with('.') {
                 bail!(
                     "manage.templates.{name}.volume must name a volume in manage.disk_pool, not a path"
+                );
+            }
+            if t.user_data.is_some() && t.seed() == Seed::None {
+                bail!(
+                    "manage.templates.{name}.user_data needs a seed disk, and this template has seed = \"none\"; \
+                     remove user_data, or set seed = \"nocloud\""
                 );
             }
             if t.vcpus == Some(0) {
@@ -879,6 +918,45 @@ mod tests {
             ),
             (Some(4096), Some(4), true, true)
         );
+    }
+
+    #[test]
+    fn a_template_seed_defaults_by_os_and_can_be_set() {
+        let table = |extra: &str| {
+            format!(
+                "[manage]\ndisk_pool = \"p\"\n[manage.templates.t]\nvolume = \"t.qcow2\"\n{extra}"
+            )
+        };
+        let seed = |extra: &str| parse(&table(extra)).unwrap().manage.templates["t"].seed();
+        assert_eq!(seed(""), Seed::Nocloud);
+        assert_eq!(seed("os = \"linux\""), Seed::Nocloud);
+        assert_eq!(seed("os = \"windows\""), Seed::None);
+        assert_eq!(seed("seed = \"none\""), Seed::None);
+        assert_eq!(seed("os = \"windows\"\nseed = \"nocloud\""), Seed::Nocloud);
+        for bad in ["seed = \"iso\"", "seed = true", "seed = \"None\""] {
+            assert!(parse(&table(bad)).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn user_data_is_refused_for_a_template_without_a_seed() {
+        let table = |extra: &str| {
+            format!(
+                "[manage]\ndisk_pool = \"p\"\n[manage.templates.t]\nvolume = \"t.qcow2\"\n\
+                 user_data = \"/etc/t.yaml\"\n{extra}"
+            )
+        };
+        // The refusal covers the Windows default too, so user data is never silently dropped.
+        for extra in ["seed = \"none\"", "os = \"windows\""] {
+            let err = parse(&table(extra)).unwrap_err().to_string();
+            assert!(
+                err.contains("manage.templates.t.user_data"),
+                "{extra}: {err}"
+            );
+            assert!(err.contains("seed"), "{extra}: {err}");
+        }
+        assert!(parse(&table("")).is_ok());
+        assert!(parse(&table("os = \"windows\"\nseed = \"nocloud\"")).is_ok());
     }
 
     #[test]

@@ -25,12 +25,12 @@ use virt::stream::Stream;
 use virt::sys;
 
 use crate::capture::{Captured, HostProbe, LockProbe, Mark};
-use crate::config::{Firmware, GuestOs, Manage, OnCrash, SecureBoot, is_hostname};
+use crate::config::{Firmware, GuestOs, Manage, OnCrash, SecureBoot, Seed, is_hostname};
 use crate::firmware;
 use crate::graphics::{self, DisplayKind};
 use crate::hypervisor::{self, Hypervisor};
 use crate::seed;
-use crate::templates;
+use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
@@ -959,11 +959,15 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         let uuid = new_uuid();
         let generation = 1;
         let (overlay_name, seed_name) = generation_volumes(&vm.name, generation);
-        let seed_image = seed::build(
-            &format!("{uuid}-{generation}"),
-            &vm.name,
-            &template.user_data,
-        )?;
+        // A template without a seed makes no seed disk, so the VM keeps the template's hostname and identity.
+        let seed_image = match template.seed {
+            Seed::Nocloud => Some(seed::build(
+                &format!("{uuid}-{generation}"),
+                &vm.name,
+                &template.user_data,
+            )?),
+            Seed::None => None,
+        };
 
         // Dropping `made` deletes what it holds, so each `?` below leaves nothing behind.
         let mut made = templates::Made::new();
@@ -973,11 +977,16 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
                 &overlay_name,
                 capacity,
                 &template.path,
+                template.format,
             )?)
             .get_path()?;
-        let seed_path = made
-            .add(create_raw_volume(conn, &pool, &seed_name, &seed_image)?)
-            .get_path()?;
+        let seed_path = match &seed_image {
+            Some(image) => Some(
+                made.add(create_raw_volume(conn, &pool, &seed_name, image)?)
+                    .get_path()?,
+            ),
+            None => None,
+        };
         let tpm_file = match make_tpm_volume(conn, &pool, &vm.name, tpm_state.as_ref())? {
             Some(vol) => {
                 made.add(vol);
@@ -999,7 +1008,7 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
             pinned: None,
             nvram: nvram.as_deref(),
             on_crash: m.on_crash,
-            disks: vec![Disk::Qcow2(&overlay_path), Disk::ReadOnlyRaw(&seed_path)],
+            disks: template_disks(&overlay_path, seed_path.as_deref()),
             network: network.as_deref(),
             uuid: Some(&uuid),
             mac: None,
@@ -1104,7 +1113,11 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
         })?;
         let uuid = dom.get_uuid_string()?;
         let (overlay_name, seed_name) = generation_volumes(name, next);
-        for vol in [&overlay_name, &seed_name] {
+        let new_volumes = match template.seed {
+            Seed::Nocloud => vec![&overlay_name, &seed_name],
+            Seed::None => vec![&overlay_name],
+        };
+        for vol in new_volumes {
             if StorageVol::lookup_by_name(&pool, vol).is_ok() {
                 bail!(
                     "volume '{vol}' already exists in the disk pool, where the reset would put the VM's new disk; \
@@ -1112,7 +1125,14 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
                 );
             }
         }
-        let seed_image = seed::build(&format!("{uuid}-{next}"), name, &template.user_data)?;
+        let seed_image = match template.seed {
+            Seed::Nocloud => Some(seed::build(
+                &format!("{uuid}-{next}"),
+                name,
+                &template.user_data,
+            )?),
+            Seed::None => None,
+        };
 
         // 2. Power off and drop saved memory and snapshot metadata; the snapshots' data lives in the old overlay.
         before_power_off();
@@ -1135,24 +1155,34 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
         let partial = "the VM was powered off and its snapshots were removed; its disks are unchanged";
 
         // 3. The next generation's disks.
-        let overlay = create_overlay(&pool, &overlay_name, capacity, &template.path)
-            .map_err(|e| e.context(partial))?;
-        let seed_vol = match create_raw_volume(conn, &pool, &seed_name, &seed_image) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = overlay.delete(0);
-                return Err(e.context(partial));
-            }
+        let overlay = create_overlay(
+            &pool,
+            &overlay_name,
+            capacity,
+            &template.path,
+            template.format,
+        )
+        .map_err(|e| e.context(partial))?;
+        let seed_vol = match &seed_image {
+            Some(image) => match create_raw_volume(conn, &pool, &seed_name, image) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    let _ = overlay.delete(0);
+                    return Err(e.context(partial));
+                }
+            },
+            None => None,
         };
 
         // 4. The same domain with the new disks and owner attributes.
         let redefined = (|| -> Result<Vec<DiskInfo>> {
             let old_xml = inactive_xml(dom)?;
-            let (overlay_path, seed_path) = (overlay.get_path()?, seed_vol.get_path()?);
+            let overlay_path = overlay.get_path()?;
+            let seed_path = seed_vol.as_ref().map(StorageVol::get_path).transpose()?;
             let new_owner = reset_owner(&old_xml, next)?;
             let (xml, old) = replace_disks(
                 &old_xml,
-                &[Disk::Qcow2(&overlay_path), Disk::ReadOnlyRaw(&seed_path)],
+                &template_disks(&overlay_path, seed_path.as_deref()),
             )?;
             let xml = replace_owner(&xml, &new_owner)?;
             Domain::define_xml(conn, &xml)
@@ -1162,7 +1192,9 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
         let old_disks = match redefined {
             Ok(old) => old,
             Err(e) => {
-                let _ = seed_vol.delete(0);
+                if let Some(vol) = &seed_vol {
+                    let _ = vol.delete(0);
+                }
                 let _ = overlay.delete(0);
                 return Err(e.context(partial));
             }
@@ -1205,6 +1237,13 @@ pub fn reset_start(hv: &Hypervisor, name: &str) -> Result<(Domain, u32)> {
     let dom = hv.manage_domain(name)?;
     let flags = reset_flags(&inactive_xml(&dom)?)?;
     Ok((dom, flags))
+}
+
+/// The disks of a VM made from a template: its overlay, then the seed disk when the template has a seed.
+fn template_disks<'a>(overlay: &'a str, seed: Option<&'a str>) -> Vec<Disk<'a>> {
+    let mut disks = vec![Disk::Qcow2(overlay)];
+    disks.extend(seed.map(Disk::ReadOnlyRaw));
+    disks
 }
 
 /// Replaces every `device='disk'` disk in a domain's XML with `disks`, keeping CD-ROMs and everything else.
@@ -2635,27 +2674,29 @@ fn create_volume(pool: &StoragePool, name: &str, gib: u64) -> Result<StorageVol>
         .map_err(|e| anyhow!("cannot create volume '{name}': {}", e.message()))
 }
 
-/// Creates a qcow2 overlay of `capacity` bytes whose backing file is the qcow2 at `backing`.
+/// Creates a qcow2 overlay of `capacity` bytes whose backing file is the file at `backing`, which has `format`.
 fn create_overlay(
     pool: &StoragePool,
     name: &str,
     capacity: u64,
     backing: &str,
+    format: DiskFormat,
 ) -> Result<StorageVol> {
     if StorageVol::lookup_by_name(pool, name).is_ok() {
         bail!("volume '{name}' already exists in the disk pool");
     }
-    StorageVol::create_xml(pool, &overlay_xml(name, capacity, backing), 0)
+    StorageVol::create_xml(pool, &overlay_xml(name, capacity, backing, format), 0)
         .map_err(|e| anyhow!("cannot create volume '{name}': {}", e.message()))
 }
 
-fn overlay_xml(name: &str, capacity: u64, backing: &str) -> String {
+fn overlay_xml(name: &str, capacity: u64, backing: &str, backing_format: DiskFormat) -> String {
     format!(
         "<volume><name>{}</name><capacity unit='bytes'>{capacity}</capacity><allocation>0</allocation>\
          <target><format type='qcow2'/></target>\
-         <backingStore><path>{}</path><format type='qcow2'/></backingStore></volume>",
+         <backingStore><path>{}</path><format type='{}'/></backingStore></volume>",
         esc(name),
-        esc(backing)
+        esc(backing),
+        backing_format.as_str()
     )
 }
 
@@ -5162,7 +5203,12 @@ mod tests {
 
     #[test]
     fn overlay_xml_names_backing_file() {
-        let xml = overlay_xml("t-g1.qcow2", 10 << 30, "/pool/tpl&.qcow2");
+        let xml = overlay_xml(
+            "t-g1.qcow2",
+            10 << 30,
+            "/pool/tpl&.qcow2",
+            DiskFormat::Qcow2,
+        );
         let doc = roxmltree::Document::parse(&xml).unwrap();
         let backing = doc
             .descendants()
@@ -5173,9 +5219,89 @@ mod tests {
             Some("/pool/tpl&.qcow2")
         );
         assert_eq!(
+            child(backing, "format").unwrap().attribute("type"),
+            Some("qcow2")
+        );
+        assert_eq!(
             child(doc.root_element(), "capacity").unwrap().text(),
             Some("10737418240")
         );
+    }
+
+    #[test]
+    fn an_overlay_of_a_raw_template_names_the_raw_format_for_its_backing_file_only() {
+        let xml = overlay_xml("t-g1.qcow2", 10 << 30, "/pool/tpl.img", DiskFormat::Raw);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let backing = doc
+            .descendants()
+            .find(|n| n.has_tag_name("backingStore"))
+            .unwrap();
+        assert_eq!(
+            child(backing, "format").unwrap().attribute("type"),
+            Some("raw")
+        );
+        // The overlay itself stays qcow2.
+        let target = child(doc.root_element(), "target").unwrap();
+        assert_eq!(
+            child(target, "format").unwrap().attribute("type"),
+            Some("qcow2")
+        );
+    }
+
+    #[test]
+    fn a_vm_without_a_seed_has_the_overlay_as_its_only_disk() {
+        let with = template_disks("/pool/t-g1.qcow2", Some("/pool/t-g1-seed.img"));
+        let without = template_disks("/pool/t-g1.qcow2", None);
+        let xml = |disks| domain_xml(&spec(disks));
+        let found: Vec<_> = parse_disks(&xml(with))
+            .unwrap()
+            .iter()
+            .map(|d| (d.target.clone(), d.source()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("vda".to_string(), "/pool/t-g1.qcow2".to_string()),
+                ("vdb".to_string(), "/pool/t-g1-seed.img".to_string())
+            ]
+        );
+        let found: Vec<_> = parse_disks(&xml(without))
+            .unwrap()
+            .iter()
+            .map(|d| (d.target.clone(), d.source()))
+            .collect();
+        assert_eq!(found, [("vda".to_string(), "/pool/t-g1.qcow2".to_string())]);
+    }
+
+    #[test]
+    fn a_reset_changes_between_a_seeded_and_a_seedless_vm_and_removes_the_old_disks() {
+        let seeded = template_vm_xml();
+        // Seed left off by the template: the old seed disk goes with the other old disks.
+        let (new, removed) =
+            replace_disks(&seeded, &template_disks("/pool/t-g2.qcow2", None)).unwrap();
+        assert_eq!(removed.len(), 3);
+        assert!(removed.iter().any(|d| d.source() == "/pool/t-g1-seed.img"));
+        let now: Vec<_> = parse_disks(&new)
+            .unwrap()
+            .iter()
+            .map(|d| (d.device.clone(), d.source()))
+            .collect();
+        assert_eq!(
+            now,
+            [
+                ("disk".to_string(), "/pool/t-g2.qcow2".to_string()),
+                ("cdrom".to_string(), "(empty)".to_string())
+            ]
+        );
+        // And back: the seedless VM gains a seed disk, and only its overlay is removed.
+        let (again, removed) = replace_disks(
+            &new,
+            &template_disks("/pool/t-g3.qcow2", Some("/pool/t-g3-seed.img")),
+        )
+        .unwrap();
+        let removed: Vec<_> = removed.iter().map(|d| d.source()).collect();
+        assert_eq!(removed, ["/pool/t-g2.qcow2"]);
+        assert_eq!(parse_disks(&again).unwrap().len(), 3);
     }
 
     #[test]

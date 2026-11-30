@@ -134,8 +134,8 @@ for a VM that has to hibernate. The server does not refuse the combination, beca
 
 ## Disposable VMs from templates
 
-A template is a qcow2 volume in `disk_pool` that you register under a name, as [Terms](../concepts.md#terms) defines.
-[Create a template by hand](../how-to/create-a-template-by-hand.md) builds and registers one, and
+A template is a qcow2 or raw volume in `disk_pool` that you register under a name, as [Terms](../concepts.md#terms)
+defines. [Create a template by hand](../how-to/create-a-template-by-hand.md) builds and registers one, and
 [`config.example.toml`](../../config.example.toml) lists the `[manage.templates.<name>]` keys.
 
 > [!CAUTION]
@@ -145,8 +145,10 @@ A template is a qcow2 volume in `disk_pool` that you register under a name, as [
 
 `create_vm_from_template` makes a VM in seconds from a template. The VM gets a thin qcow2 overlay on the template, named
 `<name>-g1.qcow2`, and a small read-only seed disk, `<name>-g1-seed.img`. The `g1` is the disk generation, a number that
-`reset_vm` raises. cloud-init reads the seed disk for the VM's identity, and the VM's name is also its hostname. By
-default the call starts the VM and waits for the guest agent.
+`reset_vm` raises. cloud-init reads the seed disk for the VM's identity, and the VM's name is also its hostname. The
+overlay is qcow2 even when the template is raw. A template with `seed = "none"`, which is the default for a Windows
+template, gets no seed disk: its VMs have the overlay as their only disk, keep the template's hostname and identity,
+and `reset_vm` makes no seed disk either. By default the call starts the VM and waits for the guest agent.
 
 A VM takes the hardware its template records, which `list_templates` shows: memory, vCPUs, a TPM and hibernation.
 Where the template records nothing, it gets 1024 MiB and 2 vCPUs, or the limit if that is lower. The call may override
@@ -165,12 +167,12 @@ each value:
 the template tools are shown and expiry runs even when the config has no template. No tool makes a template yet, so
 `list_templates` returns an empty list when the config has none.
 
-`list_templates` shows each usable template's description, OS, firmware, Secure Boot mode, TPM, hibernation, memory and
-vCPUs, with how many VMs this server made from it. Memory and vCPUs are null where the template records none. It
-hides a template in these cases, and the server log says why:
+`list_templates` shows each usable template's description, OS, firmware, Secure Boot mode, seed choice, TPM,
+hibernation, memory and vCPUs, with how many VMs this server made from it. Memory and vCPUs are null where the template
+records none. It hides a template in these cases, and the server log says why:
 
-- its volume is missing, is not qcow2, or is attached to any VM;
-- its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
+- its volume is missing, is neither qcow2 nor raw, or is attached to any VM;
+- its seed is `nocloud` and its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
 
 ### Lifetime and expiry
 

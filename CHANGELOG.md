@@ -20,6 +20,12 @@ Notable changes for people who run the server and for the agents that use it, ne
   may still grow and never shrinks. `list_templates` now also shows `tpm`, `hibernate`, `memory_mib` and `vcpus`, and
   the reply of `create_vm_from_template` names UEFI, TPM and hibernation when the VM has them.
 
+- A config template may name a raw volume as well as a qcow2 one. The VM's overlay is a qcow2 disk that names the
+  template's format for its backing file, and `reset_vm` works the same.
+
+- A config template may set `seed`. With `seed = "none"`, `create_vm_from_template` and `reset_vm` make no seed disk,
+  so a VM keeps the template's hostname and identity. `list_templates` shows each template's `seed`.
+
 ### Fixed
 
 - A Windows VM the server creates uses every vCPU it is given. New VMs present their vCPUs as the cores of one
@@ -31,6 +37,9 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Changed
 
+- A Windows config template now has `seed = "none"` by default, so a VM made from it gets no seed disk. Set
+  `seed = "nocloud"` to keep the old behaviour, which is the cloudbase-init opt-in. A template with `user_data` and
+  `seed = "none"`, set or by default, is refused when the server starts.
 - Making a template from a VM is now called capturing it. The mark a capture leaves in a VM's owner element is the
   `capturing` attribute, where 0.5.1 read `sealing`, and the refusals name a capture instead of a seal. 0.5.1 wrote
   no such mark, so no VM carries the old one.

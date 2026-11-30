@@ -47,7 +47,7 @@ The documentation uses these words in one sense each:
   image, or a disk image a build produced.
 - **Volume:** a file in a libvirt storage pool. The VMs the server creates keep their disks as volumes in
   `manage.disk_pool`.
-- **Template:** a qcow2 volume in `manage.disk_pool`, registered under a name, that the server makes VMs from. Each VM
-  gets a thin overlay on it, so the template itself never changes. An image becomes a template only when it is copied
-  into the pool and registered with a `[manage.templates.<name>]` entry in the config.
+- **Template:** a qcow2 or raw volume in `manage.disk_pool`, registered under a name, that the server makes VMs from.
+  Each VM gets a thin overlay on it, so the template itself never changes. An image becomes a template only when it is
+  copied into the pool and registered with a `[manage.templates.<name>]` entry in the config.
 - **Screenshot:** a picture of a VM's screen. It is never called an image.
