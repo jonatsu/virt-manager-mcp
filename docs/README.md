@@ -1,0 +1,37 @@
+# virtmanager-mcp documentation
+
+These pages are for operators who run the server and set up VMs for agents, and for agents that use its tools. Start
+with the [README](../README.md) to install the server and connect a first VM.
+
+## Understand how access works
+
+- [How the server decides what an agent can reach](concepts.md): the grant in the config, the VMs the server owns,
+  and the terms the docs use.
+- [Project goals](goals.md): what the project is for, its constraints and its scope.
+
+## Set things up
+
+- [Set up a guest](how-to/set-up-a-guest.md): install the QEMU guest agent and a serial console in Linux and Windows
+  guests.
+- [Connect an MCP client](how-to/connect-an-mcp-client.md): register the server over stdio or HTTP, and give your
+  agents instructions.
+- [Create a template by hand](how-to/create-a-template-by-hand.md): build a template volume and register it in the
+  config.
+- [Let agents run their own test VMs](how-to/agent-test-vms.md): give agents VMs of their own while yours stay hidden.
+- [Install the text recognition models](how-to/ocr-models.md): enable the `screen_text` wait condition.
+
+## Look up a tool or behaviour
+
+- [Tools](reference/tools.md): every tool, how it reaches the guest, and what read-only mode hides.
+- [VM management](reference/vm-management.md): creating, reconfiguring, snapshotting and deleting VMs, and templates.
+- [File transfer](reference/file-transfer.md): host directories and the copy tools, including Windows directories.
+- [Screen and input](reference/screen-and-input.md): screenshots, keyboard and mouse input, and screen text
+  recognition.
+- [Notes and limitations](limitations.md): behaviour to know about, such as consoles, waits and jobs.
+- [`config.example.toml`](../config.example.toml): every configuration key with its default.
+
+## Work on the project
+
+- [Contributing](../CONTRIBUTING.md): how to send a change.
+- [Test bed](../tests/testbed/README.md): run the libvirt-backed test cases.
+- [Roadmap](plans/fork-roadmap.md): planned work and its evidence.

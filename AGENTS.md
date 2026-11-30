@@ -12,7 +12,7 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
 - Keep dated evidence in `docs/research/`. Cite it from the roadmap rather than copying it.
 - Treat `examples/global-CLAUDE.md` and `examples/global-AGENTS.md` as example instruction files for the server's users.
   They are not instructions for working on this repository.
-- Use image, volume and template only as the Terms section of `README.md` defines them.
+- Use image, volume and template only as the Terms section of `docs/concepts.md` defines them.
 - Use Conventional Commits, one logical change per commit.
 - Record each change that operators or agents notice under `## Unreleased` in `CHANGELOG.md`, in the commit that makes
   it. `CONTRIBUTING.md` defines the version rules and the release steps.

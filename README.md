@@ -23,19 +23,6 @@ diverged from it.
 
 The [tools reference](docs/reference/tools.md) lists every tool, the mechanism behind it, and what read-only mode hides.
 
-## Terms
-
-- **Image:** a file that holds an operating system or its installer, wherever it comes from: an installer ISO, a cloud
-  image, or a disk image a build produced.
-- **Volume:** a file in a libvirt storage pool. The VMs the server creates keep their disks as volumes in
-  `manage.disk_pool`.
-- **Template:** a qcow2 volume in `manage.disk_pool`, registered under a name, that the server makes disposable VMs
-  from. Each VM gets a thin overlay on it, so the template itself never changes. An image becomes a template only when
-  it is copied into the pool and registered. Today that registration is a `[manage.templates.<name>]` entry in the
-  config.
-
-A screenshot is called a screenshot, never an image of the VM.
-
 ## Install
 
 Install a release build, or build from source. Either way, the host needs the libvirt client library at run time.
@@ -157,19 +144,9 @@ Only `qemu:///system` is tested.
 
 ## Documentation
 
-- [Tools](docs/reference/tools.md): every tool, how it reaches the guest, and what read-only mode hides.
-- [Guest setup](docs/how-to/set-up-a-guest.md): the guest agent and serial console for Linux and Windows guests.
-- [File transfer](docs/reference/file-transfer.md): host directories and the four copy tools, including Windows
-  directories.
-- [Screen and mouse](docs/reference/screen-and-input.md): screenshots, keyboard and mouse input, and screen text
-  recognition.
-- [VM management](docs/reference/vm-management.md): creating, reconfiguring, snapshotting and deleting VMs, and
-  templates.
-- [Agents' own test VMs](docs/how-to/agent-test-vms.md): let agents install and run VMs of their own while yours stay
-  hidden.
-- [MCP clients](docs/how-to/connect-an-mcp-client.md): client setup for stdio and HTTP, and instructions to give your
-  agents.
-- [Notes and limitations](docs/limitations.md): behaviour to know about, such as consoles, waits and jobs.
+The [documentation index](docs/README.md) lists every page by task. Start with
+[how the server decides what an agent can reach](docs/concepts.md), which also defines the terms image, volume and
+template.
 
 ## Project
 
