@@ -147,7 +147,10 @@ Parked ideas, which no outcome includes yet:
 [DeskVNC](https://github.com/psmux/DeskVNC), an open-source Rust VNC client with MCP support, has served as the
 display client for these VMs. Read its implementation before designing display, input or remote-host work, rather than
 inventing those parts from scratch. Read it from a local clone under `.scratch/`, not through the GitHub API, and pin
-the commit the design cites.
+the commit the design cites. Two notes record what it does at commit `a7176e6`:
+[display, input and RDP](../research/2026-11-30-deskvnc-display-and-input.md) and
+[SSH tunnels](../research/2026-11-30-deskvnc-ssh-tunnels.md). Its SSH crates link `russh`, which is Apache-2.0 only and
+cannot join a GPL-2.0-only build; its own crates are MIT OR Apache-2.0, so the MIT option applies to them.
 
 ## Fixes
 
