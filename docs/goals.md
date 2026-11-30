@@ -48,7 +48,7 @@ These hold in every case:
   through VNC or RDP, cap how many agents create, and reclaim them. Check: the test bed covers each.
 - Platform: a Linux host with QEMU/KVM through libvirt, and Linux and Windows guests. Membership of the `libvirt`
   group is enough to run the server, with no root. Check: the test bed runs without sudo.
-- License: GPL-2.0, inherited from upstream.
+- License: GPL-2.0-only, the GPL version 2 that upstream ships.
 - Every commit passes the build gate in [`AGENTS.md`](../AGENTS.md), and `tests/testbed/run-all.sh` passes before each
   release.
 - Below 1.0, a breaking change raises the minor version and the changelog marks it as breaking. Check: the release

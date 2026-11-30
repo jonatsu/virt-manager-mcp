@@ -4,6 +4,7 @@ version = "0.5.1"
 edition = "2024"
 # The minimum Rust version, which rten 0.28 (used by ocrs 0.14) requires; CI builds with it.
 rust-version = "1.94"
+license = "GPL-2.0-only"
 
 [dependencies]
 anyhow = "1.0.104"

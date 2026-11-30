@@ -131,7 +131,7 @@ Read [CHANGELOG.md](CHANGELOG.md) before you upgrade.
 
 ## Project
 
-- [LICENSE](LICENSE): GPL-2.0. The project began as a fork of
+- [LICENSE](LICENSE): GPL-2.0-only. The project began as a fork of
   [KubeRl/MCP-Server-For-VirtManager-AI](https://github.com/KubeRl/MCP-Server-For-VirtManager-AI).
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to send a change.
 - [Project goals](docs/goals.md): what the project is for, its constraints and scope.
