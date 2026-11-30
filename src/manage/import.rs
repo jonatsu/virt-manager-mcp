@@ -314,8 +314,11 @@ fn import_reply(name: &str, record: &Record, format: Format, size: ImageSize) ->
 /// Why a step left a record as it was.
 #[derive(Debug, PartialEq, Eq)]
 enum RecordLeft {
-    /// The record is not provably this import's, so it was not written or deleted. The text says why.
+    /// The record is another import's, so it was not written or deleted. The text says whose.
     NotMine(String),
+    /// The record could not be read, twice, so nobody knows whose it is, and it was not written or deleted. The text is
+    /// the read's error.
+    Unreadable(String),
     /// libvirt refused the read, write or delete. The text is its message.
     Failed(String),
 }
@@ -344,22 +347,22 @@ impl RecordVolumes for PoolStore<'_> {
     }
 }
 
-/// Reads the record of template `name` and checks that it is the import `id`'s own. Another import may hold the name
-/// by now, after a delete freed it, and a write or a delete would then reach that import's record.
+/// Reads the record of template `name`, once more if the first read fails, and checks that it is the import `id`'s own.
+/// Another import may hold the name by now, after a delete freed it, and a write or a delete would then reach that
+/// import's record.
 fn check_owner(
     store: &dyn RecordStore,
     name: &str,
     id: &str,
 ) -> std::result::Result<(), RecordLeft> {
     let meta = volnames::template_meta_name(name);
-    let found = store
-        .read(&meta)
-        .and_then(|bytes| record::decode(&bytes))
-        .map_err(|e| {
-            RecordLeft::NotMine(format!(
-                "the record '{meta}' cannot be read as this import's ({e:#}), so it was left as it is"
-            ))
-        })?;
+    let read = || store.read(&meta).and_then(|bytes| record::decode(&bytes));
+    // A read can fail once on a connection that is busy or was reset, and a failure here leaves a record that nobody
+    // can then tell apart from another import's.
+    let found = match read().or_else(|_| read()) {
+        Ok(found) => found,
+        Err(e) => return Err(RecordLeft::Unreadable(format!("{e:#}"))),
+    };
     if found.capture_id != id {
         return Err(RecordLeft::NotMine(format!(
             "the record '{meta}' belongs to another import (id {}), not to this one (id {id}), so it was left as it \
@@ -398,12 +401,24 @@ fn remove_record(
 /// What a failed import tells about a record it left: the command that removes one it could not delete, or why it was
 /// not touched.
 fn left_note(config: &Config, name: &str, left: &RecordLeft) -> String {
+    let meta = volnames::template_meta_name(name);
     match left {
         RecordLeft::NotMine(why) => why.clone(),
-        RecordLeft::Failed(cause) => {
-            orphan_note(config, &volnames::template_meta_name(name), cause)
-        }
+        RecordLeft::Failed(cause) => orphan_note(config, &meta, cause),
+        RecordLeft::Unreadable(cause) => format!(
+            "the record '{meta}' could not be read ({cause}), so it was left as it is; if it is this import's, remove it \
+             with: {}",
+            vol_delete_command(config, &meta)
+        ),
     }
+}
+
+/// The command that deletes `volume` from the disk pool.
+fn vol_delete_command(config: &Config, volume: &str) -> String {
+    format!(
+        "virsh -c {} vol-delete --pool {} {volume}",
+        config.uri, config.manage.disk_pool
+    )
 }
 
 /// The steps of the background part, apart so that a test can fail each of them.
@@ -438,17 +453,27 @@ fn run_steps(
         });
     }
     steps.publish().map_err(|left| {
-        let (uri, pool) = (&config.uri, &config.manage.disk_pool);
+        let meta = volnames::template_meta_name(name);
+        let remove_both = format!(
+            "{}; {}",
+            vol_delete_command(config, disk_volume),
+            vol_delete_command(config, &meta)
+        );
         match left {
             RecordLeft::Failed(cause) => anyhow!(
                 "the image was uploaded, but the record that makes template '{name}' usable could not be written \
                  ({cause}); the template stays incomplete, and list_templates shows it so; remove its volumes with: \
-                 virsh -c {uri} vol-delete --pool {pool} {disk_volume}; virsh -c {uri} vol-delete --pool {pool} {}",
-                volnames::template_meta_name(name)
+                 {remove_both}"
+            ),
+            RecordLeft::Unreadable(cause) => anyhow!(
+                "the image was uploaded, but the record of template '{name}' could not be read ({cause}), so it was \
+                 not made usable; the template stays incomplete, and list_templates shows it so; remove its volumes \
+                 with: {remove_both}"
             ),
             RecordLeft::NotMine(why) => anyhow!(
-                "the image was uploaded, but {why}; the uploaded volume '{disk_volume}' stays in the pool, and \
-                 virsh -c {uri} vol-delete --pool {pool} {disk_volume} removes it"
+                "the image was uploaded, but {why}; the uploaded volume '{disk_volume}' stays in the pool, and {} \
+                 removes it",
+                vol_delete_command(config, disk_volume)
             ),
         }
     })
@@ -1500,6 +1525,9 @@ mod tests {
     struct Pool {
         volumes: std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>,
         fail_delete: bool,
+        /// How many reads fail before one succeeds, and how many reads were made.
+        failing_reads: std::cell::Cell<u32>,
+        reads: std::cell::Cell<u32>,
     }
 
     impl Pool {
@@ -1531,6 +1559,11 @@ mod tests {
         }
 
         fn read(&self, volume: &str) -> Result<Vec<u8>> {
+            self.reads.set(self.reads.get() + 1);
+            if self.failing_reads.get() > 0 {
+                self.failing_reads.set(self.failing_reads.get() - 1);
+                bail!("libvirt: the connection was reset");
+            }
             self.volumes
                 .borrow()
                 .get(volume)
@@ -1586,22 +1619,87 @@ mod tests {
             );
             assert_eq!(other.stored(), before, "{state:?}");
         }
-        // A record that does not read, or that is gone, is not provably this import's either.
+        // A record that does not decode, or that is gone, cannot be read as this import's, and stays as it is.
         let junk = Pool::default();
         junk.volumes
             .borrow_mut()
             .insert("tpl@t-img.meta".into(), vec![b'x'; 10]);
         assert!(matches!(
             publish_record(&junk, "t-img", "mine", &ready_record("mine")),
-            Err(RecordLeft::NotMine(_))
+            Err(RecordLeft::Unreadable(_))
         ));
         assert_eq!(junk.stored(), Some(vec![b'x'; 10]));
         let gone = Pool::default();
         assert!(matches!(
             publish_record(&gone, "t-img", "mine", &ready_record("mine")),
-            Err(RecordLeft::NotMine(_))
+            Err(RecordLeft::Unreadable(_))
         ));
         assert!(gone.stored().is_none());
+    }
+
+    #[test]
+    fn a_record_that_fails_to_read_once_is_read_again_and_published() {
+        let pool = Pool::holding("mine", State::Building);
+        pool.failing_reads.set(1);
+        publish_record(&pool, "t-img", "mine", &ready_record("mine")).unwrap();
+        let written = record::decode(&pool.stored().unwrap()).unwrap();
+        assert_eq!(written.state, State::Ready);
+    }
+
+    /// The steps of an import over `pool`, with the upload failing when `upload_fails`.
+    struct Over<'a> {
+        pool: &'a Pool,
+        upload_fails: bool,
+    }
+
+    impl ImportSteps for Over<'_> {
+        fn stage(&mut self) -> Result<()> {
+            if self.upload_fails {
+                bail!("the upload broke");
+            }
+            Ok(())
+        }
+
+        fn publish(&mut self) -> std::result::Result<(), RecordLeft> {
+            publish_record(self.pool, "t-img", "mine", &ready_record("mine"))
+        }
+
+        fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
+            remove_record(self.pool, "t-img", "mine")
+        }
+    }
+
+    #[test]
+    fn a_record_that_never_reads_is_left_and_the_error_gives_the_command_that_removes_it() {
+        let meta_command = "vol-delete --pool agent-vms tpl@t-img.meta";
+        for upload_fails in [false, true] {
+            let pool = Pool::holding("mine", State::Building);
+            pool.failing_reads.set(u32::MAX);
+            let before = pool.stored();
+            let mut steps = Over {
+                pool: &pool,
+                upload_fails,
+            };
+            let err = run_steps(&mut steps, &config(), "t-img", "tpl@t-img.qcow2").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("could not be read") && msg.contains("the connection was reset"),
+                "{upload_fails}: {msg}"
+            );
+            assert!(msg.contains(meta_command), "{upload_fails}: {msg}");
+            assert_eq!(msg.contains("the upload broke"), upload_fails, "{msg}");
+            // The record was not touched, and the read was tried twice, no more.
+            assert_eq!(pool.stored(), before);
+            assert_eq!(pool.reads.get(), 2, "{upload_fails}");
+        }
+        // The command is not offered for a record that belongs to another import.
+        let other = Pool::holding("other", State::Building);
+        let mut steps = Over {
+            pool: &other,
+            upload_fails: false,
+        };
+        let err = run_steps(&mut steps, &config(), "t-img", "tpl@t-img.qcow2").unwrap_err();
+        assert!(!format!("{err:#}").contains(meta_command), "{err:#}");
     }
 
     #[test]
@@ -1626,7 +1724,7 @@ mod tests {
             .insert("tpl@t-img.meta".into(), vec![b'x'; 10]);
         assert!(matches!(
             remove_record(&junk, "t-img", "mine"),
-            Err(RecordLeft::NotMine(_))
+            Err(RecordLeft::Unreadable(_))
         ));
         assert!(junk.stored().is_some());
         // No record is nothing to delete, and a refused delete is a failure, not an ownership question.
