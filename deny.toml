@@ -4,6 +4,6 @@
 [advisories]
 ignore = [
   # chrono is unmaintained, which is not a vulnerability. This crate does not use it: rmcp 3.9.0 and schemars 1.2.3
-  # pull it in. Remove this entry once neither depends on chrono (roadmap fix 27).
+  # pull it in. Remove this entry once neither depends on chrono (fix 27 in TODO.md).
   { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono comes only through rmcp and schemars" },
 ]

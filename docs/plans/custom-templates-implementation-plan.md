@@ -1,9 +1,9 @@
 # Custom templates and images: implementation plan
 
-Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 9 are built
-and released (release A as 0.5.0, unit 9 in the interim 0.5.1). Unit 10 is next, after roadmap fixes 38,
-39 and 44. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`, which owns behaviour,
-and from its probes in
+Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 15 are released
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 19 are built. Unit 19's review
+fixes come next, then unit 20. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`,
+which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
 [`fork-roadmap.md`](fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
 record at the end.
@@ -206,7 +206,7 @@ its push and tag, waits for approval.
 | D | 22 to 26 | Snapshots and resets that keep variables and TPM state, the docs and the closing checks |
 
 Unit 9, the capture lock, is built in its place between A and B, but nothing uses it before C. Release A shipped as
-0.5.0. Unit 9 shipped in 0.5.1, an interim release with roadmap fix 40 (VNC displays), so release B holds units
+0.5.0. Unit 9 shipped in 0.5.1, an interim release with fix 40 (VNC displays), so release B holds units
 10 to 15 only. Release B shipped as 0.6.0.
 
 ## Units

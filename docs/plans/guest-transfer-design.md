@@ -376,10 +376,10 @@ that meets a symlinked directory.
    with a junction between its creation and the unpack, and so make the push write elsewhere as `SYSTEM`. That user
    might own the parent, as in `C:\Users\alice\app`. The parent might also be a directory that a push's probe created
    below `C:\Users\Public`, which passes delete rights on to interactive users. Such a user could swap the archive
-   directory the same way. Roadmap fix 23 closes this, as `windows-push-staging-design.md` describes.
+   directory the same way. Fix 23 in `archive/fixes-done.md` closes this, as `windows-push-staging-design.md` describes.
 9. The Windows guest agent from `virtio-win` 0.1.302 fails any `guest-exec` whose arguments are not ASCII, and libvirt
    reports only `failed to parse JSON: invalid utf-8 string`. The pull works around it; `exec` with `program` meets it
-   too, which roadmap fix 22 records.
+   too, which fix 22 in `archive/fixes-done.md` records.
 
 ## Open questions
 
