@@ -1,0 +1,62 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-rm",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 768,
+      "firmware": "bios",
+      "disk_image": "${share}/debian13.img"
+    },
+    "expect": {
+      "contains": "created VM 't-rm'"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rm",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-rm': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rm",
+      "command": "printf 'QFI\\373/etc/hostname' | dd of=/dev/vda conv=notrunc,fsync status=none && head -c 4 /dev/vda | od -An -c"
+    },
+    "expect": {
+      "contains": "Q   F   I 373"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rm"
+    },
+    "expect": {
+      "contains": "VM 't-rm' is shut off"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-rm",
+      "name": "t-magic"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "the raw boot disk vda of VM 't-rm' starts with the qcow2 magic",
+        "so it is not captured"
+      ]
+    }
+  }
+]

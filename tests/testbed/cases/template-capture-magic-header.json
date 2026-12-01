@@ -1,0 +1,22 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-rm",
+      "name": "t-magic"
+    },
+    "expect": {
+      "error": true,
+      "contains": "the boot disk's backing file /etc/hostname is not a file directly in the disk pool 'agent-vms'"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-rm"
+    },
+    "expect": {
+      "contains": "t-rm"
+    }
+  }
+]

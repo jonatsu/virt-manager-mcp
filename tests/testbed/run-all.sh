@@ -44,7 +44,7 @@ readonly UNITS=(
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
   diag-hidden
-  agent-templates-gating image-disk template-import template-delete template-capture
+  agent-templates-gating image-disk template-import template-delete template-capture template-capture-races
   screen-installer screen-windows win-exec win-screen win-network win-rdp
 )
 # Memory the host must have available before an OCR case starts its VM, in MiB: the VM's own plus 1 GiB.
@@ -59,6 +59,7 @@ declare -A MEMBERS=(
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
   ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms"
   ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-capture-delete"
+  ["template-capture-races"]="template-capture-magic template-capture-magic-header"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
@@ -1858,6 +1859,66 @@ unit_template_capture() {
     || record template-capture-delete failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
 }
 
+# template-capture-races covers what happens when something other than a capture touches a VM that a capture claims, and
+# a capture of a VM whose disk a guest wrote. It runs under config-templates.toml with agent_templates on, max_vms 8 and
+# host_share_dirs. The raw-disk cases make t-rm from the raw debian13.img, have its guest write the qcow2 magic and a
+# backing path over the start of its disk, and need the refusal; the second then has this script write a whole qcow2
+# header with a backing file, as libvirt reads one, from the host. No template may be left, and the pool must list what
+# it listed before.
+unit_template_capture_races() {
+  local label=template-capture-races cfg=${WORK}/config-template-capture-races.toml header=${WORK}/t-rm-header.bin
+  local avail before after free dir
+  avail=$(avail_mib)
+  if ((avail < 2048)); then
+    record "${label}" failed "needs 2048 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  mkdir -p -- "${SHARE}" || {
+    record "${label}" failed "could not make ${SHARE}"
+    return
+  }
+  for dir in "$(pool_path)" "${SHARE}"; do
+    free=$(df --output=avail -BG -- "${dir}" | tail -n 1 | tr -dc '0-9')
+    if ((free < 12)); then
+      record "${label}" failed "needs 12 GiB free in ${dir}; it has ${free} GiB"
+      return
+    fi
+  done
+  if [[ -n $(vols_named '^tpl@.*\.meta$') ]]; then
+    record "${label}" failed "the pool holds agent-made templates already, which would show in the template lists"
+    return
+  fi
+  if ! build_share_images; then
+    record "${label}" failed "could not build the images in ${SHARE}"
+    return
+  fi
+  if ! { sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 8/' \
+    -e "s|^read_only = false\$|&\nhost_share_dirs = [\"${SHARE}\"]|" "${TESTBED}/config-templates.toml"; } > "${cfg}" \
+    || ! grep -qxF 'agent_templates = true' "${cfg}" || ! grep -qxF 'max_vms = 8' "${cfg}" \
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${cfg}"; then
+    record "${label}" failed "could not write ${cfg}"
+    return
+  fi
+  before=$(pool_volumes)
+  printf '{"share": "%s"}\n' "${SHARE}" > "${WORK}/vars.json"
+  run_case template-capture-magic "${cfg}"
+  if make_backing_header "${header}" \
+    && vsh pool-refresh "${POOL}" > /dev/null \
+    && vsh vol-upload --pool "${POOL}" t-rm.img "${header}" > /dev/null; then
+    run_case template-capture-magic-header "${cfg}"
+  else
+    record template-capture-magic-header failed "could not write the qcow2 header into t-rm.img"
+  fi
+  vsh pool-refresh "${POOL}" > /dev/null || record template-capture-magic-header failed "could not refresh the pool"
+  [[ -z $(vols_named '^tpl@t-') ]] \
+    || record template-capture-magic-header failed "the refused captures left volumes: $(vols_named '^tpl@t-' | tr '\n' ' ')"
+  rm -f -- "${WORK:?}/vars.json" "${header}"
+  vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
+  after=$(pool_volumes)
+  [[ ${before} == "${after}" ]] \
+    || record "${label}" failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
+}
+
 # trial-deb13 is outside config-templates.toml's allowed_vms. It starts from virsh while the case's server runs and
 # creates t-dh, whose start is the positive control: the worker records events in that run, and no reply names
 # trial-deb13.
@@ -1938,6 +1999,7 @@ run_unit() {
     template-import) unit_template_import ;;
     template-delete) unit_template_delete ;;
     template-capture) unit_template_capture ;;
+    template-capture-races) unit_template_capture_races ;;
     transfer-* | addresses) unit_transfer "$1" ;;
     manage-lock) unit_manage_lock ;;
     memory-cap) unit_memory_cap ;;
