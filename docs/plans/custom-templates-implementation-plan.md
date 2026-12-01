@@ -491,8 +491,9 @@ unit changes no behaviour for existing configs. Design: Capturing a VM (step 2);
 
 - `Owner` gains the `capturing` attribute: the template name, capture ID, start time, uid and lock path in one value,
   with a tested encoding that no field can break. `Mark::live(now, lock_probe)` follows the design: a mark with this
-  process's uid and lock path is live while the lock `~/.cache/virtmanager-mcp/capture-<name>.lock` is held, and stale
-  when it is free; any other mark is live until it is 24 hours old. The probe is a trait, so tests need no files.
+  process's uid and lock path is live while its capture lock is held, and stale when it is free; any other mark is live
+  until it is 24 hours old. The lock is `~/.cache/virtmanager-mcp/capture-NN.lock`, one of 64 files picked by the
+  name's FNV-1a hash. The probe is a trait, so tests need no files.
 - **Two entry points.** Only they take the manage lock, besides `start_guard`'s fallback below.
   - `manage::lock_for_change(hv, target, checks)` serves a call on an existing VM. `target` is a name, a UUID or a
     domain. It looks the VM up and reads the persistent owner element. For a VM that has one, it takes the lock once,
@@ -810,9 +811,10 @@ times move after a guest write. If either failed, the unit does not start.
 - `capture::gather` reads the facts from libvirt, with the pool refreshed first. For the raw boot-disk head it downloads
   4 KiB through a stream.
 - `manage::capture` follows the design's six steps: under the manage lock, take the capture lock
-  `~/.cache/virtmanager-mcp/capture-<name>.lock`, check, mark with `set_mark`, and write the `building` record; roll all
-  back when the transfer cannot start. The transfer holds the lock and runs on its own connection: copy the boot disk
-  with `StorageVol::create_xml_from` into `tpl@<name>.qcow2`, copy `<vm>.vars`, confirm that the VM is still shut off
+  `~/.cache/virtmanager-mcp/capture-NN.lock` (one of 64, picked by the name's FNV-1a hash), check, mark with
+  `set_mark`, and write the `building` record; roll all back when the transfer cannot start. The transfer holds the
+  lock and runs on its own connection: copy the boot disk with `StorageVol::create_xml_from` into `tpl@<name>.qcow2`,
+  copy `<vm>.vars`, confirm that the VM is still shut off
   and that the modification times of the disk and `.vars` are the ones read at the mark, write `ready`, clear the mark
   and release the lock. A failure at any step deletes the volumes made and clears the mark. The record takes hardware,
   machine type and disk bus from the definition, the firmware record from unit 8, and the seed from the call. Hardware
