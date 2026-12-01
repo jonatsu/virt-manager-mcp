@@ -57,6 +57,11 @@ struct Job {
     source_vars: Option<String>,
     /// The boot disk's capacity in bytes.
     capacity: u64,
+    /// The bytes the boot disk's copy may take at most: its share of the plan's space and the room qcow2's own tables
+    /// need (`capture::disk_copy_limit`).
+    disk_limit: u64,
+    /// The bytes the variables' copy may take at most: its share of the plan's space.
+    vars_limit: u64,
     /// The modification times of the two source volumes when the VM was marked.
     stamps: Stamps,
     mark: Mark,
@@ -88,10 +93,11 @@ trait CaptureIo {
     /// Deletes whatever record volume the name has, after a failed write of this capture's own record.
     fn discard_record(&mut self) -> std::result::Result<(), RecordLeft>;
 
-    /// Copies the boot disk into `tpl@<name>.qcow2` and checks that the copy is standalone.
-    fn copy_disk(&mut self) -> Result<()>;
-    /// Copies `<vm>.vars` to `tpl@<name>.vars`; nothing for a BIOS VM.
-    fn copy_vars(&mut self) -> Result<()>;
+    /// Copies the boot disk into `tpl@<name>.qcow2` and checks that the copy is standalone. Returns the bytes the copy
+    /// has allocated.
+    fn copy_disk(&mut self) -> Result<u64>;
+    /// Copies `<vm>.vars` to `tpl@<name>.vars`; nothing for a BIOS VM. Returns the bytes the copy has allocated.
+    fn copy_vars(&mut self) -> Result<u64>;
     /// Confirms that the VM is still shut off and that its disk and variables have the times they had at the mark.
     fn confirm(&mut self) -> Result<()>;
     /// Writes the record as `ready` once the record there is this capture's own.
@@ -213,7 +219,9 @@ fn transfer(
 ) -> Result<Option<String>> {
     let staged = io
         .copy_disk()
+        .and_then(|bytes| capture::check_copy_size("the boot disk's copy", bytes, job.disk_limit))
         .and_then(|()| io.copy_vars())
+        .and_then(|bytes| capture::check_copy_size("the variables' copy", bytes, job.vars_limit))
         .and_then(|()| io.confirm());
     if let Err(cause) = staged {
         return Err(abandon(io, config, name, cause));
@@ -541,6 +549,8 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
             .uefi
             .then(|| volnames::vars_name(&gathered.facts.vm)),
         capacity: boot.capacity,
+        disk_limit: capture::disk_copy_limit(plan.disk_space),
+        vars_limit: plan.vars_space,
         stamps: gathered.stamps.clone(),
         mark: Mark {
             template: request.name,
@@ -664,7 +674,7 @@ impl CaptureIo for LibvirtCapture<'_> {
         discard_claimed_record(self.hv, &self.job.name)
     }
 
-    fn copy_disk(&mut self) -> Result<()> {
+    fn copy_disk(&mut self) -> Result<u64> {
         let job = self.job;
         let conn = private_conn(&mut self.conn, self.hv)?;
         let pool = disk_pool(conn, &self.hv.config.manage)?;
@@ -679,21 +689,26 @@ impl CaptureIo for LibvirtCapture<'_> {
         let copy =
             StorageVol::create_xml_from(&pool, &copy_xml(&name, job.capacity, "qcow2"), &source, 0)
                 .map_err(|e| anyhow!("cannot copy the boot disk into '{name}': {}", e.message()))?;
-        let allocation = copy.get_info().map(|info| info.allocation).ok();
+        let allocation = copy
+            .get_info()
+            .map(|info| info.allocation)
+            .map_err(|e| anyhow!("cannot read the size of the copy '{name}': {}", e.message()));
         self.made.push((name.clone(), copy));
-        if let (Some(bytes), Some(allocation)) = (self.bytes, allocation) {
+        let allocation = allocation?;
+        if let Some(bytes) = self.bytes {
             bytes.store(allocation, Ordering::Relaxed);
         }
         // libvirt keeps listing a backing file that a clone no longer has until the pool is scanned, so the check
         // rescans first.
         image::verify_volume(&pool, &name, Format::Qcow2)
-            .with_context(|| format!("the copy '{name}' is not a standalone qcow2 volume"))
+            .with_context(|| format!("the copy '{name}' is not a standalone qcow2 volume"))?;
+        Ok(allocation)
     }
 
-    fn copy_vars(&mut self) -> Result<()> {
+    fn copy_vars(&mut self) -> Result<u64> {
         let job = self.job;
         let (Some(source_name), Some(name)) = (&job.source_vars, job.vars_volume()) else {
-            return Ok(());
+            return Ok(0);
         };
         let conn = private_conn(&mut self.conn, self.hv)?;
         let pool = disk_pool(conn, &self.hv.config.manage)?;
@@ -710,11 +725,15 @@ impl CaptureIo for LibvirtCapture<'_> {
         let copy =
             StorageVol::create_xml_from(&pool, &copy_xml(&name, capacity, "raw"), &source, 0)
                 .map_err(|e| anyhow!("cannot copy the variables into '{name}': {}", e.message()))?;
-        let copied = copy.get_info().map(|info| info.capacity);
+        let info = copy
+            .get_info()
+            .map_err(|e| anyhow!("cannot read the size of the copy '{name}': {}", e.message()));
         self.made.push((name.clone(), copy));
-        capture::check_vars_capacity(&name, copied?)?;
+        let info = info?;
+        capture::check_vars_capacity(&name, info.capacity)?;
         image::verify_volume(&pool, &name, Format::Raw)
-            .with_context(|| format!("the copy '{name}' is not a raw variables volume"))
+            .with_context(|| format!("the copy '{name}' is not a raw variables volume"))?;
+        Ok(info.allocation)
     }
 
     fn confirm(&mut self) -> Result<()> {
@@ -807,6 +826,9 @@ mod tests {
         stays: Vec<(String, String)>,
         publish_left: Option<RecordLeft>,
         record_left: Option<RecordLeft>,
+        /// The bytes the copies report as allocated.
+        disk_bytes: u64,
+        vars_bytes: u64,
     }
 
     impl Fake {
@@ -841,11 +863,11 @@ mod tests {
             self.step("discard_record")
                 .map_err(|e| RecordLeft::Failed(e.to_string()))
         }
-        fn copy_disk(&mut self) -> Result<()> {
-            self.step("copy_disk")
+        fn copy_disk(&mut self) -> Result<u64> {
+            self.step("copy_disk").map(|()| self.disk_bytes)
         }
-        fn copy_vars(&mut self) -> Result<()> {
-            self.step("copy_vars")
+        fn copy_vars(&mut self) -> Result<u64> {
+            self.step("copy_vars").map(|()| self.vars_bytes)
         }
         fn confirm(&mut self) -> Result<()> {
             self.step("confirm")
@@ -927,6 +949,8 @@ mod tests {
             source_volume: "t-src.qcow2".into(),
             source_vars: uefi.then(|| "t-src.vars".into()),
             capacity: 8 << 30,
+            disk_limit: capture::disk_copy_limit(3 << 30),
+            vars_limit: if uefi { 8 << 20 } else { 0 },
             stamps: Stamps {
                 disk: Some("1.5".into()),
                 vars: uefi.then(|| "2.5".into()),
@@ -986,6 +1010,55 @@ mod tests {
             );
             assert!(!io.calls().contains(&"publish"), "{step} must not publish");
         }
+    }
+
+    #[test]
+    fn a_copy_that_takes_more_than_its_share_of_the_space_is_abandoned_like_a_failed_step() {
+        let (config, job) = (config(), job(true));
+        let limit = job.disk_limit;
+        // The boot disk's copy at its limit passes, one byte over is abandoned before the variables are copied.
+        let mut io = Fake {
+            disk_bytes: limit,
+            vars_bytes: 8 << 20,
+            ..Fake::default()
+        };
+        transfer(&mut io, &config, "t-new", &job).unwrap();
+        let mut io = Fake {
+            disk_bytes: limit + 1,
+            ..Fake::default()
+        };
+        let err = format!(
+            "{:#}",
+            transfer(&mut io, &config, "t-new", &job).unwrap_err()
+        );
+        assert_eq!(
+            io.calls(),
+            ["copy_disk", "delete_volumes", "delete_record", "clear_mark"]
+        );
+        assert!(
+            err.contains("the boot disk's copy") && err.contains("more than"),
+            "{err}"
+        );
+        // The variables' copy has no margin: its bytes may not pass the bound the plan counted.
+        let mut io = Fake {
+            vars_bytes: (8 << 20) + 1,
+            ..Fake::default()
+        };
+        let err = format!(
+            "{:#}",
+            transfer(&mut io, &config, "t-new", &job).unwrap_err()
+        );
+        assert_eq!(
+            io.calls(),
+            [
+                "copy_disk",
+                "copy_vars",
+                "delete_volumes",
+                "delete_record",
+                "clear_mark"
+            ]
+        );
+        assert!(err.contains("the variables' copy"), "{err}");
     }
 
     #[test]

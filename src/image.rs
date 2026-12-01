@@ -190,10 +190,10 @@ fn foreign_format(head: &[u8]) -> Option<&'static Foreign> {
 /// 1/51 of the virtual size, and 1/32 covers it. The floor covers the header, the L1 and refcount tables and the small
 /// images, whose tables are large next to their data. A longer file holds something the disk does not: internal
 /// snapshots, or a length set only to make the upload read zeros.
-const QCOW2_METADATA_DIVISOR: u64 = 32;
+pub(crate) const QCOW2_METADATA_DIVISOR: u64 = 32;
 
 /// See `QCOW2_METADATA_DIVISOR`.
-const QCOW2_METADATA_FLOOR: u64 = 64 << 20;
+pub(crate) const QCOW2_METADATA_FLOOR: u64 = 64 << 20;
 
 /// The header extension that names an external data file.
 const EXT_DATA_FILE: u32 = 0x4441_5441;

@@ -27,7 +27,8 @@ Notable changes for people who run the server and for the agents that use it, ne
   every call that changes the VM names the template and refuses. A copy that finishes within `limits.max_wait_secs`
   replies with the template; a longer one replies with a transfer ID that `wait_for`'s `transfer_done` reports. Hardware
   the record cannot hold, such as a host device, is left out and named in the reply. `list_templates` shows the template
-  as `captured`, with the transfer ID as its ID.
+  as `captured`, with the transfer ID as its ID. A copy that takes more space than its share of the checked estimate
+  fails the capture, which deletes it.
 
 - `template_delete` deletes an agent-made template: its disk, its firmware variables and, last, its record. It is shown
   while `manage.agent_templates` and `manage.delete` are on. Any agent may delete any agent-made template, a half-built

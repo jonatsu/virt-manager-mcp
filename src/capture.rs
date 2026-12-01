@@ -329,6 +329,31 @@ pub struct VarsFile {
     pub head: Vec<u8>,
 }
 
+/// The bytes a standalone qcow2 copy of a disk with `share` bytes of data may take at most: the data, a thirty-second of
+/// it and 64 MiB for qcow2's own tables, which is the room `image::check_head` allows an image file beyond its data.
+pub fn disk_copy_limit(share: u64) -> u64 {
+    share
+        .saturating_add(share / image::QCOW2_METADATA_DIVISOR)
+        .saturating_add(image::QCOW2_METADATA_FLOOR)
+}
+
+/// Refuses a copy that took more than `limit` bytes. The plan reserved and checked only its share of the space, so a
+/// copy that grew beyond it, for instance because the disk's chain changed after it was sized, is abandoned.
+///
+/// # Errors
+///
+/// Fails when `allocated` passes `limit`, naming both.
+pub fn check_copy_size(what: &str, allocated: u64, limit: u64) -> Result<()> {
+    if allocated > limit {
+        bail!(
+            "{what} took {} GiB, more than the {} GiB the capture was checked and reserved for, so it was not kept",
+            image::gib_text(allocated),
+            image::gib_text(limit)
+        );
+    }
+    Ok(())
+}
+
 /// The VM's boot disk, as its definition and its volume describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootDisk {
@@ -1063,6 +1088,25 @@ mod tests {
                 firmware: None,
             }
         );
+    }
+
+    #[test]
+    fn a_copy_is_held_to_its_share_plus_the_room_of_qcow2_tables() {
+        // 10 GiB of data may take a thirty-second more, 320 MiB, and 64 MiB beyond that.
+        let limit = disk_copy_limit(10 * GIB);
+        assert_eq!(limit, 10 * GIB + 10 * GIB / 32 + (64 << 20));
+        check_copy_size("the copy", limit, limit).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_copy_size("the copy", limit + 1, limit).unwrap_err()
+        );
+        assert!(
+            msg.contains("the copy took") && msg.contains("GiB"),
+            "{msg}"
+        );
+        // An empty disk still has tables.
+        assert_eq!(disk_copy_limit(0), 64 << 20);
+        assert_eq!(disk_copy_limit(u64::MAX), u64::MAX);
     }
 
     #[test]
