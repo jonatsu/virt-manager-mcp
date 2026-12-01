@@ -313,7 +313,9 @@ The call refuses, with nothing changed, in these cases:
   disk outside `manage.disk_pool`, with a backing file outside it, or above `manage.max_disk_gib`;
 - the name is in use, `manage.max_templates` or `manage.max_template_gib` would be passed, counting the space of the
   imports and captures that run, or the copy does not fit the pool's free space for an ordinary user. The estimate is
-  the boot disk's allocated size with its backing chain, and 8 MiB more for a UEFI VM's variables;
+  the boot disk's allocated size with its backing chain, and 8 MiB more for a UEFI VM's variables. A chain with a
+  compressed element, such as a compressed cloud image, takes more space as a standalone copy than it does stored, so
+  the copy can pass the estimate, up to the disk's virtual size;
 - libvirt is older than 10.10.
 
 Under the management lock the call takes the capture lock, one of 64 files `~/.cache/virtmanager-mcp/capture-NN.lock`
@@ -321,12 +323,12 @@ that a hash of the template's name selects. Two names that share a file refuse e
 reads and checks the facts after a rescan of the pool, reserves the copy's space and the name, marks the VM with a
 `capturing` attribute on its owner element, and writes the record in state `building`. The copy then runs in the
 background on its own libvirt connection and holds the lock. It copies the boot disk and the variables, and fails the
-capture when a copy takes more than its share of the estimate, which for the disk is the estimate, a thirty-second more
-and 64 MiB for qcow2's own tables. It also confirms that the VM is still shut off and that the modification times of its
-disk and variables are those it read when it marked the VM. Only then does the record say `ready`. The mark goes, and
-the lock is let go. The call waits up to `limits.max_wait_secs` and replies with the template, or with a transfer ID
-that `wait_for`'s `transfer_done` reports; the ID is also the template's ID in `list_templates`. A capture takes one of
-`limits.max_transfers`, and a call that finds none free undoes the mark and the record before it refuses.
+capture when the disk's copy takes more than the disk's virtual size, a thirty-second more and 64 MiB for qcow2's own
+tables, or the variables' copy more than 8 MiB. It also confirms that the VM is still shut off and that the modification
+times of its disk and variables are those it read when it marked the VM. Only then does the record say `ready`. The mark
+goes, and the lock is let go. The call waits up to `limits.max_wait_secs` and replies with the template, or with a
+transfer ID that `wait_for`'s `transfer_done` reports; the ID is also the template's ID in `list_templates`. A capture
+takes one of `limits.max_transfers`, and a call that finds none free undoes the mark and the record before it refuses.
 
 The `bytes` that `wait_for` reports for a running capture stay 0 until the disk copy ends, because libvirt reports no
 progress of a volume copy.

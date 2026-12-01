@@ -329,16 +329,22 @@ pub struct VarsFile {
     pub head: Vec<u8>,
 }
 
-/// The bytes a standalone qcow2 copy of a disk with `share` bytes of data may take at most: the data, a thirty-second of
+/// The bytes a standalone qcow2 copy of a disk may take at most: the disk's virtual size `capacity`, a thirty-second of
 /// it and 64 MiB for qcow2's own tables, which is the room `image::check_head` allows an image file beyond its data.
-pub fn disk_copy_limit(share: u64) -> u64 {
-    share
-        .saturating_add(share / image::QCOW2_METADATA_DIVISOR)
+///
+/// The plan's `allocated` bytes, the chain's allocation, are no bound: a standalone copy writes every cluster that any
+/// element of the chain holds in full, so a chain with a compressed element, such as a compressed cloud image, grows
+/// when it is copied. On the test bed's Debian template the copy of a 3 GiB disk took 2.49 GiB where the chain held
+/// 2.16. The virtual size is the one bound that always holds, and `max_disk_gib` caps it. `allocated` still sets the
+/// floor, for a disk whose chain somehow holds more than its virtual size.
+pub fn disk_copy_limit(allocated: u64, capacity: u64) -> u64 {
+    let data = allocated.max(capacity);
+    data.saturating_add(data / image::QCOW2_METADATA_DIVISOR)
         .saturating_add(image::QCOW2_METADATA_FLOOR)
 }
 
-/// Refuses a copy that took more than `limit` bytes. The plan reserved and checked only its share of the space, so a
-/// copy that grew beyond it, for instance because the disk's chain changed after it was sized, is abandoned.
+/// Refuses a copy that took more than `limit` bytes, so a copy that grew beyond what any disk of its size can take,
+/// for instance because the wrong volume was copied, is abandoned.
 ///
 /// # Errors
 ///
@@ -1092,9 +1098,16 @@ mod tests {
 
     #[test]
     fn a_copy_is_held_to_its_share_plus_the_room_of_qcow2_tables() {
-        // 10 GiB of data may take a thirty-second more, 320 MiB, and 64 MiB beyond that.
-        let limit = disk_copy_limit(10 * GIB);
+        // A 10 GiB disk may take a thirty-second more, 320 MiB, and 64 MiB beyond that, whatever its chain holds.
+        let limit = disk_copy_limit(2 * GIB, 10 * GIB);
         assert_eq!(limit, 10 * GIB + 10 * GIB / 32 + (64 << 20));
+        // A chain with a compressed element grows when copied: 2.16 GiB of chain became 2.49 GiB on the test bed.
+        check_copy_size(
+            "the copy",
+            GIB * 5 / 2,
+            disk_copy_limit(GIB * 216 / 100, 3 * GIB),
+        )
+        .unwrap();
         check_copy_size("the copy", limit, limit).unwrap();
         let msg = format!(
             "{:#}",
@@ -1104,9 +1117,13 @@ mod tests {
             msg.contains("the copy took") && msg.contains("GiB"),
             "{msg}"
         );
-        // An empty disk still has tables.
-        assert_eq!(disk_copy_limit(0), 64 << 20);
-        assert_eq!(disk_copy_limit(u64::MAX), u64::MAX);
+        // A chain that holds more than the disk's virtual size sets the floor, and an empty disk still has tables.
+        assert_eq!(
+            disk_copy_limit(12 * GIB, 10 * GIB),
+            disk_copy_limit(12 * GIB, 12 * GIB)
+        );
+        assert_eq!(disk_copy_limit(0, 0), 64 << 20);
+        assert_eq!(disk_copy_limit(u64::MAX, u64::MAX), u64::MAX);
     }
 
     #[test]
