@@ -134,12 +134,16 @@ flowchart LR
      takes the record's firmware from there, never from a fresh match against the descriptors. A VM whose first start
      the server did not make has no such entry and is refused. So is a VM whose first start failed after libvirt created
      its `.vars` file: it stays unrecorded, like a VM made earlier;
-   - a VM with a second writable disk;
+   - a UEFI VM whose `<vm>.vars` volume is not plain variables. The guest writes that file too, and libvirt probes it
+     from its header at the next rescan, so the capture refuses it unless libvirt reports it as `raw` with no backing
+     store, it is at most 8 MiB, and its first 4 KiB, read through a download stream, carry no image or container
+     signature (qcow2, VMDK, QED, VHD, VHDX, VDI, LUKS, compressed data);
+   - a VM with no writable disk or a second one, or a boot disk whose backing chain leaves the disk pool;
    - a boot disk whose format in the VM's definition differs from the format libvirt reports for its volume, and a raw
      boot disk whose first 4 KiB, read through a download stream, begin with the qcow2 magic. A guest writes its own
      raw disk, and libvirt would probe such a disk as a qcow2 that names a backing file of the guest's choosing;
    - a name in use, and a capture that would pass `max_templates`, `max_template_gib` or the free space. The space
-     estimate is the boot disk's allocated size, its chain included.
+     estimate is the boot disk's allocated size, its chain included, plus 8 MiB for the variables of a UEFI VM.
 2. The mark is a `capturing` attribute on the VM's owner element, holding the template name, the capture's ID, its start
    time, and the uid and lock path of the process that holds it. A mark is live while that capture lock is held. A
    process with the same uid and lock path that finds the lock free treats the mark as stale, ignores it, and clears it;

@@ -308,6 +308,27 @@ pub enum VmState {
     Other(String),
 }
 
+/// The most a UEFI variables file may hold: 8 MiB. OVMF's variables files are about half a MiB, and the file is a raw
+/// copy of the guest's own flash, so a larger one is no variables file. The bound is part of every capture's space.
+pub const MAX_VARS_BYTES: u64 = 8 << 20;
+
+/// The `<vm>.vars` volume of a UEFI VM, as libvirt describes it after the pool was refreshed, and its first bytes.
+///
+/// The guest writes this file, and with Secure Boot off nothing stops it from writing the header of a qcow2 image
+/// that names a backing file. libvirt would then probe the volume as that image, and a copy would follow the backing
+/// file into a host file or another VM's disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarsFile {
+    /// The format libvirt reports for the volume.
+    pub format: String,
+    /// The `<backingStore><path>` of the volume's XML, when it has one.
+    pub backing: Option<String>,
+    /// The volume's capacity in bytes.
+    pub capacity: u64,
+    /// The first 4 KiB, read through a download stream.
+    pub head: Vec<u8>,
+}
+
 /// The VM's boot disk, as its definition and its volume describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootDisk {
@@ -342,8 +363,8 @@ pub struct CaptureFacts {
     pub live_mark: Option<Mark>,
     pub state: VmState,
     pub uefi: bool,
-    /// Whether the pool holds `<vm>.vars`.
-    pub vars_present: bool,
+    /// The pool's `<vm>.vars` of a UEFI VM, `None` when the pool has none. Read for a UEFI VM only.
+    pub vars: Option<VarsFile>,
     /// The SHA-256 of the file the owner's firmware record names, as `firmware::sha256_file` reads it now; `None`
     /// when the file cannot be read.
     pub code_sha256: Option<String>,
@@ -373,9 +394,13 @@ pub struct FirmwareRecord {
 pub struct Plan {
     /// The boot disk's target.
     pub boot_target: String,
-    /// The bytes the copy may take at most: the boot disk's allocation with its chain. The caps and the free space were
-    /// checked against it. It leaves out the `<vm>.vars` copy, about 0.5 MiB.
+    /// The bytes the copy may take at most: `disk_space` and `vars_space`. The caps and the free space were checked
+    /// against it, and the reservation holds it.
     pub space: u64,
+    /// The share of `space` for the boot disk's copy: its allocation with its chain.
+    pub disk_space: u64,
+    /// The share of `space` for the variables' copy: `MAX_VARS_BYTES` for a UEFI VM, 0 for a BIOS VM.
+    pub vars_space: u64,
     /// The firmware record of a UEFI VM, from the owner element and never from a fresh match; `None` for BIOS.
     pub firmware: Option<FirmwareRecord>,
 }
@@ -445,37 +470,94 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     let used = usage_of(&facts.pool.template_volumes);
     check_template_count(m, &used)?;
     check_virtual_size(m, boot.capacity, "the boot disk's")?;
+    let vars_space = if firmware.is_some() {
+        MAX_VARS_BYTES
+    } else {
+        0
+    };
+    let space = boot.allocated.saturating_add(vars_space);
     let holds = format!(
-        "the boot disk, with its backing chain, holds {} GiB",
-        image::gib_text(boot.allocated)
+        "the boot disk, with its backing chain, holds {} GiB{}",
+        image::gib_text(boot.allocated),
+        if vars_space == 0 {
+            ""
+        } else {
+            ", and the variables may take 8 MiB"
+        }
     );
-    check_template_space(m, &used, facts.template_bytes, boot.allocated, &holds)?;
-    check_pool_free(boot.allocated, facts.pool.free, &holds)?;
+    check_template_space(m, &used, facts.template_bytes, space, &holds)?;
+    check_pool_free(space, facts.pool.free, &holds)?;
     Ok(Plan {
         boot_target: boot.target.clone(),
-        space: boot.allocated,
+        space,
+        disk_space: boot.allocated,
+        vars_space,
         firmware,
     })
+}
+
+/// Refuses a variables file that libvirt could treat as an image, or that is no variables file.
+///
+/// The guest writes the file. Its XML must say `raw` with no backing store, its capacity must stay within
+/// `MAX_VARS_BYTES`, and its first 4 KiB must carry no signature of an image or container that `image::check_head`
+/// knows, which is qcow2 first of all, because libvirt probes a volume's format from its header at the next rescan and
+/// a qcow2 header may name a backing file of the guest's choosing.
+///
+/// # Errors
+///
+/// Fails on each of those.
+fn check_vars_file(name: &str, vars: &VarsFile) -> Result<()> {
+    if vars.format != "raw" {
+        bail!(
+            "the variables volume {name} is '{}' as libvirt reports it, not raw, so a copy would read it as an image",
+            vars.format
+        );
+    }
+    if let Some(backing) = &vars.backing {
+        bail!(
+            "libvirt shows a backing file, {backing}, for the variables volume {name}, so a copy would follow it"
+        );
+    }
+    check_vars_capacity(name, vars.capacity)?;
+    image::check_head(&vars.head, true, vars.capacity).with_context(|| {
+        format!("the variables volume {name} starts like an image or container")
+    })?;
+    Ok(())
+}
+
+/// Refuses a variables volume of more than `MAX_VARS_BYTES`.
+///
+/// # Errors
+///
+/// Fails when `capacity` passes the bound.
+pub fn check_vars_capacity(name: &str, capacity: u64) -> Result<()> {
+    if capacity > MAX_VARS_BYTES {
+        bail!(
+            "the variables volume {name} holds {capacity} bytes, more than the 8 MiB a UEFI variables file may hold"
+        );
+    }
+    Ok(())
 }
 
 /// The firmware record of a UEFI VM, or `None` for BIOS.
 ///
 /// # Errors
 ///
-/// Fails for a UEFI VM without `<vm>.vars` in the pool, without a complete firmware record in its owner element, or
+/// Fails for a UEFI VM without `<vm>.vars` in the pool, for variables that `check_vars_file` refuses, without a complete firmware record in its owner element, or
 /// whose code file no longer has the recorded hash.
 fn check_firmware(facts: &CaptureFacts, owner: &Owner) -> Result<Option<FirmwareRecord>> {
     if !facts.uefi {
         return Ok(None);
     }
     let vm = &facts.vm;
-    if !facts.vars_present {
+    let vars_name = crate::volnames::vars_name(vm);
+    let Some(vars) = &facts.vars else {
         bail!(
-            "UEFI VM '{vm}' has no {vars} in the pool, as a VM made before the variables moved there has not, so its \
-             variables cannot be copied",
-            vars = crate::volnames::vars_name(vm)
+            "UEFI VM '{vm}' has no {vars_name} in the pool, as a VM made before the variables moved there has not, so \
+             its variables cannot be copied"
         );
-    }
+    };
+    check_vars_file(&vars_name, vars)?;
     let (Some(code), Some(recorded)) = (&owner.firmware_code, &owner.firmware_sha256) else {
         bail!(
             "UEFI VM '{vm}' has no firmware record in its owner element: the server records the code file at a VM's \
@@ -922,7 +1004,7 @@ mod tests {
             live_mark: None,
             state: VmState::ShutOff,
             uefi: false,
-            vars_present: false,
+            vars: None,
             code_sha256: None,
             writable_disks: vec!["vda".into()],
             boot: Some(BootDisk {
@@ -943,11 +1025,21 @@ mod tests {
         }
     }
 
+    /// A variables file as OVMF's 4M build makes it: raw, 528 KiB, and no image signature at its start.
+    fn vars_file() -> VarsFile {
+        VarsFile {
+            format: "raw".into(),
+            backing: None,
+            capacity: 540_672,
+            head: vec![0; 4096],
+        }
+    }
+
     fn uefi() -> CaptureFacts {
         CaptureFacts {
             owner: Some(uefi_owner()),
             uefi: true,
-            vars_present: true,
+            vars: Some(vars_file()),
             code_sha256: Some("ab".repeat(32)),
             ..bios()
         }
@@ -966,6 +1058,8 @@ mod tests {
             Plan {
                 boot_target: "vda".into(),
                 space: 10 * GIB,
+                disk_space: 10 * GIB,
+                vars_space: 0,
                 firmware: None,
             }
         );
@@ -978,13 +1072,114 @@ mod tests {
             plan,
             Plan {
                 boot_target: "vda".into(),
-                space: 10 * GIB,
+                space: 10 * GIB + MAX_VARS_BYTES,
+                disk_space: 10 * GIB,
+                vars_space: MAX_VARS_BYTES,
                 firmware: Some(FirmwareRecord {
                     code: "/usr/share/OVMF/OVMF_CODE_4M.fd".into(),
                     sha256: "ab".repeat(32),
                 }),
             }
         );
+    }
+
+    fn with_vars(vars: VarsFile) -> CaptureFacts {
+        CaptureFacts {
+            vars: Some(vars),
+            ..uefi()
+        }
+    }
+
+    #[test]
+    fn a_variables_file_that_libvirt_reads_as_an_image_or_gives_a_backing_store_is_refused() {
+        // A guest with Secure Boot off writes the header of a qcow2 that names a backing file into its flash; after a
+        // rescan libvirt probes the volume as that image, and a copy would follow the backing file.
+        let qcow2 = VarsFile {
+            format: "qcow2".into(),
+            ..vars_file()
+        };
+        let msg = refusal(&with_vars(qcow2), &config());
+        assert!(
+            msg.contains("t-src.vars") && msg.contains("qcow2") && msg.contains("raw"),
+            "{msg}"
+        );
+        let backed = VarsFile {
+            backing: Some("/etc/shadow".into()),
+            ..vars_file()
+        };
+        let msg = refusal(&with_vars(backed), &config());
+        assert!(
+            msg.contains("t-src.vars")
+                && msg.contains("backing file")
+                && msg.contains("/etc/shadow"),
+            "{msg}"
+        );
+        check(&with_vars(vars_file()), &config()).unwrap();
+    }
+
+    #[test]
+    fn a_variables_file_above_8_mib_is_refused_and_one_at_the_bound_passes() {
+        let at = VarsFile {
+            capacity: MAX_VARS_BYTES,
+            ..vars_file()
+        };
+        check(&with_vars(at), &config()).unwrap();
+        let over = VarsFile {
+            capacity: MAX_VARS_BYTES + 1,
+            ..vars_file()
+        };
+        let msg = refusal(&with_vars(over), &config());
+        assert!(msg.contains("t-src.vars") && msg.contains("8 MiB"), "{msg}");
+    }
+
+    #[test]
+    fn a_variables_file_that_starts_with_an_image_or_container_signature_is_refused() {
+        let at = |offset: usize, bytes: &[u8]| {
+            let mut head = vec![0; 4096];
+            head[offset..offset + bytes.len()].copy_from_slice(bytes);
+            VarsFile {
+                head,
+                ..vars_file()
+            }
+        };
+        for (what, vars) in [
+            ("qcow2", at(0, b"QFI\xfb")),
+            ("VMDK", at(0, b"KDMV")),
+            ("QED", at(0, b"QED\0")),
+            ("VHD", at(0, b"conectix")),
+            ("VHDX", at(0, b"vhdxfile")),
+            ("VDI", at(64, &[0x7f, 0x10, 0xda, 0xbe])),
+            ("LUKS", at(0, b"LUKS\xba\xbe")),
+            ("gzip", at(0, &[0x1f, 0x8b])),
+            ("zstd", at(0, &[0x28, 0xb5, 0x2f, 0xfd])),
+        ] {
+            let msg = refusal(&with_vars(vars), &config());
+            assert!(
+                msg.contains("t-src.vars") && msg.contains(what),
+                "{what}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_variables_bound_is_part_of_a_uefi_capture_space() {
+        let mut tight = config();
+        // The disk alone fits the free space, the disk and the variables bound do not.
+        let mut facts = uefi();
+        facts.pool.free = 10 * GIB + MAX_VARS_BYTES - 1;
+        let msg = refusal(&facts, &tight);
+        assert!(msg.contains("free"), "{msg}");
+        facts.pool.free = 10 * GIB + MAX_VARS_BYTES;
+        check(&facts, &tight).unwrap();
+        // A BIOS VM has no variables to count.
+        let mut bios_facts = bios();
+        bios_facts.pool.free = 10 * GIB;
+        check(&bios_facts, &tight).unwrap();
+        // The same holds for the template cap, which counts the whole copy.
+        tight.manage.max_template_gib = 10;
+        check(&bios(), &tight).unwrap();
+        let msg = refusal(&uefi(), &tight);
+        assert!(msg.contains("max_template_gib"), "{msg}");
     }
 
     #[test]
@@ -1034,7 +1229,7 @@ mod tests {
     #[test]
     fn a_uefi_vm_without_a_variables_file_in_the_pool_is_refused() {
         let facts = CaptureFacts {
-            vars_present: false,
+            vars: None,
             ..uefi()
         };
         let msg = refusal(&facts, &config());

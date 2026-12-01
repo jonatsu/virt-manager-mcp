@@ -7,23 +7,24 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
-use virt::stream::Stream;
 
-use super::{BootDisk, CaptureFacts, HostProbe, LockProbe, Mark, VmState};
+use super::{BootDisk, CaptureFacts, HostProbe, LockProbe, Mark, VarsFile, VmState};
 use crate::config::SecureBoot;
 use crate::firmware;
 use crate::hypervisor::{self, Hypervisor};
-use crate::image::QCOW2_MAGIC;
+use crate::image::{self, QCOW2_MAGIC};
 use crate::manage::{self, Owner};
 use crate::record::DiskBus;
 use crate::volnames;
 
 /// How many bytes of a raw boot disk `gather` reads to look for the qcow2 magic.
 const HEAD_LEN: u64 = 4096;
+
+/// How many bytes of a UEFI variables file `gather` reads to look for an image or container signature.
+const VARS_HEAD_LEN: u64 = 4096;
 
 /// The longest backing chain `gather` follows, so that a loop in the volumes ends in a refusal.
 const MAX_CHAIN: usize = 32;
@@ -357,18 +358,27 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
         VmState::ShutOff
     };
     let m = &hv.config.manage;
-    let (pool_facts, boot, boot_volume, stamps, vars_present, libvirt_version) =
+    let (pool_facts, boot, boot_volume, stamps, vars_file, libvirt_version) =
         hv.with_conn(|conn| {
             let pool_facts = manage::import::read_pool(hv, conn)?;
             let pool = manage::disk_pool(conn, m)?;
             let pool_dir = manage::pool_dir(&pool)?;
             let vars = volnames::vars_name(&vm);
             let vars_vol = StorageVol::lookup_by_name(&pool, &vars).ok();
-            let vars_stamp = vars_vol
-                .as_ref()
-                .map(|v| volume_mtime(&v.get_xml_desc(0)?))
-                .transpose()?
-                .flatten();
+            let vars_xml = vars_vol.as_ref().map(|v| v.get_xml_desc(0)).transpose()?;
+            let vars_stamp = vars_xml.as_deref().map(volume_mtime).transpose()?.flatten();
+            // Only a UEFI VM's variables are copied, so only they are read, and only after the pool was rescanned
+            // above: the rescan is what makes libvirt probe the file's header.
+            let vars_file = match (&vars_vol, &vars_xml, definition.uefi) {
+                (Some(vol), Some(xml), true) => Some(VarsFile {
+                    format: manage::volume_format(xml)?,
+                    backing: backing_path(xml)?,
+                    capacity: vol.get_info()?.capacity,
+                    head: image::download_head(conn, vol, VARS_HEAD_LEN)
+                        .with_context(|| format!("reading the start of '{vars}'"))?,
+                }),
+                _ => None,
+            };
             let mut boot = None;
             let mut boot_volume = None;
             let mut disk_stamp = None;
@@ -383,7 +393,9 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
                 let vol_xml = vol.get_xml_desc(0)?;
                 let capacity = vol.get_info()?.capacity;
                 let qcow2_magic = def.driver == "raw"
-                    && read_head(conn, &vol, HEAD_LEN)?.starts_with(&QCOW2_MAGIC);
+                    && image::download_head(conn, &vol, HEAD_LEN)
+                        .context("reading the start of the boot disk")?
+                        .starts_with(&QCOW2_MAGIC);
                 disk_stamp = volume_mtime(&vol_xml)?;
                 boot = Some(BootDisk {
                     target: def.target.clone(),
@@ -409,7 +421,7 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
                     disk: disk_stamp,
                     vars: vars_stamp,
                 },
-                vars_vol.is_some(),
+                vars_file,
                 conn.get_lib_version()?,
             ))
         })?;
@@ -424,7 +436,7 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
         live_mark,
         state,
         uefi: definition.uefi,
-        vars_present,
+        vars: vars_file,
         code_sha256,
         writable_disks: definition.writable_disks(),
         boot,
@@ -468,32 +480,6 @@ fn chain_allocation(
         next = backing_path(&backing.get_xml_desc(0)?)?;
     }
     bail!("the boot disk's backing chain is longer than {MAX_CHAIN} volumes")
-}
-
-/// The first `len` bytes of `vol`, through a download stream that every error path aborts, because `Stream` panics on
-/// drop when freeing an unfinished stream fails.
-fn read_head(conn: &Connect, vol: &StorageVol, len: u64) -> Result<Vec<u8>> {
-    let stream = Stream::new(conn, 0).map_err(|e| anyhow!("{}", e.message()))?;
-    if let Err(e) = vol.download(&stream, 0, len, 0) {
-        let _ = stream.abort();
-        bail!("cannot read the start of the boot disk: {}", e.message());
-    }
-    let mut head = Vec::new();
-    let mut buf = vec![0; 4096];
-    while (head.len() as u64) < len {
-        match stream.recv(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => head.extend_from_slice(&buf[..n]),
-            Err(e) => {
-                let _ = stream.abort();
-                bail!("cannot read the start of the boot disk: {}", e.message());
-            }
-        }
-    }
-    // The download may hold more than `len`, and the stream is not at its end, so it is aborted, not finished.
-    let _ = stream.abort();
-    head.truncate(usize::try_from(len).unwrap_or(usize::MAX));
-    Ok(head)
 }
 
 #[cfg(test)]

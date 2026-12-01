@@ -302,13 +302,17 @@ The call refuses, with nothing changed, in these cases:
 - a live capture mark claims the VM, or a mark on it cannot be read;
 - the VM is a UEFI one without a `<vm>.vars` volume in the pool, without the firmware record that the server writes at
   the VM's first start, or whose firmware code file no longer has the recorded SHA-256;
+- the VM is a UEFI one whose `<vm>.vars` volume is not plain variables: libvirt reports it as anything but `raw`, shows
+  a backing file for it, it holds more than 8 MiB, or its first 4 KiB begin like an image or container (qcow2, VMDK,
+  QED, VHD, VHDX, VDI, LUKS or compressed data). The guest writes that file, and a header with a backing file would make
+  libvirt follow it into a host file or another VM's disk;
 - the VM has no writable disk, or a writable disk besides the boot disk, or a boot disk whose format in its definition
   differs from the format libvirt reports for the volume, or a raw boot disk whose first 4 KiB begin with the qcow2
   magic, because libvirt would read such a disk as a qcow2 that names a backing file of the guest's choosing, or a boot
   disk outside `manage.disk_pool`, with a backing file outside it, or above `manage.max_disk_gib`;
 - the name is in use, `manage.max_templates` or `manage.max_template_gib` would be passed, counting the space of the
   imports and captures that run, or the copy does not fit the pool's free space for an ordinary user. The estimate is
-  the boot disk's allocated size with its backing chain;
+  the boot disk's allocated size with its backing chain, and 8 MiB more for a UEFI VM's variables;
 - libvirt is older than 10.10.
 
 Under the management lock the call takes the capture lock, one of 64 files `~/.cache/virtmanager-mcp/capture-NN.lock`

@@ -20,13 +20,14 @@ Notable changes for people who run the server and for the agents that use it, ne
   disk as one standalone qcow2, a copy of the VM's UEFI variables, and a record that takes the hardware, firmware and
   Secure Boot mode from the VM's definition. It takes `name`, `vm` and optionally `seed`, and refuses `image` and the
   hardware parameters beside `vm`. It refuses a VM the server did not create, one that is running, a UEFI VM without
-  variables in the pool or without the firmware record of its first start, a VM with no writable disk or a second one,
-  a boot disk whose backing chain leaves `manage.disk_pool`, a raw boot disk that begins with the qcow2 magic, and a
-  copy that would pass `manage.max_templates`, `manage.max_template_gib`, `manage.max_disk_gib` or the free space. While
-  the capture runs, every call that changes the VM names the template and refuses. A copy that finishes within
-  `limits.max_wait_secs` replies with the template; a longer one replies with a transfer ID that `wait_for`'s
-  `transfer_done` reports. Hardware the record cannot hold, such as a host device, is left out and named in the reply.
-  `list_templates` shows the template as `captured`, with the transfer ID as its ID.
+  variables in the pool or without the firmware record of its first start, a UEFI VM whose variables file is not plain
+  raw data of at most 8 MiB, a VM with no writable disk or a second one, a boot disk whose backing chain leaves
+  `manage.disk_pool`, a raw boot disk that begins with the qcow2 magic, and a copy that would pass
+  `manage.max_templates`, `manage.max_template_gib`, `manage.max_disk_gib` or the free space. While the capture runs,
+  every call that changes the VM names the template and refuses. A copy that finishes within `limits.max_wait_secs`
+  replies with the template; a longer one replies with a transfer ID that `wait_for`'s `transfer_done` reports. Hardware
+  the record cannot hold, such as a host device, is left out and named in the reply. `list_templates` shows the template
+  as `captured`, with the transfer ID as its ID.
 
 - `template_delete` deletes an agent-made template: its disk, its firmware variables and, last, its record. It is shown
   while `manage.agent_templates` and `manage.delete` are on. Any agent may delete any agent-made template, a half-built

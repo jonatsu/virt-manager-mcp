@@ -21,7 +21,7 @@ use super::import::{
 };
 use super::{
     Held, delete_by_handle, disk_pool, inactive_xml, lock_for_change, lock_for_create, now_epoch,
-    owner_in_domain_xml, set_mark, volume_format,
+    owner_in_domain_xml, set_mark,
 };
 use crate::capture::{
     self, CaptureLock, Definition, HostProbe, LockProbe, Mark, Plan, Stamps, disk_bus, gather,
@@ -704,12 +704,17 @@ impl CaptureIo for LibvirtCapture<'_> {
             )
         })?;
         let capacity = source.get_info()?.capacity;
-        let format = volume_format(&source.get_xml_desc(0)?)?;
+        // The source was checked at the mark; a guest cannot have grown it since, but the copy does not rest on that.
+        capture::check_vars_capacity(source_name, capacity)?;
+        // The target is raw whatever libvirt thinks the source is, and the copy is checked against what it holds.
         let copy =
-            StorageVol::create_xml_from(&pool, &copy_xml(&name, capacity, &format), &source, 0)
+            StorageVol::create_xml_from(&pool, &copy_xml(&name, capacity, "raw"), &source, 0)
                 .map_err(|e| anyhow!("cannot copy the variables into '{name}': {}", e.message()))?;
-        self.made.push((name, copy));
-        Ok(())
+        let copied = copy.get_info().map(|info| info.capacity);
+        self.made.push((name.clone(), copy));
+        capture::check_vars_capacity(&name, copied?)?;
+        image::verify_volume(&pool, &name, Format::Raw)
+            .with_context(|| format!("the copy '{name}' is not a raw variables volume"))
     }
 
     fn confirm(&mut self) -> Result<()> {
@@ -893,7 +898,9 @@ mod tests {
     fn plan(uefi: bool) -> Plan {
         Plan {
             boot_target: "vda".into(),
-            space: 3 << 30,
+            space: (3 << 30) + if uefi { 8 << 20 } else { 0 },
+            disk_space: 3 << 30,
+            vars_space: if uefi { 8 << 20 } else { 0 },
             firmware: uefi.then(|| FirmwareRecord {
                 code: "/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into(),
                 sha256: "ab".repeat(32),

@@ -262,6 +262,38 @@ pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
     Ok(head)
 }
 
+/// The first `len` bytes of `vol`, through a download stream that every error path aborts, because `Stream` panics on
+/// drop when freeing an unfinished stream fails. A volume shorter than `len` gives what it has. libvirt answers a
+/// download while another volume is being copied into the pool, and a pool rescan is no part of it, so it reads what
+/// the file holds now, which a stale record of the pool cannot.
+///
+/// # Errors
+///
+/// Fails when libvirt refuses the download or the stream fails.
+pub fn download_head(conn: &Connect, vol: &StorageVol, len: u64) -> Result<Vec<u8>> {
+    let stream = Stream::new(conn, 0).map_err(|e| anyhow!("{}", e.message()))?;
+    if let Err(e) = vol.download(&stream, 0, len, 0) {
+        let _ = stream.abort();
+        bail!("cannot download the start of the volume: {}", e.message());
+    }
+    let mut head = Vec::new();
+    let mut buf = vec![0; 4096];
+    while (head.len() as u64) < len {
+        match stream.recv(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+            Err(e) => {
+                let _ = stream.abort();
+                bail!("cannot download the start of the volume: {}", e.message());
+            }
+        }
+    }
+    // The download may hold more than `len`, and the stream is not at its end, so it is aborted, not finished.
+    let _ = stream.abort();
+    head.truncate(usize::try_from(len).unwrap_or(usize::MAX));
+    Ok(head)
+}
+
 /// Checks the first bytes `head` of an image of `file_len` bytes and returns its format and virtual size.
 ///
 /// Bytes that start with the qcow2 magic are a qcow2 image, and `forced_raw` refuses them. Bytes that start with the
