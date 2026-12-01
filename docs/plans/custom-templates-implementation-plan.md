@@ -1,8 +1,8 @@
 # Custom templates and images: implementation plan
 
 Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 15 are released
-(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 19 are built and reviewed.
-Unit 20 comes next. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`,
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 20 are built and reviewed.
+Unit 21 comes next. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`,
 which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
 [`fork-roadmap.md`](fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
@@ -1204,6 +1204,14 @@ Judgement calls and parked questions:
   because a tight pool would refuse captures that fit, and a 32 GiB disk that copies to 2.5 GiB would hold 32. The
   design changed to match in the lock, the variables checks, the space estimate and the copy's check. Undo: revert
   the fix commits in the row.
+- Unit 20: a `virsh start` cannot land inside a capture's copy, because the copy holds qemu's write lock on the disk
+  and the start fails with `Failed to get "write" lock`. The race step still runs that start and requires the lock's
+  refusal; the change the capture must catch is a rewrite of the VM's `.vars` during the copy, which libvirt allows,
+  and the confirm step refuses it on the changed modification time. A start in the moment between the copy's end and
+  the confirm step stays untested. The kill step holds the dead capture's lock with `flock` from the shell to show the
+  live-mark refusals, because a delete from a second server waits out the real copy in its rescan. The cases form
+  their own group, `template-capture-races`, with a fifth case for a raw disk carrying a whole qcow2 header, which
+  the backing-chain check refuses before the magic check. Undo: revert `bfd5f75` and `7c01634`.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1226,7 +1234,7 @@ Judgement calls and parked questions:
 | 17 `template_delete` | `e415487`, `8f47561`; fixes `81f2ac2`, `02a32cd` | Gate green, 775 tests, then 778 after the fixes, also on Rust 1.94; tests shown failing against stubs; `template-delete` passes: a template with one overlay is refused with the count and deleted after its VM, a config template, a bad name and a missing record are refused, the unparseable `t-tdbroken` is deleted, and a running 3 GiB import is refused until `wait_for` reports it; `template-import`, `agent-templates-gating` and `image-disk` pass; an overlay whose backing volume was deleted still reads after a pool refresh (libvirt 12.0.0), and a template delete beside it succeeds | Sonnet `code-reviewer`: ready after changes, the four departures accepted; fixed: a delete in the moment between an import's lock and its transfer removed the new record (`81f2ac2`), and the same-file check through a symlink or `..` had no test (`02a32cd`) |
 | 18 Capture checks | `edd90dd`; fix `86a999f` | Gate green, 798 tests, then 800 after the fix, also on Rust 1.94; tests written first against a stub; one test per refusal, each naming its cause, and the BIOS and UEFI passing cases give the space estimate; the import's tests pass unchanged after its checks were shared | Sonnet `code-reviewer`: ready; fixed in `86a999f`: a writable disk other than the boot disk is refused, a capture refuses a disk over `max_disk_gib`, the libvirt refusal is worded for BIOS too; three requirements moved to unit 19's plan text (the capture reservation, an unreadable mark, the writable-disk filter) |
 | 19 Capture in the background | `8fb4d89`, `db45fb5`, `6c0cbb9`, `74cacf5`; fixes `9c8ffa0`, `d25394b`, `d423c87`, `5034550`, `e3a2c9a`, `bd1f20d`, `a707f01`, `ad68313`, `a384443`, `a001caf`, `f259338` | Gate green, 843 tests, also on Rust 1.94; `template-capture` (11 files) passes: a 3 GiB Debian disk with its chain of 2.16 GiB copies to 2.49 GiB and is kept, `qemu-img compare` finds the template equal to a flat copy of the VM's disk, the template's `.vars` has the VM's checksum, the base template is unchanged, a VM from the template boots, and the cap and count refusals give their numbers; a qcow2 header naming `/etc/hostname` written into a VM's `.vars` makes libvirt report it as qcow2 with that backing file, and the capture refuses it and leaves nothing; during an 8 GiB copy 26 rescans were refused and 57 downloads worked, a second import or capture is refused at once, and a UEFI VM started meanwhile gets its firmware record | Sonnet `code-reviewer` and security review: ready after changes; fixed: the lock file keyed on a bounded hash, a VM with no writable disk and a chain outside the disk pool refused, the variables file and its copy checked like an image, a copy over its share abandoned, one template copy at a time with the copy checked through a download, a running import named in `template_delete`; a scoped re-review found no defect and led to `a384443` and `a001caf` (UML COW and ploop headers refused); `f259338` sets the copy's share |
-| 20 Capture races, stale marks, raw-disk refusal |  |  |  |
+| 20 Capture races, stale marks, raw-disk refusal | `7c01634`, `bfd5f75` | Test-bed only, no Rust changed; `template-capture-races` (9 files) passes: during a 3 GiB capture, `start_vm`, `stop_vm`, `snapshot_create`, `configure_vm`, `set_cdrom`, `attach_disk`, `detach_disk`, `reset_vm` and `delete_vm` are each refused naming the template, with a zero-second `wait_for` answering `timed_out` before each, and the sweep leaves the expired VM for a later sweep, which deletes it; a `.vars` rewritten during the copy fails the capture with "the variables ... changed while they were copied" and leaves no volume, mark or held lock; after `kill -9` of the server the mark stays live while its lock is held, then `start_vm` clears it and `template_delete` removes the `building` template; a raw disk whose guest wrote `QFI\xfb` at its start is refused naming the qcow2 magic; `template-capture` still passes after the script's `run_case` was split | Self-review by the main session: the kill targets only the case's own server, checked by its executable, and the lock holder and the downloaded `.vars` are removed |
 | 21 VMs from a captured template |  |  |  |
 | 22 Snapshots keep variables and TPM state |  |  |  |
 | 23 Snapshot revert with a journal |  |  |  |
