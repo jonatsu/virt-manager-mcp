@@ -137,7 +137,7 @@ flowchart LR
    - a UEFI VM whose `<vm>.vars` volume is not plain variables. The guest writes that file too, and libvirt probes it
      from its header at the next rescan, so the capture refuses it unless libvirt reports it as `raw` with no backing
      store, it is at most 8 MiB, and its first 4 KiB, read through a download stream, carry no image or container
-     signature (qcow2, VMDK, QED, VHD, VHDX, VDI, LUKS, compressed data);
+     signature (qcow2, VMDK, QED, VHD, VHDX, VDI, UML COW, ploop, LUKS, compressed data);
    - a VM with no writable disk or a second one, or a boot disk whose backing chain leaves the disk pool;
    - a boot disk whose format in the VM's definition differs from the format libvirt reports for its volume, and a raw
      boot disk whose first 4 KiB, read through a download stream, begin with the qcow2 magic. A guest writes its own

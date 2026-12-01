@@ -305,8 +305,8 @@ The call refuses, with nothing changed, in these cases:
   the VM's first start, or whose firmware code file no longer has the recorded SHA-256;
 - the VM is a UEFI one whose `<vm>.vars` volume is not plain variables: libvirt reports it as anything but `raw`, shows
   a backing file for it, it holds more than 8 MiB, or its first 4 KiB begin like an image or container (qcow2, VMDK,
-  QED, VHD, VHDX, VDI, LUKS or compressed data). The guest writes that file, and a header with a backing file would make
-  libvirt follow it into a host file or another VM's disk;
+  QED, VHD, VHDX, VDI, UML COW, ploop, LUKS or compressed data). The guest writes that file, and a header with a
+  backing file would make libvirt follow it into a host file or another VM's disk;
 - the VM has no writable disk, or a writable disk besides the boot disk, or a boot disk whose format in its definition
   differs from the format libvirt reports for the volume, or a raw boot disk whose first 4 KiB begin with the qcow2
   magic, because libvirt would read such a disk as a qcow2 that names a backing file of the guest's choosing, or a boot
@@ -338,6 +338,11 @@ refuses and names the template. A mark whose capture lock is free, in a process 
 next call on the VM clears it. A process that cannot see the lock honours a mark for 24 hours. Other libvirt clients
 ignore the mark, and the confirm step catches what they change.
 
+A failed copy deletes the volumes it made and the record, and clears the mark. When the server cannot delete a volume,
+the record stays so that `template_delete` finds the volume, and the error names both. A record that cannot be written
+as `ready` stays with the volumes as an incomplete template, and the error says how to remove them. A copy that hangs
+inside libvirt holds the capture lock until the server ends, and there is no cancel.
+
 #### One template copy at a time
 
 libvirt counts a volume copy as a job of its pool until the copy ends, and refuses a rescan of the pool meanwhile.
@@ -348,11 +353,6 @@ finishes". The copy's own check of its result reads the first bytes of the new v
 template copy runs, a call that has to rescan the pool, such as `create_vm` with a UEFI VM, a TPM or a `disk_image`,
 or `template_delete`, is refused at once with a message that names the template being copied. The first start of a UEFI
 VM records its firmware without a rescan, so it is not held up.
-
-A failed copy deletes the volumes it made and the record, and clears the mark. When the server cannot delete a volume,
-the record stays so that `template_delete` finds the volume, and the error names both. A record that cannot be written
-as `ready` stays with the volumes as an incomplete template, and the error says how to remove them. A copy that hangs
-inside libvirt holds the capture lock until the server ends, and there is no cancel.
 
 ### Delete a template
 

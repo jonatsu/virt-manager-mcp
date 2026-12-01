@@ -98,10 +98,11 @@ struct Foreign {
 /// Signatures of formats a raw check would otherwise accept. QEMU's probes give the image formats: `block/vmdk.c`
 /// (`KDMV`, `COWD` and a `#` descriptor file), `block/qed.h` (`QED_MAGIC`, the bytes `QED\0`), `block/vhdx.c`
 /// (`vhdxfile`), `block/vpc.c` (`conectix`, which a dynamic VHD repeats at offset 0) and `block/vdi.c`
-/// (`VDI_SIGNATURE`, little endian, after the 64-byte text). `crypto/block-luks-priv.h` gives LUKS. The compressed
+/// (`VDI_SIGNATURE`, little endian, after the 64-byte text). libvirt's `src/storage_file/storage_file_probe.c` probes
+/// two more: the UML COW image (`OOOM`), which names a backing file, and ploop (`WithouFreSpacExt`). `crypto/block-luks-priv.h` gives LUKS. The compressed
 /// formats follow RFC 1952 (gzip), RFC 8878 (zstd, magic 0xFD2FB528 little endian), the xz file format specification
 /// and the bzip2 `BZh` stream header.
-const FOREIGN: [Foreign; 12] = [
+const FOREIGN: [Foreign; 14] = [
     Foreign {
         name: "VMDK",
         at: 0,
@@ -142,6 +143,18 @@ const FOREIGN: [Foreign; 12] = [
         name: "VDI",
         at: 64,
         signature: &[0x7f, 0x10, 0xda, 0xbe],
+        compressed: false,
+    },
+    Foreign {
+        name: "UML COW",
+        at: 0,
+        signature: b"OOOM",
+        compressed: false,
+    },
+    Foreign {
+        name: "ploop",
+        at: 0,
+        signature: b"WithouFreSpacExt",
         compressed: false,
     },
     Foreign {
@@ -1217,12 +1230,12 @@ mod tests {
 
     /// Each signature is the one QEMU probes for: `block/vmdk.c` (`KDMV`, `COWD` and a `#` descriptor), `block/qed.h`
     /// (`QED_MAGIC`, bytes `QED\0`), `block/vhdx.c` (`vhdxfile`), `block/vpc.c` (`conectix`, which a dynamic VHD
-    /// repeats at offset 0), `block/vdi.c` (`VDI_SIGNATURE` after the 64-byte text, little endian) and
-    /// `crypto/block-luks-priv.h` (`LUKS\xba\xbe`); gzip is RFC 1952, zstd is RFC 8878, xz is its file format
+    /// repeats at offset 0), `block/vdi.c` (`VDI_SIGNATURE` after the 64-byte text, little endian), libvirt's
+    /// `storage_file_probe.c` (`OOOM` and `WithouFreSpacExt`) and `crypto/block-luks-priv.h` (`LUKS\xba\xbe`); gzip is RFC 1952, zstd is RFC 8878, xz is its file format
     /// specification and bzip2 starts with `BZh`.
     #[test]
     fn a_signature_of_another_format_is_refused_by_name() {
-        let table: [(&str, usize, &[u8]); 12] = [
+        let table: [(&str, usize, &[u8]); 14] = [
             ("VMDK", 0, b"KDMV"),
             ("VMDK", 0, b"COWD"),
             ("VMDK", 0, b"# Disk DescriptorFile\nversion=1\n"),
@@ -1230,6 +1243,8 @@ mod tests {
             ("VHDX", 0, b"vhdxfile"),
             ("VHD", 0, b"conectix"),
             ("VDI", 64, &[0x7f, 0x10, 0xda, 0xbe]),
+            ("UML COW", 0, b"OOOM"),
+            ("ploop", 0, b"WithouFreSpacExt"),
             ("LUKS", 0, b"LUKS\xba\xbe"),
             ("gzip", 0, &[0x1f, 0x8b, 0x08]),
             ("zstd", 0, &[0x28, 0xb5, 0x2f, 0xfd]),
