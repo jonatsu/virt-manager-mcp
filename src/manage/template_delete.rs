@@ -146,6 +146,14 @@ fn read_record(pool: &dyn DeletePool, meta: &str) -> std::result::Result<Record,
     read().or_else(|_| read()).map_err(|e| format!("{e:#}"))
 }
 
+/// The refusal for a template whose import is under way.
+fn import_running_error(name: &str) -> anyhow::Error {
+    anyhow!(
+        "template '{name}' is being imported by a transfer that still runs; wait for it with wait_for and only a \
+         transfer_done condition, then delete it"
+    )
+}
+
 /// Refuses a template whose record is not `ready` while an import or a capture may still be building it.
 fn check_not_building(
     name: &str,
@@ -153,10 +161,7 @@ fn check_not_building(
     probe: &impl LockProbe,
 ) -> Result<()> {
     if import_running(name) {
-        bail!(
-            "template '{name}' is being imported by a transfer that still runs; wait for it with wait_for and only a \
-             transfer_done condition, then delete it"
-        );
+        return Err(import_running_error(name));
     }
     // A name that cannot make a lock path cannot have a capture of this account behind it.
     if let Some(path) = probe.lock_path(name) {
@@ -466,6 +471,10 @@ pub fn delete_template(
     }
     check_name(config, name)?;
     let _lock = lock_for_create(hv)?;
+    // A template that is being copied is named as such, before a rescan that its own copy keeps the pool from doing.
+    if import_under_way(&hv.image_reservations, import_running, name) {
+        return Err(import_running_error(name));
+    }
     // The rescan waits for a busy pool, so it comes before the connection is taken.
     hv.refresh_disk_pool().map_err(|failed| {
         anyhow!(
