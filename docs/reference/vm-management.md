@@ -224,13 +224,13 @@ It needs `manage.create` and `manage.agent_templates`, and read-only mode hides 
   and the call that makes it may override them.
 
 The call checks the request and the image first. Under the management lock it then checks the name, the caps and the
-free space, and writes the template's record in state `building`, which claims the name. The copy runs in the
-background on its own libvirt connection, sparse as a `disk_image` copy is, and ends with the same check of the volume
-in libvirt. Only then does the record say `ready`. Until then `list_templates` lists the template under `incomplete`
-with the reason that the record says `building`. The call waits up to `limits.max_wait_secs`. It replies with the
-template when the copy finishes in time, and otherwise with a transfer ID. `wait_for` with a lone `transfer_done`
-condition reports how the copy ended, and its `vm` may name the template or be left out. The ID is also the template's
-ID in `list_templates`.
+free space, and writes the template's record in state `building`, which claims the name. The copy runs in the background
+on its own libvirt connection, sparse as a `disk_image` copy is, and ends with the same check of the new volume's first
+bytes. Only then does the record say `ready`. Until then `list_templates` lists the template under `incomplete` with the
+reason that the record says `building`. The call waits up to `limits.max_wait_secs`. It replies with the template when
+the copy finishes in time, and otherwise with a transfer ID. `wait_for` with a lone `transfer_done` condition reports
+how the copy ended, and its `vm` may name the template or be left out. The ID is also the template's ID in
+`list_templates`.
 
 Two caps limit the templates in the pool, and both count every template there, finished or not:
 
@@ -249,7 +249,8 @@ would pass the free space with the reservations running is refused, naming the f
 error and deletes the volume when it sends more data than that reservation, which happens when the file grows or
 fills in after the check, or sits on a filesystem that compresses and so reports less data than it holds. The first
 MiB of a qcow2 image goes as data whatever it holds, and the reservation includes it. A call that finds every
-transfer slot taken deletes its record again and is refused.
+transfer slot taken deletes its record again and is refused. Only one template copy, an import or a capture, runs at
+a time (see [one template copy at a time](#one-template-copy-at-a-time)).
 
 A failed copy deletes the volume and the record. When the server cannot delete one, the error names the volume and the
 command that removes it: `template_delete` where `manage.delete` is on, and otherwise the `virsh vol-delete` command.
@@ -327,10 +328,24 @@ the lock is let go. The call waits up to `limits.max_wait_secs` and replies with
 that `wait_for`'s `transfer_done` reports; the ID is also the template's ID in `list_templates`. A capture takes one of
 `limits.max_transfers`, and a call that finds none free undoes the mark and the record before it refuses.
 
+The `bytes` that `wait_for` reports for a running capture stay 0 until the disk copy ends, because libvirt reports no
+progress of a volume copy.
+
 While the mark is live, every call that changes the VM, including `start_vm` and `stop_vm`, and the expiry sweep,
 refuses and names the template. A mark whose capture lock is free, in a process of the same account, is stale, and the
 next call on the VM clears it. A process that cannot see the lock honours a mark for 24 hours. Other libvirt clients
 ignore the mark, and the confirm step catches what they change.
+
+#### One template copy at a time
+
+libvirt counts a volume copy as a job of its pool until the copy ends, and refuses a rescan of the pool meanwhile.
+Every import and capture, every `create_vm` that checks the pool for leftovers, and the check of a finished copy would
+otherwise fail or wait while a template copy runs. So one template copy, an import or a capture, runs at a time, and a
+second `template_create` is refused at once with "another import or capture is copying a template; try again when it
+finishes". The copy's own check of its result reads the first bytes of the new volume and needs no rescan. While a
+template copy runs, a call that has to rescan the pool, such as `create_vm` with a UEFI VM, a TPM or a `disk_image`,
+or `template_delete`, is refused at once with a message that names the template being copied. The first start of a UEFI
+VM records its firmware without a rescan, so it is not held up.
 
 A failed copy deletes the volumes it made and the record, and clears the mark. When the server cannot delete a volume,
 the record stays so that `template_delete` finds the volume, and the error names both. A record that cannot be written

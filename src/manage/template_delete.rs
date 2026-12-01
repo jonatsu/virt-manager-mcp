@@ -466,14 +466,15 @@ pub fn delete_template(
     }
     check_name(config, name)?;
     let _lock = lock_for_create(hv)?;
+    // The rescan waits for a busy pool, so it comes before the connection is taken.
+    hv.refresh_disk_pool().map_err(|failed| {
+        anyhow!(
+            "cannot refresh storage pool '{}': {failed}",
+            config.manage.disk_pool
+        )
+    })?;
     hv.with_conn(|conn| {
         let pool = disk_pool(conn, &config.manage)?;
-        hypervisor::refresh_pool(&pool).map_err(|message| {
-            anyhow!(
-                "cannot refresh storage pool '{}': {message}",
-                config.manage.disk_pool
-            )
-        })?;
         let backend = LibvirtDelete {
             conn,
             pool: &pool,

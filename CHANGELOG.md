@@ -28,7 +28,7 @@ Notable changes for people who run the server and for the agents that use it, ne
   replies with the template; a longer one replies with a transfer ID that `wait_for`'s `transfer_done` reports. Hardware
   the record cannot hold, such as a host device, is left out and named in the reply. `list_templates` shows the template
   as `captured`, with the transfer ID as its ID. A copy that takes more space than its share of the checked estimate
-  fails the capture, which deletes it.
+  fails the capture, which deletes it. The `bytes` of a running capture stay 0 until its disk copy ends.
 
 - `template_delete` deletes an agent-made template: its disk, its firmware variables and, last, its record. It is shown
   while `manage.agent_templates` and `manage.delete` are on. Any agent may delete any agent-made template, a half-built
@@ -41,6 +41,12 @@ Notable changes for people who run the server and for the agents that use it, ne
   import or capture that would pass either is refused with the numbers. An import or a capture counts toward neither
   `manage.max_vms` nor `limits.max_disk_image_gib`, and it shares the pool's free space with `create_vm` copies of
   `disk_image`.
+
+- One template copy, an import or a capture, runs at a time, because libvirt refuses to rescan a pool while a volume is
+  being copied into it. A second `template_create` is refused with "another import or capture is copying a template".
+  While a template copy runs, a call that must rescan the disk pool, such as `create_vm` with a UEFI VM, a TPM or a
+  `disk_image`, or `template_delete`, is refused at once with a message that names the template. The first start of a
+  UEFI VM still records its firmware.
 
 ### Changed
 

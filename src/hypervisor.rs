@@ -287,23 +287,81 @@ pub(crate) fn resolve_existing(path: &std::path::Path) -> PathBuf {
     }
 }
 
-/// How often `refresh_pool` tries, and how long it waits between tries: up to about 10 s in all.
+/// How often a rescan of a pool tries, and how long it waits between tries: up to about 10 s in all.
 const REFRESH_TRIES: u32 = 50;
 const REFRESH_PAUSE: Duration = Duration::from_millis(200);
 
-/// Rescans `pool`. libvirt refuses a rescan with "pool has asynchronous jobs running" while another volume create is
-/// running on the pool, such as one of a parallel `create_vm`, so that refusal alone is tried again after a short
-/// pause. The error is libvirt's message, and any other error ends the attempts.
-///
-/// # Errors
-///
-/// Fails with libvirt's message when the rescan fails for any other reason, or is still refused after the last try.
-pub(crate) fn refresh_pool(pool: &StoragePool) -> std::result::Result<(), String> {
-    retry_while_busy(REFRESH_TRIES, REFRESH_PAUSE, || {
-        pool.refresh(0)
-            .map(drop)
-            .map_err(|e| e.message().to_string())
-    })
+/// Why a rescan of a pool failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefreshFailed {
+    /// What the caller reports: libvirt's message, or the one that names the template copy that holds the pool.
+    pub message: String,
+    /// Whether the pool was busy with a volume copy, as opposed to any other failure. A caller that can do without
+    /// the rescan may go on after a busy pool and must not after another failure.
+    pub busy: bool,
+}
+
+impl std::fmt::Display for RefreshFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RefreshFailed {}
+
+impl Hypervisor {
+    /// Rescans `pool`, which the caller found on a connection it holds. libvirt refuses a rescan with "pool has
+    /// asynchronous jobs running" while a volume is being copied into the pool, so that refusal alone is tried again
+    /// after a short pause, up to about 10 s, unless an import or a capture of this server is copying a template: such
+    /// a copy takes minutes, and the refusal names it at once.
+    ///
+    /// The pause is spent while the caller's connection stays in use. A caller that holds none of its own should
+    /// call `refresh_disk_pool`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with libvirt's message when the rescan fails for any other reason, and when the pool is still busy.
+    pub(crate) fn refresh_pool(
+        &self,
+        pool: &StoragePool,
+    ) -> std::result::Result<(), RefreshFailed> {
+        retry_while_busy(
+            REFRESH_TRIES,
+            REFRESH_PAUSE,
+            || self.image_reservations.template_in_flight(),
+            || {
+                pool.refresh(0)
+                    .map(drop)
+                    .map_err(|e| e.message().to_string())
+            },
+        )
+    }
+
+    /// Rescans `manage.disk_pool`, as `refresh_pool` does, but takes the shared connection for each try only, so that
+    /// the pause between tries holds no connection.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `manage.disk_pool` is not set or not found, and as `refresh_pool` does.
+    pub(crate) fn refresh_disk_pool(&self) -> std::result::Result<(), RefreshFailed> {
+        let name = &self.config.manage.disk_pool;
+        retry_while_busy(
+            REFRESH_TRIES,
+            REFRESH_PAUSE,
+            || self.image_reservations.template_in_flight(),
+            || {
+                self.with_conn(|conn| {
+                    let pool = StoragePool::lookup_by_name(conn, name)
+                        .map_err(|e| anyhow!("storage pool '{name}': {}", e.message()))?;
+                    Ok(pool
+                        .refresh(0)
+                        .map(drop)
+                        .map_err(|e| e.message().to_string()))
+                })
+                .unwrap_or_else(|e| Err(format!("{e:#}")))
+            },
+        )
+    }
 }
 
 /// Whether libvirt's message says the pool is busy with another job.
@@ -311,20 +369,47 @@ fn pool_is_busy(message: &str) -> bool {
     message.contains("has asynchronous jobs running")
 }
 
-/// Runs `op` up to `tries` times, `pause` apart, for as long as it fails because the pool is busy.
+/// The refusal for a rescan while the template `name` is being copied into the pool.
+fn copy_message(name: &str) -> String {
+    format!(
+        "the pool is busy with the copy of template '{name}', which an import or a capture is making, and libvirt \
+         refuses a rescan until it ends; try again when it finishes"
+    )
+}
+
+/// Runs `op` up to `tries` times, `pause` apart, for as long as it fails because the pool is busy. When `copying` names
+/// a template copy in flight, a busy pool ends the attempts at once with `copy_message`.
 fn retry_while_busy(
     tries: u32,
     pause: Duration,
+    copying: impl Fn() -> Option<String>,
     mut op: impl FnMut() -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), RefreshFailed> {
     let mut attempt = 1;
     loop {
         match op() {
-            Err(message) if pool_is_busy(&message) && attempt < tries => {
-                attempt += 1;
-                std::thread::sleep(pause);
+            Ok(()) => return Ok(()),
+            Err(message) if pool_is_busy(&message) => {
+                let message = match copying() {
+                    Some(name) => copy_message(&name),
+                    None if attempt < tries => {
+                        attempt += 1;
+                        std::thread::sleep(pause);
+                        continue;
+                    }
+                    None => message,
+                };
+                return Err(RefreshFailed {
+                    message,
+                    busy: true,
+                });
             }
-            outcome => return outcome,
+            Err(message) => {
+                return Err(RefreshFailed {
+                    message,
+                    busy: false,
+                });
+            }
         }
     }
 }
@@ -383,33 +468,95 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    const BUSY: &str = "internal error: pool 'agent-vms' has asynchronous jobs running";
+
+    fn failed(message: &str, busy: bool) -> RefreshFailed {
+        RefreshFailed {
+            message: message.to_string(),
+            busy,
+        }
+    }
+
     #[test]
     fn a_busy_pool_is_tried_again_and_any_other_error_is_not() {
-        let busy = "internal error: pool 'agent-vms' has asynchronous jobs running";
         let mut calls = 0;
-        let outcome = retry_while_busy(5, Duration::ZERO, || {
-            calls += 1;
-            if calls < 3 {
-                Err(busy.to_string())
-            } else {
-                Ok(())
-            }
-        });
+        let outcome = retry_while_busy(
+            5,
+            Duration::ZERO,
+            || None,
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(BUSY.to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
         assert_eq!((outcome, calls), (Ok(()), 3));
         // Another error ends the attempts at once, and its message is the result.
         let mut calls = 0;
-        let outcome = retry_while_busy(5, Duration::ZERO, || {
-            calls += 1;
-            Err("pool is not active".to_string())
-        });
-        assert_eq!((outcome, calls), (Err("pool is not active".to_string()), 1));
+        let outcome = retry_while_busy(
+            5,
+            Duration::ZERO,
+            || None,
+            || {
+                calls += 1;
+                Err("pool is not active".to_string())
+            },
+        );
+        assert_eq!(
+            (outcome, calls),
+            (Err(failed("pool is not active", false)), 1)
+        );
         // A pool that stays busy fails after the last try with libvirt's message.
         let mut calls = 0;
-        let outcome = retry_while_busy(5, Duration::ZERO, || {
-            calls += 1;
-            Err(busy.to_string())
-        });
-        assert_eq!((outcome, calls), (Err(busy.to_string()), 5));
-        assert!(pool_is_busy(busy) && !pool_is_busy("no such pool"));
+        let outcome = retry_while_busy(
+            5,
+            Duration::ZERO,
+            || None,
+            || {
+                calls += 1;
+                Err(BUSY.to_string())
+            },
+        );
+        assert_eq!((outcome, calls), (Err(failed(BUSY, true)), 5));
+        assert!(pool_is_busy(BUSY) && !pool_is_busy("no such pool"));
+    }
+
+    #[test]
+    fn a_busy_pool_fails_at_once_and_names_the_template_copy_that_holds_it() {
+        let mut calls = 0;
+        let outcome = retry_while_busy(
+            50,
+            Duration::ZERO,
+            || Some("t-big".to_string()),
+            || {
+                calls += 1;
+                Err(BUSY.to_string())
+            },
+        );
+        let failure = outcome.unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(failure.busy);
+        assert!(
+            failure.message.contains("template 't-big'") && failure.message.contains("try again"),
+            "{}",
+            failure.message
+        );
+        // A copy in flight changes nothing for a rescan that works, or that fails for another reason.
+        assert_eq!(
+            retry_while_busy(50, Duration::ZERO, || Some("t-big".into()), || Ok(())),
+            Ok(())
+        );
+        assert_eq!(
+            retry_while_busy(
+                50,
+                Duration::ZERO,
+                || Some("t-big".into()),
+                || Err("pool is not active".into())
+            ),
+            Err(failed("pool is not active", false))
+        );
     }
 }

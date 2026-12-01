@@ -358,73 +358,72 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
         VmState::ShutOff
     };
     let m = &hv.config.manage;
-    let (pool_facts, boot, boot_volume, stamps, vars_file, libvirt_version) =
-        hv.with_conn(|conn| {
-            let pool_facts = manage::import::read_pool(hv, conn)?;
-            let pool = manage::disk_pool(conn, m)?;
-            let pool_dir = manage::pool_dir(&pool)?;
-            let vars = volnames::vars_name(&vm);
-            let vars_vol = StorageVol::lookup_by_name(&pool, &vars).ok();
-            let vars_xml = vars_vol.as_ref().map(|v| v.get_xml_desc(0)).transpose()?;
-            let vars_stamp = vars_xml.as_deref().map(volume_mtime).transpose()?.flatten();
-            // Only a UEFI VM's variables are copied, so only they are read, and only after the pool was rescanned
-            // above: the rescan is what makes libvirt probe the file's header.
-            let vars_file = match (&vars_vol, &vars_xml, definition.uefi) {
-                (Some(vol), Some(xml), true) => Some(VarsFile {
-                    format: manage::volume_format(xml)?,
-                    backing: backing_path(xml)?,
-                    capacity: vol.get_info()?.capacity,
-                    head: image::download_head(conn, vol, VARS_HEAD_LEN)
-                        .with_context(|| format!("reading the start of '{vars}'"))?,
-                }),
-                _ => None,
-            };
-            let mut boot = None;
-            let mut boot_volume = None;
-            let mut disk_stamp = None;
-            if let Some(def) = definition.boot_disk() {
-                let volume = boot_volume_name(&def.source, &m.disk_pool, pool_dir.as_deref())?;
-                let vol = StorageVol::lookup_by_name(&pool, &volume).map_err(|e| {
-                    anyhow!(
-                        "cannot find the boot disk's volume '{volume}': {}",
-                        e.message()
-                    )
-                })?;
-                let vol_xml = vol.get_xml_desc(0)?;
-                let capacity = vol.get_info()?.capacity;
-                let qcow2_magic = def.driver == "raw"
-                    && image::download_head(conn, &vol, HEAD_LEN)
-                        .context("reading the start of the boot disk")?
-                        .starts_with(&QCOW2_MAGIC);
-                disk_stamp = volume_mtime(&vol_xml)?;
-                boot = Some(BootDisk {
-                    target: def.target.clone(),
-                    definition_format: def.driver.clone(),
-                    volume_format: manage::volume_format(&vol_xml)?,
-                    qcow2_magic,
-                    capacity,
-                    allocated: chain_allocation(
-                        &pool,
-                        &m.disk_pool,
-                        pool_dir.as_deref(),
-                        &vol,
-                        &vol_xml,
-                    )?,
-                });
-                boot_volume = Some(volume);
-            }
-            Ok((
-                pool_facts,
-                boot,
-                boot_volume,
-                Stamps {
-                    disk: disk_stamp,
-                    vars: vars_stamp,
-                },
-                vars_file,
-                conn.get_lib_version()?,
-            ))
-        })?;
+    // The rescan waits for a busy pool, so it comes before the connection is taken.
+    let pool_facts = manage::import::rescan_and_read_pool(hv)?;
+    let (boot, boot_volume, stamps, vars_file, libvirt_version) = hv.with_conn(|conn| {
+        let pool = manage::disk_pool(conn, m)?;
+        let pool_dir = manage::pool_dir(&pool)?;
+        let vars = volnames::vars_name(&vm);
+        let vars_vol = StorageVol::lookup_by_name(&pool, &vars).ok();
+        let vars_xml = vars_vol.as_ref().map(|v| v.get_xml_desc(0)).transpose()?;
+        let vars_stamp = vars_xml.as_deref().map(volume_mtime).transpose()?.flatten();
+        // Only a UEFI VM's variables are copied, so only they are read, and only after the pool was rescanned
+        // above: the rescan is what makes libvirt probe the file's header.
+        let vars_file = match (&vars_vol, &vars_xml, definition.uefi) {
+            (Some(vol), Some(xml), true) => Some(VarsFile {
+                format: manage::volume_format(xml)?,
+                backing: backing_path(xml)?,
+                capacity: vol.get_info()?.capacity,
+                head: image::download_head(conn, vol, VARS_HEAD_LEN)
+                    .with_context(|| format!("reading the start of '{vars}'"))?,
+            }),
+            _ => None,
+        };
+        let mut boot = None;
+        let mut boot_volume = None;
+        let mut disk_stamp = None;
+        if let Some(def) = definition.boot_disk() {
+            let volume = boot_volume_name(&def.source, &m.disk_pool, pool_dir.as_deref())?;
+            let vol = StorageVol::lookup_by_name(&pool, &volume).map_err(|e| {
+                anyhow!(
+                    "cannot find the boot disk's volume '{volume}': {}",
+                    e.message()
+                )
+            })?;
+            let vol_xml = vol.get_xml_desc(0)?;
+            let capacity = vol.get_info()?.capacity;
+            let qcow2_magic = def.driver == "raw"
+                && image::download_head(conn, &vol, HEAD_LEN)
+                    .context("reading the start of the boot disk")?
+                    .starts_with(&QCOW2_MAGIC);
+            disk_stamp = volume_mtime(&vol_xml)?;
+            boot = Some(BootDisk {
+                target: def.target.clone(),
+                definition_format: def.driver.clone(),
+                volume_format: manage::volume_format(&vol_xml)?,
+                qcow2_magic,
+                capacity,
+                allocated: chain_allocation(
+                    &pool,
+                    &m.disk_pool,
+                    pool_dir.as_deref(),
+                    &vol,
+                    &vol_xml,
+                )?,
+            });
+            boot_volume = Some(volume);
+        }
+        Ok((
+            boot,
+            boot_volume,
+            Stamps {
+                disk: disk_stamp,
+                vars: vars_stamp,
+            },
+            vars_file,
+            conn.get_lib_version()?,
+        ))
+    })?;
     let code_sha256 = owner
         .as_ref()
         .and_then(|o| o.firmware_code.as_deref())

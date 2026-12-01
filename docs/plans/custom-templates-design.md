@@ -195,8 +195,10 @@ a `transfer_done` condition no longer needs `vm`.
   `VIR_STORAGE_VOL_UPLOAD_SPARSE_STREAM`, a trailing hole included, so the volume is sparse whatever the source was.
   `virt` 0.4.3 has no wrapper for it, so the call goes through `virt-sys` 0.3.1. The stream is aborted on every error
   path.
-- After the upload, the server reads the volume's libvirt XML and deletes the volume when it shows a `<backingStore>` or
-  a format other than the declared one.
+- After the upload, the server downloads the first 64 KiB of the new volume and deletes the volume when they are not an
+  image of the declared format with no backing file, judged as the source was. It reads the file, not libvirt's record
+  of it, which goes stale after a copy and cannot be rescanned while a template copy runs. Only one template copy, an
+  import or a capture, runs at a time, because libvirt refuses to rescan a pool that has a volume copy running.
 - An imported template has no variables. Its VMs start from the firmware's stock variables, and each VM may choose
   firmware and Secure Boot mode.
 

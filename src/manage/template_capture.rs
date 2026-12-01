@@ -498,6 +498,8 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
         // A VM without an owner element: no lock or mark may be taken for it, and nothing about it is read.
         return Err(capture::not_owned(&request.vm));
     };
+    // Refused before anything is taken, while another import or capture copies: the rescan after it would fail anyway.
+    hv.image_reservations.check_no_template_copy()?;
     let lock_path = HostProbe
         .lock_path(&request.name)
         .ok_or_else(|| anyhow!("cannot place the capture lock file for '{}': HOME is not an absolute path or the name is no file name", request.name))?;
@@ -693,15 +695,16 @@ impl CaptureIo for LibvirtCapture<'_> {
             .get_info()
             .map(|info| info.allocation)
             .map_err(|e| anyhow!("cannot read the size of the copy '{name}': {}", e.message()));
+        // The check reads the copy's own first bytes, not libvirt's record of it, which goes stale after a copy and
+        // cannot be refreshed while another copy runs (`image::verify_volume`).
+        let verified = image::verify_volume(conn, &copy, Format::Qcow2)
+            .with_context(|| format!("the copy '{name}' is not a standalone qcow2 volume"));
         self.made.push((name.clone(), copy));
+        verified?;
         let allocation = allocation?;
         if let Some(bytes) = self.bytes {
             bytes.store(allocation, Ordering::Relaxed);
         }
-        // libvirt keeps listing a backing file that a clone no longer has until the pool is scanned, so the check
-        // rescans first.
-        image::verify_volume(&pool, &name, Format::Qcow2)
-            .with_context(|| format!("the copy '{name}' is not a standalone qcow2 volume"))?;
         Ok(allocation)
     }
 
@@ -728,11 +731,12 @@ impl CaptureIo for LibvirtCapture<'_> {
         let info = copy
             .get_info()
             .map_err(|e| anyhow!("cannot read the size of the copy '{name}': {}", e.message()));
+        let verified = image::verify_volume(conn, &copy, Format::Raw)
+            .with_context(|| format!("the copy '{name}' is not a raw variables volume"));
         self.made.push((name.clone(), copy));
         let info = info?;
         capture::check_vars_capacity(&name, info.capacity)?;
-        image::verify_volume(&pool, &name, Format::Raw)
-            .with_context(|| format!("the copy '{name}' is not a raw variables volume"))?;
+        verified?;
         Ok(info.allocation)
     }
 
@@ -1395,15 +1399,25 @@ mod tests {
             3 << 30,
             "the VM copy does not count toward the template cap"
         );
-        // 5 + 3 + 3 passes the 10 GiB free: another capture is refused, against the VM copy as well.
+        // Another capture is refused while this one copies, whatever the free space.
         let err = reserve(&reservations, "t-more", &plan, free).unwrap_err();
         assert!(
-            format!("{err:#}").contains("another image copy is running"),
+            format!("{err:#}").contains("another import or capture is copying a template"),
             "{err:#}"
         );
         drop(first);
         assert!(!reservations.holds_template("t-new"));
         assert_eq!(reservations.template_bytes(), 0);
+        // The VM copy still holds 5 of the 10 GiB, so a capture of 6 does not fit beside it.
+        let big = Plan {
+            space: 6 << 30,
+            ..plan.clone()
+        };
+        let err = reserve(&reservations, "t-big", &big, free).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another image copy is running"),
+            "{err:#}"
+        );
         reserve(&reservations, "t-more", &plan, free).unwrap();
         drop(vm_copy);
     }

@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{Mode, OFlags};
 use virt::connect::Connect;
-use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 use virt::stream::Stream;
 
@@ -624,48 +623,47 @@ fn send_hole(stream: &Stream, len: u64) -> Result<()> {
     Ok(())
 }
 
-/// A storage pool's volumes as `verify_volume` reads them, apart so that a test can stand in for the pool.
-pub trait VolumeXml {
-    /// Rescans the pool, so that its records match the files.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the pool refuses the scan.
-    fn refresh(&self) -> Result<()>;
-    /// Looks the volume `name` up and returns its XML.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the volume is missing or its XML cannot be read.
-    fn volume_xml(&self, name: &str) -> Result<String>;
-}
-
-impl VolumeXml for StoragePool {
-    fn refresh(&self) -> Result<()> {
-        crate::hypervisor::refresh_pool(self)
-            .map_err(|message| anyhow!("refreshing the storage pool: {message}"))
-    }
-
-    fn volume_xml(&self, name: &str) -> Result<String> {
-        StorageVol::lookup_by_name(self, name)
-            .and_then(|vol| vol.get_xml_desc(0))
-            .map_err(|e| anyhow!("reading the uploaded volume: {}", e.message()))
-    }
-}
-
-/// Reads the XML of the uploaded volume `name` in `pool` and refuses it when it shows a backing file or a format other
-/// than `expected`.
+/// Refuses the start `head` of a volume that is not an image of the `expected` format, or names a backing file.
 ///
-/// libvirt keeps a volume's record until the pool is rescanned, and `vol-dumpxml` can show a backing file that the file
-/// no longer has (`docs/research/2026-11-24-custom-templates-build-probes.md`, probe 4), so this rescans the pool and
-/// looks the volume up again before it reads the XML. The caller deletes the volume when this fails.
+/// `head` is the start of the volume as it lies in the file now, `capacity` the volume's capacity in bytes. It is
+/// judged as `check_head` judges an image to import: a volume of `expected` raw must not start like a qcow2 image or any
+/// other image or container format, so libvirt would not probe it as one, and a volume of `expected` qcow2 must be a
+/// version 2 or 3 image with no backing file, no external data file and no encryption. The file's length is not
+/// checked, because `capacity` stands in for it.
 ///
 /// # Errors
 ///
-/// Fails when the rescan or the read fails, and when the XML shows a backing file or another format.
-pub fn verify_volume(pool: &impl VolumeXml, name: &str, expected: Format) -> Result<()> {
-    pool.refresh()?;
-    check_volume_xml(&pool.volume_xml(name)?, expected)
+/// Fails on each of those refusals, and when the head shows another format than `expected`.
+pub fn verify_head(head: &[u8], capacity: u64, expected: Format) -> Result<()> {
+    let checked = check_head(head, expected == Format::Raw, capacity)?;
+    if checked.format != expected {
+        bail!(
+            "the volume starts like a {} image, not a {} one",
+            checked.format.as_str(),
+            expected.as_str()
+        );
+    }
+    Ok(())
+}
+
+/// Checks the volume `vol` that was just written: its first bytes, read through a download stream, must be an image of
+/// the `expected` format with no backing file (`verify_head`).
+///
+/// libvirt's record of a volume goes stale after a copy (`vol-dumpxml` can show a backing file that the file no longer
+/// has, `docs/research/2026-11-24-custom-templates-build-probes.md`, probe 4), and a rescan that would refresh it is
+/// refused while another volume is being copied into the pool. A download reads the file itself and needs neither. The
+/// caller deletes the volume when this fails.
+///
+/// # Errors
+///
+/// Fails when the volume cannot be read, and on each refusal of `verify_head`.
+pub fn verify_volume(conn: &Connect, vol: &StorageVol, expected: Format) -> Result<()> {
+    let capacity = vol
+        .get_info()
+        .map_err(|e| anyhow!("reading the size of the new volume: {}", e.message()))?
+        .capacity;
+    let head = download_head(conn, vol, HEAD_LEN as u64).context("reading the new volume")?;
+    verify_head(&head, capacity, expected)
 }
 
 /// Refuses an image whose virtual size is above `max_disk_gib`, whose data is above `max_image_gib` or does not fit
@@ -767,6 +765,16 @@ impl ReservationState {
             .fold(0u64, |sum, held| sum.saturating_add(held.budget))
     }
 
+    /// Refuses while a template copy is in flight. libvirt counts a volume copy as an asynchronous job of the pool for
+    /// as long as it runs and refuses a rescan of the pool meanwhile, which every import, capture, create and first
+    /// start of a UEFI VM relies on, so one template copy runs at a time.
+    fn check_no_template_copy(&self) -> Result<()> {
+        if self.held.iter().any(|held| held.template.is_some()) {
+            bail!("another import or capture is copying a template; try again when it finishes");
+        }
+        Ok(())
+    }
+
     /// Adds a reservation of `budget` bytes, refusing it when the budgets in flight and its own pass `free`.
     fn add(&mut self, budget: u64, free: u64, kind: Kind) -> Result<u64> {
         let reserved = self.reserved();
@@ -826,15 +834,18 @@ impl Reservations {
 
     /// Reserves `budget` bytes of the `free` bytes for a copy that is no VM, such as the import or the capture of a
     /// template, and holds the reservation until the guard drops. It takes no VM slot. The reservation also holds the
-    /// template's `name`, which `holds_template` reports until the guard drops.
+    /// template's `name`, which `holds_template` reports until the guard drops. Only one template reservation exists
+    /// at a time.
     ///
     /// # Errors
     ///
-    /// Fails when the reservations in flight and `budget` together pass `free`.
+    /// Fails when another import or capture holds a template reservation, and when the reservations in flight and
+    /// `budget` together pass `free`.
     pub fn reserve_template(&self, name: &str, budget: u64, free: u64) -> Result<ImageReservation> {
-        let id = self
-            .lock()
-            .add(budget, free, Kind::Template(name.to_string()))?;
+        let mut state = self.lock();
+        state.check_no_template_copy()?;
+        let id = state.add(budget, free, Kind::Template(name.to_string()))?;
+        drop(state);
         Ok(self.guard(id))
     }
 
@@ -853,6 +864,24 @@ impl Reservations {
             .iter()
             .filter(|held| held.template.is_some())
             .fold(0u64, |sum, held| sum.saturating_add(held.budget))
+    }
+
+    /// Refuses while an import or a capture is copying a template, so that the caller stops before it reads the pool.
+    /// `reserve_template` makes the same check again under the lock that reserves.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a template reservation is in flight.
+    pub fn check_no_template_copy(&self) -> Result<()> {
+        self.lock().check_no_template_copy()
+    }
+
+    /// The name of the template that an import or a capture in flight is copying, `None` when none is.
+    pub fn template_in_flight(&self) -> Option<String> {
+        self.lock()
+            .held
+            .iter()
+            .find_map(|held| held.template.clone())
     }
 
     /// Whether an import or a capture of template `name` is in flight.
@@ -886,40 +915,6 @@ impl Drop for ImageReservation {
 /// `bytes` in GiB, to two decimals.
 pub fn gib_text(bytes: u64) -> String {
     format!("{:.2}", bytes as f64 / (1u64 << 30) as f64)
-}
-
-/// The first child element of `node` named `tag`.
-fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, tag: &str) -> Option<roxmltree::Node<'a, 'i>> {
-    node.children().find(|n| n.has_tag_name(tag))
-}
-
-/// Refuses a volume whose libvirt XML names a backing file or a format other than `expected`.
-///
-/// # Errors
-///
-/// Fails on each of those, and on XML that does not parse.
-pub fn check_volume_xml(xml: &str, expected: Format) -> Result<()> {
-    let doc = roxmltree::Document::parse(xml).context("parsing the volume XML")?;
-    let root = doc.root_element();
-    let backing = child(root, "backingStore")
-        .and_then(|b| child(b, "path"))
-        .and_then(|p| p.text())
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-    if let Some(path) = backing {
-        bail!("libvirt shows a backing file, {path}, for the uploaded volume");
-    }
-    let format = child(root, "target")
-        .and_then(|t| child(t, "format"))
-        .and_then(|f| f.attribute("type"))
-        .context("the volume XML names no format")?;
-    if format != expected.as_str() {
-        bail!(
-            "libvirt reads the uploaded volume as {format}, not {}",
-            expected.as_str()
-        );
-    }
-    Ok(())
 }
 
 /// Free bytes an unprivileged user can still write on the filesystem that holds `dir`.
@@ -2243,24 +2238,33 @@ mod tests {
             .reserve(1, FREE, |n| bail!("{n} VMs are the limit"))
             .unwrap_err();
         assert!(err.to_string().contains("1 VMs are the limit"), "{err:#}");
-        // The space is shared: 6 and 3 GiB are held, so another 2 GiB does not fit, whoever asks.
-        for refused in [
-            reservations
-                .reserve_template("t-x", 2 * GIB, FREE)
-                .unwrap_err(),
-            reservations.reserve(2 * GIB, FREE, |_| Ok(())).unwrap_err(),
-        ] {
-            let msg = format!("{refused:#}");
-            assert!(
-                msg.contains("another image copy") && msg.contains("9.00") && msg.contains("2.00"),
-                "{msg}"
-            );
-        }
+        // The space is shared: 6 and 3 GiB are held, so another 2 GiB of a VM copy does not fit.
+        let msg = format!(
+            "{:#}",
+            reservations.reserve(2 * GIB, FREE, |_| Ok(())).unwrap_err()
+        );
+        assert!(
+            msg.contains("another image copy") && msg.contains("9.00") && msg.contains("2.00"),
+            "{msg}"
+        );
         assert_eq!(reservations.in_flight(), 2);
-        // A space reservation made while VM copies run is refused the same way, and fits when it is exact.
-        let exact = reservations.reserve_template("t-x", GIB, FREE).unwrap();
+        // A VM copy of exactly the rest fits beside the import.
+        let exact = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
         drop((import, copy, exact));
         assert_eq!(reservations.in_flight(), 0);
+        // The space is shared the other way too: a template copy that does not fit beside a VM copy is refused.
+        let copy = reservations.reserve(9 * GIB, FREE, |_| Ok(())).unwrap();
+        let msg = format!(
+            "{:#}",
+            reservations
+                .reserve_template("t-x", 2 * GIB, FREE)
+                .unwrap_err()
+        );
+        assert!(
+            msg.contains("another image copy") && msg.contains("9.00"),
+            "{msg}"
+        );
+        drop(copy);
     }
 
     #[test]
@@ -2268,11 +2272,12 @@ mod tests {
         let reservations = Reservations::default();
         assert_eq!(reservations.template_bytes(), 0);
         let first = reservations.reserve_template("t-x", 3 * GIB, FREE).unwrap();
-        let second = reservations.reserve_template("t-x", 2 * GIB, FREE).unwrap();
         // A copy that becomes a VM holds space too, but it is no template and counts toward no template cap.
         let copy = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
-        assert_eq!(reservations.template_bytes(), 5 * GIB);
+        assert_eq!(reservations.template_bytes(), 3 * GIB);
         drop(first);
+        assert_eq!(reservations.template_bytes(), 0);
+        let second = reservations.reserve_template("t-x", 2 * GIB, FREE).unwrap();
         assert_eq!(reservations.template_bytes(), 2 * GIB);
         drop((second, copy));
         assert_eq!(reservations.template_bytes(), 0);
@@ -2288,21 +2293,20 @@ mod tests {
         let reservations = Reservations::default();
         assert!(!reservations.holds_template("t-a"));
         let a = reservations.reserve_template("t-a", GIB, FREE).unwrap();
-        let b = reservations.reserve_template("t-b", GIB, FREE).unwrap();
-        assert!(reservations.holds_template("t-a") && reservations.holds_template("t-b"));
+        assert!(reservations.holds_template("t-a") && !reservations.holds_template("t-b"));
         // Only the exact name counts, and a copy that becomes a VM holds no template name.
         let copy = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
         for other in ["t-", "t-ab", "", "T-A", "vm"] {
             assert!(!reservations.holds_template(other), "{other:?}");
         }
-        drop(a);
-        assert!(!reservations.holds_template("t-a") && reservations.holds_template("t-b"));
         // A refused import holds no name.
-        let big = reservations.reserve_template("t-c", FREE, FREE);
-        assert!(big.is_err() && !reservations.holds_template("t-c"));
-        // The guard carries the name to the thread that ends the import.
-        std::thread::spawn(move || drop(b)).join().unwrap();
+        assert!(reservations.reserve_template("t-b", GIB, FREE).is_err());
         assert!(!reservations.holds_template("t-b"));
+        // The guard carries the name to the thread that ends the import.
+        std::thread::spawn(move || drop(a)).join().unwrap();
+        assert!(!reservations.holds_template("t-a"));
+        let big = reservations.reserve_template("t-c", FREE + 1, FREE);
+        assert!(big.is_err() && !reservations.holds_template("t-c"));
         drop(copy);
     }
 
@@ -2317,91 +2321,64 @@ mod tests {
         reservations.reserve_template("t-x", 2 * GIB, FREE).unwrap();
     }
 
-    const VOLUME: &str = "<volume type='file'><name>vm.img</name><capacity unit='bytes'>4294967296</capacity>\
-        <allocation unit='bytes'>1073745920</allocation><physical unit='bytes'>4294967296</physical>\
-        <target><path>/pool/vm.img</path><format type='raw'/></target></volume>";
-
     #[test]
-    fn a_volume_with_the_probed_format_and_no_backing_file_passes() {
-        check_volume_xml(VOLUME, Format::Raw).unwrap();
-        let qcow2 = VOLUME.replace("type='raw'", "type='qcow2'");
-        check_volume_xml(&qcow2, Format::Qcow2).unwrap();
-        let empty = VOLUME.replace(
-            "</volume>",
-            "<backingStore><path></path></backingStore></volume>",
-        );
-        check_volume_xml(&empty, Format::Raw).unwrap();
+    fn a_volume_whose_start_is_the_expected_image_without_a_backing_file_passes() {
+        verify_head(&header(3), GIB, Format::Qcow2).unwrap();
+        verify_head(&header(2), GIB, Format::Qcow2).unwrap();
+        verify_head(&[0; 4096], 4 * GIB, Format::Raw).unwrap();
+        verify_head(b"\x00\x01 a boot sector", 4 * GIB, Format::Raw).unwrap();
+        // A short volume gives a short head, and it is still the volume.
+        verify_head(&[0; 512], 512, Format::Raw).unwrap();
     }
 
     #[test]
-    fn a_volume_with_a_backing_file_or_another_format_is_refused() {
-        let backed = VOLUME.replace(
-            "</volume>",
-            "<backingStore><path>/etc/shadow</path><format type='raw'/></backingStore></volume>",
-        );
-        let msg = format!("{:#}", check_volume_xml(&backed, Format::Raw).unwrap_err());
+    fn a_volume_that_libvirt_would_read_as_another_image_or_that_names_a_backing_file_is_refused() {
+        let msg =
+            |head: &[u8], expected| format!("{:#}", verify_head(head, GIB, expected).unwrap_err());
+        // A raw volume that starts with the qcow2 magic is read as qcow2 at the next rescan.
+        let m = msg(&header(3), Format::Raw);
+        assert!(m.contains("qcow2") && m.contains("raw"), "{m}");
+        // A qcow2 volume with a backing file: the file's name sits after the header, its offset and size in it.
+        let mut backed = header(3);
+        backed[8..16].copy_from_slice(&512u64.to_be_bytes());
+        backed[16..20].copy_from_slice(&11u32.to_be_bytes());
+        let m = msg(&backed, Format::Qcow2);
+        assert!(m.contains("backing file"), "{m}");
+        // A qcow2 volume that has become raw data, and one of another image format.
+        let m = msg(&[0; 4096], Format::Qcow2);
+        assert!(m.contains("raw") && m.contains("qcow2"), "{m}");
+        for (what, head) in [("VMDK", b"KDMV".as_slice()), ("gzip", &[0x1f, 0x8b][..])] {
+            for expected in [Format::Raw, Format::Qcow2] {
+                let m = msg(head, expected);
+                assert!(m.contains(what), "{what}: {m}");
+            }
+        }
+        // An empty raw volume is no image.
+        assert!(verify_head(&[], 0, Format::Raw).is_err());
+    }
+
+    /// The library's seam for a copy in flight: a second template copy is refused, which keeps the pool free of two
+    /// copies' asynchronous jobs.
+    #[test]
+    fn a_second_template_copy_is_refused_while_one_is_in_flight_and_allowed_when_it_ends() {
+        let reservations = Reservations::default();
+        assert_eq!(reservations.template_in_flight(), None);
+        let first = reservations.reserve_template("t-a", GIB, FREE).unwrap();
+        assert_eq!(reservations.template_in_flight().as_deref(), Some("t-a"));
+        let err = reservations.reserve_template("t-b", GIB, FREE).unwrap_err();
+        let msg = format!("{err:#}");
         assert!(
-            msg.contains("backing") && msg.contains("/etc/shadow"),
+            msg.contains("another import or capture is copying a template")
+                && msg.contains("try again when it finishes"),
             "{msg}"
         );
-        // libvirt reads a raw upload that starts with the qcow2 magic as qcow2.
-        let msg = format!(
-            "{:#}",
-            check_volume_xml(&VOLUME.replace("type='raw'", "type='qcow2'"), Format::Raw)
-                .unwrap_err()
-        );
-        assert!(msg.contains("qcow2") && msg.contains("raw"), "{msg}");
-        let msg = format!(
-            "{:#}",
-            check_volume_xml(&VOLUME.replace("type='raw'", "type='vmdk'"), Format::Qcow2)
-                .unwrap_err()
-        );
-        assert!(msg.contains("vmdk"), "{msg}");
-        assert!(check_volume_xml("<volume><target/></volume>", Format::Raw).is_err());
-        assert!(check_volume_xml("not xml", Format::Raw).is_err());
-    }
-
-    /// A pool whose XML for the volume is stale until the pool is rescanned, as libvirt's is after a clone.
-    struct StalePool {
-        refreshed: std::cell::Cell<bool>,
-        refresh_fails: bool,
-    }
-
-    impl VolumeXml for StalePool {
-        fn refresh(&self) -> Result<()> {
-            if self.refresh_fails {
-                bail!("the pool is busy");
-            }
-            self.refreshed.set(true);
-            Ok(())
-        }
-
-        fn volume_xml(&self, _name: &str) -> Result<String> {
-            Ok(if self.refreshed.get() {
-                VOLUME.to_string()
-            } else {
-                VOLUME.replace(
-                    "</volume>",
-                    "<backingStore><path>/pool/stale.qcow2</path></backingStore></volume>",
-                )
-            })
-        }
-    }
-
-    #[test]
-    fn verify_volume_rescans_the_pool_before_it_reads_a_stale_record() {
-        let pool = StalePool {
-            refreshed: false.into(),
-            refresh_fails: false,
-        };
-        verify_volume(&pool, "vm.img", Format::Raw).unwrap();
-        // A rescan that fails gives no answer: the stale record must not be read instead.
-        let pool = StalePool {
-            refreshed: false.into(),
-            refresh_fails: true,
-        };
-        let err = verify_volume(&pool, "vm.img", Format::Raw).unwrap_err();
-        assert!(format!("{err:#}").contains("busy"), "{err:#}");
+        assert!(!reservations.holds_template("t-b"));
+        // A copy that becomes a VM is no template copy and is not refused for one.
+        let vm_copy = reservations.reserve(GIB, FREE, |_| Ok(())).unwrap();
+        drop(first);
+        assert_eq!(reservations.template_in_flight(), None);
+        reservations.reserve_template("t-b", GIB, FREE).unwrap();
+        drop(vm_copy);
     }
 
     #[test]

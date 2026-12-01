@@ -1183,8 +1183,8 @@ impl StageSteps for LibvirtStage<'_> {
         image::upload_sparse(self.conn, vol, self.source, self.budget, self.progress)
     }
 
-    fn verify(&mut self, _vol: &StorageVol) -> Result<()> {
-        image::verify_volume(self.pool, self.name, self.source.checked.format)
+    fn verify(&mut self, vol: &StorageVol) -> Result<()> {
+        image::verify_volume(self.conn, vol, self.source.checked.format)
     }
 
     fn delete(&mut self, vol: &StorageVol) -> std::result::Result<(), String> {
@@ -1204,7 +1204,7 @@ fn stage_image(
 ) -> Result<StorageVol> {
     let m = &hv.config.manage;
     let pool = disk_pool(conn, m)?;
-    check_no_leftover(&pool, name, || {
+    check_no_leftover(&HvPool { hv, pool: &pool }, name, || {
         leftover_disk_error(&hv.config.uri, &m.disk_pool, vm, name)
     })?;
     stage_volume(
@@ -2877,17 +2877,25 @@ trait PoolListing {
     fn has_volume(&self, name: &str) -> Result<bool>;
 }
 
-impl PoolListing for StoragePool {
+/// A pool found on a connection the caller holds, listed and rescanned through the hypervisor, so that a rescan of a
+/// pool that a template copy keeps busy fails at once and names that copy.
+struct HvPool<'a> {
+    hv: &'a Hypervisor,
+    pool: &'a StoragePool,
+}
+
+impl PoolListing for HvPool<'_> {
     fn refresh(&self) -> Result<()> {
-        let name = self.get_name().unwrap_or_default();
-        hypervisor::refresh_pool(self)
-            .map_err(|message| anyhow!("cannot refresh storage pool '{name}': {message}"))
+        let name = self.pool.get_name().unwrap_or_default();
+        self.hv.refresh_pool(self.pool).map_err(|failed| {
+            anyhow::Error::new(failed).context(format!("cannot refresh storage pool '{name}'"))
+        })
     }
 
     fn has_volume(&self, name: &str) -> Result<bool> {
         volume_listed(
             name,
-            StorageVol::lookup_by_name(self, name)
+            StorageVol::lookup_by_name(self.pool, name)
                 .map(drop)
                 .map_err(|e| (e.code(), e.message().to_string())),
         )
@@ -2924,7 +2932,7 @@ fn check_no_leftover(
 
 /// Refuses a UEFI create while `<vm>.vars` is in the pool, after `check_no_leftover`'s rescan.
 fn check_no_leftover_vars(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Result<()> {
-    check_no_leftover(pool, &volnames::vars_name(vm), || {
+    check_no_leftover(&HvPool { hv, pool }, &volnames::vars_name(vm), || {
         leftover_vars_error(&hv.config.uri, &hv.config.manage.disk_pool, vm)
     })
 }
@@ -2932,7 +2940,7 @@ fn check_no_leftover_vars(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Resu
 /// Refuses a create with a TPM while `<vm>.tpm` is in the pool, after `check_no_leftover`'s rescan. The state would
 /// otherwise be another VM's, with its keys.
 fn check_no_leftover_tpm(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Result<()> {
-    check_no_leftover(pool, &volnames::tpm_name(vm), || {
+    check_no_leftover(&HvPool { hv, pool }, &volnames::tpm_name(vm), || {
         leftover_tpm_error(&hv.config.uri, &hv.config.manage.disk_pool, vm)
     })
 }
@@ -2940,13 +2948,44 @@ fn check_no_leftover_tpm(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Resul
 /// Whether the pool lists the volume `<vm>.vars` after a rescan. libvirt's cached listing does not show a file made
 /// outside its own calls, such as the one a `virsh start` creates, so the lookup never runs before the rescan.
 ///
+/// A pool that stays busy with a volume copy refuses the rescan, and a template copy takes minutes. Only then does
+/// `on_disk` answer instead, by looking for the file itself, which is what the rescan would have listed. Without that,
+/// the first start of a UEFI VM during a copy would record nothing, and the next start would find the file listed and
+/// take it for a start of another client, so the VM would never have a firmware record and could not be captured.
+///
 /// # Errors
 ///
-/// Fails when the rescan or the lookup fails. A caller that records the firmware then records nothing, because a
-/// listing it cannot trust may hide a file made by an earlier start.
-fn vars_listed(pool: &impl PoolListing, vm: &str) -> Result<bool> {
-    pool.refresh()?;
-    pool.has_volume(&volnames::vars_name(vm))
+/// Fails when the rescan fails for any reason but a busy pool, when the lookup fails, or when `on_disk` does. A caller
+/// that records the firmware then records nothing, because a listing it cannot trust may hide a file made by an
+/// earlier start.
+fn vars_listed(
+    pool: &impl PoolListing,
+    vm: &str,
+    on_disk: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    match pool.refresh() {
+        Ok(()) => pool.has_volume(&volnames::vars_name(vm)),
+        Err(e)
+            if e.downcast_ref::<hypervisor::RefreshFailed>()
+                .is_some_and(|failed| failed.busy) =>
+        {
+            on_disk()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the file `path` exists, for a name directly in a pool's directory.
+///
+/// # Errors
+///
+/// Fails when the file's state cannot be read for any reason but its absence.
+fn file_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("looking for {}", path.display())),
+    }
 }
 
 /// Rescans `disk_pool`, so that files libvirt made outside the server's own calls are listed, such as `<vm>.vars`,
@@ -2960,14 +2999,8 @@ pub fn refresh_pool(hv: &Hypervisor) -> Result<()> {
     if m.disk_pool.is_empty() {
         bail!("manage.disk_pool is not set");
     }
-    hv.with_conn(|conn| {
-        let pool = StoragePool::lookup_by_name(conn, &m.disk_pool)
-            .map_err(|e| anyhow!("storage pool '{}': {}", m.disk_pool, e.message()))?;
-        hypervisor::refresh_pool(&pool).map_err(|message| {
-            anyhow!("cannot refresh storage pool '{}': {message}", m.disk_pool)
-        })?;
-        Ok(())
-    })
+    hv.refresh_disk_pool()
+        .map_err(|failed| anyhow!("cannot refresh storage pool '{}': {failed}", m.disk_pool))
 }
 
 /// Before a start of `dom`, named `name`: whether it is the first start of a VM the server made and the management
@@ -2987,8 +3020,12 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
         if !firmware::should_record(may_manage, owner.as_ref(), &xml, &dir, name, false) {
             return Ok(false);
         }
-        let listed =
-            hv.with_conn(|conn| vars_listed(&disk_pool(conn, &hv.config.manage)?, name))?;
+        let listed = hv.with_conn(|conn| {
+            let pool = disk_pool(conn, &hv.config.manage)?;
+            vars_listed(&HvPool { hv, pool: &pool }, name, || {
+                file_exists(&dir.join(volnames::vars_name(name)))
+            })
+        })?;
         Ok(firmware::should_record(
             may_manage,
             owner.as_ref(),
@@ -3023,16 +3060,10 @@ pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
         if dom.get_name()? != name {
             bail!("VM '{name}' was renamed");
         }
+        // No rescan is needed or wanted: the record rests on `firmware_record_due`'s decision from before the start, not
+        // on the listing, and a rescan fails while a template copy keeps the pool busy, which would leave the VM
+        // without a record for good. `disk_pool` tries one rescan and goes on without it.
         let pool = disk_pool(conn, &hv.config.manage)?;
-        // Rescan so the pool lists the file libvirt made at this start; the caller skips its own rescan after a
-        // record. The listing proves nothing about which start made the file: `firmware_record_due` decided that
-        // from the listing before the start.
-        hypervisor::refresh_pool(&pool).map_err(|message| {
-            anyhow!(
-                "cannot refresh storage pool '{}': {message}",
-                hv.config.manage.disk_pool
-            )
-        })?;
         let dir = pool_dir(&pool)?.ok_or_else(|| anyhow!("the pool has no directory"))?;
         // The listing was checked before the start; here only the VM's own state is. It is read again after the
         // hash, because the hash takes time and another libvirt client, which takes no lock, may change the
@@ -5128,12 +5159,17 @@ mod tests {
         on_disk: bool,
         scanned: std::cell::Cell<bool>,
         refresh_fails: bool,
+        /// Whether the failure is the busy pool of a running volume copy.
+        busy: bool,
     }
 
     impl PoolListing for CachedPool {
         fn refresh(&self) -> Result<()> {
             if self.refresh_fails {
-                bail!("pool is busy");
+                return Err(anyhow::Error::new(hypervisor::RefreshFailed {
+                    message: "pool is busy".into(),
+                    busy: self.busy,
+                }));
             }
             self.scanned.set(true);
             Ok(())
@@ -5150,11 +5186,47 @@ mod tests {
             on_disk,
             scanned: false.into(),
             refresh_fails,
+            busy: false,
         };
-        assert!(vars_listed(&pool(true, false), "t-x").unwrap());
-        assert!(!vars_listed(&pool(false, false), "t-x").unwrap());
+        let never = || -> Result<bool> { panic!("the file is looked for only after a busy pool") };
+        assert!(vars_listed(&pool(true, false), "t-x", never).unwrap());
+        assert!(!vars_listed(&pool(false, false), "t-x", never).unwrap());
         // A rescan that fails gives no answer, so no record follows from a stale listing.
-        assert!(vars_listed(&pool(false, true), "t-x").is_err());
+        assert!(vars_listed(&pool(false, true), "t-x", never).is_err());
+    }
+
+    #[test]
+    fn a_pool_busy_with_a_copy_at_a_first_start_is_answered_from_the_file_on_disk() {
+        let busy = CachedPool {
+            on_disk: false,
+            scanned: false.into(),
+            refresh_fails: true,
+            busy: true,
+        };
+        // The rescan is refused while a template copy runs. The file's absence says this start makes it, so the
+        // firmware is recorded; its presence says another client's start made it, so nothing is.
+        assert!(!vars_listed(&busy, "t-x", || Ok(false)).unwrap());
+        assert!(vars_listed(&busy, "t-x", || Ok(true)).unwrap());
+        // A file that cannot be looked at is no answer.
+        let err = vars_listed(&busy, "t-x", || bail!("permission denied")).unwrap_err();
+        assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+    }
+
+    #[test]
+    fn a_file_in_the_pool_directory_exists_when_something_is_there_and_not_when_it_is_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("virtmanager-mcp-exists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!file_exists(&dir.join("t-x.vars")).unwrap());
+        std::fs::write(dir.join("t-x.vars"), b"vars").unwrap();
+        assert!(file_exists(&dir.join("t-x.vars")).unwrap());
+        // A dangling symlink is still something there: libvirt would list it.
+        std::os::unix::fs::symlink("/nonexistent", dir.join("t-y.vars")).unwrap();
+        assert!(file_exists(&dir.join("t-y.vars")).unwrap());
+        // A name below a file is not a missing file but an unreadable one.
+        assert!(file_exists(&dir.join("t-x.vars").join("sub")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn refusal() -> anyhow::Error {

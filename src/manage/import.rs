@@ -19,7 +19,7 @@ use super::{
     now_epoch, open_checked, orphan_note, pool_dir, stage_volume,
 };
 use crate::config::{Config, Firmware, GuestOs, Manage, SecureBoot, Seed, is_hostname};
-use crate::hypervisor::{self, Hypervisor};
+use crate::hypervisor::Hypervisor;
 use crate::image::{self, Format, ImageReservation, Source};
 use crate::record::{self, DiskBus, PoolStore, Record, RecordStore, State};
 use crate::templates;
@@ -717,9 +717,9 @@ pub(super) fn delete_record(
     .unwrap_or_else(|e| Err(RecordLeft::Failed(format!("{e:#}"))))
 }
 
-/// Deletes whatever record volume template `name` has, through the shared connection. Only `prepare_import` calls it,
-/// under the manage lock and right after it found the name free, when the failed write of its own record may have left
-/// a damaged one that no ownership check could read.
+/// Deletes whatever record volume template `name` has, through the shared connection. `prepare_import` and
+/// `prepare_capture` call it, under the manage lock and right after they found the name free, when the failed write of
+/// their own record may have left a damaged one that no ownership check could read.
 pub(super) fn discard_claimed_record(
     hv: &Hypervisor,
     name: &str,
@@ -737,16 +737,27 @@ pub(super) fn discard_claimed_record(
     .unwrap_or_else(|e| Err(RecordLeft::Failed(format!("{e:#}"))))
 }
 
-/// Reads what the pool holds of templates and what an ordinary user can still write there, after a rescan whose
-/// failure fails the read: a listing that could not be refreshed may hide a template.
-pub(crate) fn read_pool(hv: &Hypervisor, conn: &Connect) -> Result<PoolFacts> {
-    let pool = disk_pool(conn, &hv.config.manage)?;
-    hypervisor::refresh_pool(&pool).map_err(|message| {
+/// Rescans the disk pool and reads what it holds of templates and what an ordinary user can still write there. The
+/// rescan comes first and its failure fails the read: a listing that could not be refreshed may hide a template. It
+/// runs before the connection is taken, because it may wait for a busy pool.
+///
+/// # Errors
+///
+/// Fails when the pool cannot be rescanned or read.
+pub(crate) fn rescan_and_read_pool(hv: &Hypervisor) -> Result<PoolFacts> {
+    hv.refresh_disk_pool().map_err(|failed| {
         anyhow!(
-            "cannot refresh storage pool '{}': {message}",
+            "cannot refresh storage pool '{}': {failed}",
             hv.config.manage.disk_pool
         )
     })?;
+    hv.with_conn(|conn| read_pool(hv, conn))
+}
+
+/// Reads what the pool holds of templates and what an ordinary user can still write there. The caller has rescanned the
+/// pool just before.
+fn read_pool(hv: &Hypervisor, conn: &Connect) -> Result<PoolFacts> {
+    let pool = disk_pool(conn, &hv.config.manage)?;
     let dir = pool_dir(&pool)?.context("the disk pool has no directory to measure")?;
     let free = image::unprivileged_free_bytes(&dir)?;
     let failure = |e: virt::error::Error| (e.code(), e.message().to_string());
@@ -813,7 +824,8 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
     )?;
     let size = ImageSize::of(&source);
     let _lock = lock_for_create(hv)?;
-    let facts = hv.with_conn(|conn| read_pool(hv, conn))?;
+    hv.image_reservations.check_no_template_copy()?;
+    let facts = rescan_and_read_pool(hv)?;
     let ImportPlan { budget, reserve } = plan_import(
         &hv.config,
         &facts,
