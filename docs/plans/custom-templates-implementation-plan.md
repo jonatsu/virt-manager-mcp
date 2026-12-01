@@ -1,8 +1,8 @@
 # Custom templates and images: implementation plan
 
 Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 15 are released
-(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 19 are built. Unit 19's review
-fixes come next, then unit 20. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`,
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 19 are built and reviewed.
+Unit 20 comes next. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`,
 which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
 [`fork-roadmap.md`](fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
@@ -1191,6 +1191,19 @@ Judgement calls and parked questions:
   which the design does not list, so every template, imported or captured, fits what the current config lets a VM
   have. The older-libvirt refusal covers BIOS VMs too, the switch is left to tool gating, and the space estimate leaves
   out the 0.5 MiB `.vars` copy. Undo: revert `86a999f`.
+- Unit 19: one template copy, an import or a capture, runs at a time, because libvirt holds the pool's job while a
+  volume copy runs and refuses every rescan until it ends. A second `template_create` is refused at once, and so are
+  `template_delete` and `create_vm` with UEFI, a TPM or `disk_image`, which need a rescan (fix 48 in `TODO.md`). A copy
+  checks its result by reading the new volume's first 4 KiB through a download stream, not by a rescan, so the
+  signature list in `src/image.rs` carries every format libvirt probes from a header. The first start of a UEFI VM
+  looks for `<vm>.vars` on the file system while the pool is busy. The variables file may hold at most 8 MiB, which
+  fits x86 OVMF; aarch64 firmware uses 64 MiB variables and would be refused, and no supported host is aarch64. The
+  capture lock is one of 64 files picked by the name's FNV-1a hash, so a collision refuses, never shares. The capture
+  counts, reserves and bounds its disk copy at the chain's allocation, a quarter more and 64 MiB, because the
+  allocation alone undershot a copy of a compressed chain by 15%. Reserving the virtual size instead was rejected,
+  because a tight pool would refuse captures that fit, and a 32 GiB disk that copies to 2.5 GiB would hold 32. The
+  design changed to match in the lock, the variables checks, the space estimate and the copy's check. Undo: revert
+  the fix commits in the row.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1212,7 +1225,7 @@ Judgement calls and parked questions:
 | 16 `template_create` imports an image | `e832e8d`, `c43cb89`, `dd13b1c`; fixes `226ae76`, `5484def`, `bbb0d40`, `99228b8`, `3e5fd09`, `148bb44`, `b1ea6e3`, `b39a911`, `e82882e` | Gate green, 734 tests, then 745 after two fix rounds, also on Rust 1.94; tests written first except the 15 import tests, which were shown failing against stubs afterwards; `template-import` (four files) passes: an import replies with a transfer, a lone `transfer_done` reports it, `list_templates` shows it as imported with its ID and space, BIOS and UEFI VMs from it answer on their agents, and every refusal and both caps give their numbers; `image-disk` passes | Sonnet `code-reviewer` and security review: ready after changes; fixed: an import's upload stops at its reservation, `max_template_gib` counts imports in flight, the record is written or deleted only while it carries the import's ID, a cleanup failure after a failed thread start is reported, a volume deleted during the pool listing is skipped, and the Terms define agent-made templates; a scoped re-review led to `b1ea6e3` (an unreadable record is read again and then named with its `vol-delete` command), `b39a911` (the cap refusal says the bytes are reserved by running imports) and `e82882e` (the Terms leave capture out until unit 19) |
 | 17 `template_delete` | `e415487`, `8f47561`; fixes `81f2ac2`, `02a32cd` | Gate green, 775 tests, then 778 after the fixes, also on Rust 1.94; tests shown failing against stubs; `template-delete` passes: a template with one overlay is refused with the count and deleted after its VM, a config template, a bad name and a missing record are refused, the unparseable `t-tdbroken` is deleted, and a running 3 GiB import is refused until `wait_for` reports it; `template-import`, `agent-templates-gating` and `image-disk` pass; an overlay whose backing volume was deleted still reads after a pool refresh (libvirt 12.0.0), and a template delete beside it succeeds | Sonnet `code-reviewer`: ready after changes, the four departures accepted; fixed: a delete in the moment between an import's lock and its transfer removed the new record (`81f2ac2`), and the same-file check through a symlink or `..` had no test (`02a32cd`) |
 | 18 Capture checks | `edd90dd`; fix `86a999f` | Gate green, 798 tests, then 800 after the fix, also on Rust 1.94; tests written first against a stub; one test per refusal, each naming its cause, and the BIOS and UEFI passing cases give the space estimate; the import's tests pass unchanged after its checks were shared | Sonnet `code-reviewer`: ready; fixed in `86a999f`: a writable disk other than the boot disk is refused, a capture refuses a disk over `max_disk_gib`, the libvirt refusal is worded for BIOS too; three requirements moved to unit 19's plan text (the capture reservation, an unreadable mark, the writable-disk filter) |
-| 19 Capture in the background |  |  |  |
+| 19 Capture in the background | `8fb4d89`, `db45fb5`, `6c0cbb9`, `74cacf5`; fixes `9c8ffa0`, `d25394b`, `d423c87`, `5034550`, `e3a2c9a`, `bd1f20d`, `a707f01`, `ad68313`, `a384443`, `a001caf`, `f259338` | Gate green, 843 tests, also on Rust 1.94; `template-capture` (11 files) passes: a 3 GiB Debian disk with its chain of 2.16 GiB copies to 2.49 GiB and is kept, `qemu-img compare` finds the template equal to a flat copy of the VM's disk, the template's `.vars` has the VM's checksum, the base template is unchanged, a VM from the template boots, and the cap and count refusals give their numbers; a qcow2 header naming `/etc/hostname` written into a VM's `.vars` makes libvirt report it as qcow2 with that backing file, and the capture refuses it and leaves nothing; during an 8 GiB copy 26 rescans were refused and 57 downloads worked, a second import or capture is refused at once, and a UEFI VM started meanwhile gets its firmware record | Sonnet `code-reviewer` and security review: ready after changes; fixed: the lock file keyed on a bounded hash, a VM with no writable disk and a chain outside the disk pool refused, the variables file and its copy checked like an image, a copy over its share abandoned, one template copy at a time with the copy checked through a download, a running import named in `template_delete`; a scoped re-review found no defect and led to `a384443` and `a001caf` (UML COW and ploop headers refused); `f259338` sets the copy's share |
 | 20 Capture races, stale marks, raw-disk refusal |  |  |  |
 | 21 VMs from a captured template |  |  |  |
 | 22 Snapshots keep variables and TPM state |  |  |  |

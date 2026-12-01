@@ -79,3 +79,10 @@ entry says what it waits on, it waits on a decision to schedule it.
   the rerun. The first is likely a race between the crash event and the console capture; the second is a reply that
   depends on timing, which an agent would see too. Done when each cause is found and fixed, or the case waits for the
   text it needs, and five full runs pass both.
+- **48: A template copy blocks UEFI, TPM and `disk_image` creates.** libvirt refuses a pool rescan while a volume copy
+  runs, so while an import or a capture copies a template, `create_vm` with a UEFI VM, a TPM or `disk_image` is refused
+  at once and names the copy; for a large disk that lasts minutes. Those creates rescan only to learn whether
+  `<vm>.vars`, `<vm>.tpm` or `<vm>.img` is already in the pool, which the file system answers without a rescan, as the
+  first start of a UEFI VM already does through `symlink_metadata` in `vars_listed` (`src/manage.rs`). Done when those
+  leftover checks fall back to the file system while the pool is busy, a leftover file still refuses the create, and on
+  the test bed a UEFI VM is created while a capture copies.
