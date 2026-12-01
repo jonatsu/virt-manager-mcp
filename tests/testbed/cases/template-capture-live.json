@@ -1,0 +1,348 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rl",
+      "template": "t-rsrc",
+      "memory_mib": 512,
+      "start": false,
+      "lifetime_minutes": 1
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rl' from template 't-rsrc'",
+        "expires at"
+      ]
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 57
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-rl",
+      "name": "t-live"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rl",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rl",
+      "force": true
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-rl",
+      "snapshot": "t-live-snap"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "configure_vm",
+    "args": {
+      "vm": "t-rl",
+      "memory_mib": 256
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "set_cdrom",
+    "args": {
+      "vm": "t-rl"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "attach_disk",
+    "args": {
+      "vm": "t-rl",
+      "size_gib": 1
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "detach_disk",
+    "args": {
+      "vm": "t-rl",
+      "target": "vdb"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-rl"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-rl"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "being captured into template 't-live'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 10
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "captured VM 't-rl' as template 't-live'"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-live\"",
+        "\"origin\": \"captured\"",
+        "\"incomplete\": []"
+      ]
+    }
+  }
+]

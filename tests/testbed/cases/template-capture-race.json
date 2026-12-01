@@ -1,0 +1,83 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-rr",
+      "name": "t-race"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 15
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "\"error\":\"the variables 't-rr.vars' of VM 't-rr' changed while they were copied\""
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-rsrc\"",
+        "\"incomplete\": []"
+      ],
+      "absent": [
+        "t-race"
+      ]
+    }
+  },
+  {
+    "tool": "configure_vm",
+    "args": {
+      "vm": "t-rr",
+      "memory_mib": 384
+    },
+    "expect": {
+      "contains": "t-rr",
+      "absent": [
+        "being captured"
+      ]
+    }
+  }
+]

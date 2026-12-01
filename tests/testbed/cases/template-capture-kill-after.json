@@ -1,0 +1,51 @@
+[
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "matches": "\"incomplete\": \\[[^\\]]*t-kill"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rk",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-rk': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rk",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rk' is shut off"
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-kill"
+    },
+    "expect": {
+      "contains": "deleted template 't-kill'"
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"incomplete\": []",
+        "\"name\": \"t-rsrc\""
+      ],
+      "absent": [
+        "t-kill"
+      ]
+    }
+  }
+]

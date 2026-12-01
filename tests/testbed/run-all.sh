@@ -59,7 +59,7 @@ declare -A MEMBERS=(
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
   ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms"
   ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-capture-delete"
-  ["template-capture-races"]="template-capture-magic template-capture-magic-header"
+  ["template-capture-races"]="template-capture-magic template-capture-magic-header template-capture-races-prepare template-capture-race template-capture-kill template-capture-kill-held template-capture-kill-after template-capture-live template-capture-races-after"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
@@ -149,25 +149,73 @@ record() { # case status [reason]
   return 0
 }
 
-# Runs one case file under --check, logging to $WORK/logs/<case>.{out,err}. A relative config is in tests/testbed. With
-# owned VMs from before the run, the case runs from copies whose caps raise_caps lifted.
-run_case() { # case config
-  local name=$1 config=$2 calls=${TESTBED}/cases/$1.json
-  [[ ${config} == /* ]] || config=${TESTBED}/${config}
-  echo "== ${name}"
+# Sets CASE_CALLS and CASE_CONFIG to the case file and the config of case $1 and config $2. A relative config is in
+# tests/testbed. With owned VMs from before the run, they are copies whose caps raise_caps lifted. Records a failure and
+# returns 1 when the copies cannot be made.
+case_paths() { # case config
+  local name=$1
+  CASE_CONFIG=$2
+  CASE_CALLS=${TESTBED}/cases/${name}.json
+  [[ ${CASE_CONFIG} == /* ]] || CASE_CONFIG=${TESTBED}/${CASE_CONFIG}
   if ((PRE_OWNED_COUNT > 0)); then
     mkdir -p "${WORK}/raised"
-    if ! raise_caps "${config}" "${WORK}/raised/${name}.toml" || ! raise_caps "${calls}" "${WORK}/raised/${name}.json"; then
+    if ! raise_caps "${CASE_CONFIG}" "${WORK}/raised/${name}.toml" || ! raise_caps "${CASE_CALLS}" "${WORK}/raised/${name}.json"; then
       record "${name}" failed "could not raise the caps for the owned VMs from before the run"
-      return
+      return 1
     fi
-    config=${WORK}/raised/${name}.toml calls=${WORK}/raised/${name}.json
+    CASE_CONFIG=${WORK}/raised/${name}.toml CASE_CALLS=${WORK}/raised/${name}.json
   fi
-  if python3 -I "${TESTBED}/mcp_call.py" --check "${calls}" -- \
-    "${BIN}" --config "${config}" > "${WORK}/logs/${name}.out" 2> "${WORK}/logs/${name}.err"; then
+}
+
+# Runs one case file under --check, logging to $WORK/logs/<case>.{out,err}.
+run_case() { # case config
+  local name=$1
+  echo "== ${name}"
+  case_paths "$@" || return 0
+  if python3 -I "${TESTBED}/mcp_call.py" --check "${CASE_CALLS}" -- \
+    "${BIN}" --config "${CASE_CONFIG}" > "${WORK}/logs/${name}.out" 2> "${WORK}/logs/${name}.err"; then
     record "${name}" passed
   else
     record "${name}" failed "$(grep -c '^CHECK FAILED: call' "${WORK}/logs/${name}.out") failed check(s), see ${WORK}/logs/${name}.out"
+  fi
+}
+
+# Starts case $1 under config $2 in the background, as run_case runs it, so that the script can act while its calls run.
+# Sets CASE_PID to the client's process ID and CASE_SERVER to its server's, which is the client's only child; finish_case
+# $1 waits for it.
+start_case() { # case config
+  local name=$1 tries
+  echo "== ${name}"
+  case_paths "$@" || return 1
+  python3 -I "${TESTBED}/mcp_call.py" --check "${CASE_CALLS}" -- \
+    "${BIN}" --config "${CASE_CONFIG}" > "${WORK}/logs/${name}.out" 2> "${WORK}/logs/${name}.err" &
+  CASE_PID=$!
+  CASE_SERVER=
+  for ((tries = 0; tries < 50; tries++)); do
+    CASE_SERVER=$(pgrep -P "${CASE_PID}") && [[ $(readlink "/proc/${CASE_SERVER}/exe") == "${BIN}" ]] && return 0
+    sleep 0.1
+  done
+  record "${name}" failed "no server process started under the client ${CASE_PID}"
+  CASE_SERVER=
+  return 1
+}
+
+# Waits for the case that start_case started and records it like run_case. With $2 set to killed, the case ends because
+# its server was killed: it passes when every check it made before then passed and the client could not reach the server.
+finish_case() { # case [killed]
+  local name=$1 status=0
+  wait "${CASE_PID}" || status=$?
+  if [[ ${2:-} != killed ]]; then
+    if ((status == 0)); then
+      record "${name}" passed
+    else
+      record "${name}" failed "$(grep -c '^CHECK FAILED: call' "${WORK}/logs/${name}.out") failed check(s), see ${WORK}/logs/${name}.out"
+    fi
+  elif ((status != 0)) && ! grep -q '^CHECK FAILED' "${WORK}/logs/${name}.out" \
+    && grep -qE 'server closed stdout|Broken pipe' "${WORK}/logs/${name}.err"; then
+    record "${name}" passed
+  else
+    record "${name}" failed "exit ${status} was not a client that lost its killed server, see ${WORK}/logs/${name}.{out,err}"
   fi
 }
 
@@ -1632,6 +1680,15 @@ capture_lock_free() {
   [[ ! -e $1 ]] || flock --nonblock --shared "$1" true
 }
 
+# The capture locks are 64 bucket files, one of which a template's name selects, so every one of them must be free. Records
+# a failure under case $1 for each one that is held.
+check_capture_locks_free() { # case
+  local lock
+  for lock in "${HOME}"/.cache/virtmanager-mcp/capture-[0-9][0-9].lock; do
+    capture_lock_free "${lock}" || record "$1" failed "${lock##*/} is still held"
+  done
+}
+
 # After the capture of t-cs as t-capture and of t-cb as t-capbios: what the pool holds of them and what they are. The
 # captured disk has no backing file, even in libvirt's listing after a rescan; its variables are the source VM's, byte for
 # byte; the source template is unchanged; the disk holds what t-cs's disk holds, which qemu-img compare reads on a flat
@@ -1679,10 +1736,7 @@ check_captured_templates() { # template_sha vars_sha
   for vm in t-cs t-cb; do
     [[ -z $(owner_attr "${vm}" capturing) ]] || record "${label}" failed "${vm} keeps a capture mark"
   done
-  # The capture locks are 64 bucket files, one of which a template's name selects, so every one of them must be free.
-  for lock in "${HOME}"/.cache/virtmanager-mcp/capture-[0-9][0-9].lock; do
-    capture_lock_free "${lock}" || record "${label}" failed "${lock##*/} is still held"
-  done
+  check_capture_locks_free "${label}"
 }
 
 # While a capture copies, polls for $1 seconds what libvirt answers to a rescan of the pool and to a download of the first
@@ -1859,12 +1913,146 @@ unit_template_capture() {
     || record template-capture-delete failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
 }
 
-# template-capture-races covers what happens when something other than a capture touches a VM that a capture claims, and
-# a capture of a VM whose disk a guest wrote. It runs under config-templates.toml with agent_templates on, max_vms 8 and
-# host_share_dirs. The raw-disk cases make t-rm from the raw debian13.img, have its guest write the qcow2 magic and a
-# backing path over the start of its disk, and need the refusal; the second then has this script write a whole qcow2
-# header with a backing file, as libvirt reads one, from the host. No template may be left, and the pool must list what
-# it listed before.
+# Waits up to $2 seconds, polling five times a second, until volume $1 is in the pool.
+wait_for_vol() { # volume secs
+  local end=$((SECONDS + $2))
+  until has_vol "$1"; do
+    ((SECONDS < end)) || return 1
+    sleep 0.2
+  done
+}
+
+# Whether libvirt takes a rescan of the pool, which it refuses while a volume copy runs.
+pool_refreshes() { vsh pool-refresh "${POOL}" > /dev/null 2>&1; }
+
+# Prints the capture lock file that the capture mark of VM $1 names, empty when the VM has no mark. The mark's last field
+# is the path with each byte but letters, digits and "-._~" written as %XX.
+marked_lock_path() { # vm
+  local field
+  field=$(owner_attr "$1" capturing | cut -d: -f6)
+  [[ -n ${field} ]] && printf '%b\n' "${field//%/\\x}"
+}
+
+# The capture of t-rr as t-race, which template-capture-race.json starts and then waits on, while it copies. t-rr is a UEFI
+# VM, so that the copy has a second volume to watch, its variables. A start of the VM during the copy is the race the
+# design names, and qemu refuses it: the copy holds the disk's image lock. The script then writes t-rr.vars back with its
+# own bytes, which libvirt allows because only the disk volume is in use, and the capture's last step finds the new
+# modification time. It fails the capture, deletes its volumes, and clears the mark.
+check_capture_race() { # config
+  local label=template-capture-race log=${WORK}/logs/template-capture-race-virsh.out out vars=${WORK}/t-rr.vars.bin
+  start_case "${label}" "$1" || return
+  if wait_for_vol tpl@t-race.qcow2 60; then
+    if out=$(vsh start t-rr 2>&1); then
+      vsh destroy t-rr > /dev/null
+      record "${label}" failed "virsh started t-rr during the copy, which the image lock should refuse"
+    else
+      echo "virsh start t-rr during the copy: ${out//$'\n'/ }" | tee "${log}"
+      [[ ${out} == *'Failed to get "write" lock'* ]] \
+        || record "${label}" failed "virsh start was refused for another reason than qemu's image lock, see ${log}"
+    fi
+    if ! vsh vol-download --pool "${POOL}" t-rr.vars "${vars}" > /dev/null \
+      || ! vsh vol-upload --pool "${POOL}" t-rr.vars "${vars}" > /dev/null; then
+      record "${label}" failed "could not write t-rr.vars back during the copy"
+    fi
+    echo "t-rr.vars written back during the copy at $(date +%T)"
+    rm -f -- "${vars}"
+  else
+    record "${label}" failed "tpl@t-race.qcow2 did not appear in 60 s, so no capture ran"
+  fi
+  finish_case "${label}"
+  wait_until 60 pool_refreshes || record "${label}" failed "libvirt still refuses a rescan of the pool"
+  [[ -z $(vols_named '^tpl@t-race') ]] \
+    || record "${label}" failed "the failed capture left volumes: $(vols_named '^tpl@t-race' | tr '\n' ' ')"
+  [[ -z $(owner_attr t-rr capturing) ]] || record "${label}" failed "t-rr keeps a capture mark"
+  check_capture_locks_free "${label}"
+}
+
+# The server of a capture of t-rk as t-kill dies with kill -9 while the copy runs, so the capture lock is let go with
+# nothing cleared: t-rk keeps its mark, and the record says building. libvirt goes on with the copy without the server.
+# Another process then holds the capture lock (flock, on the file the mark names), as a live capture would, and
+# template-capture-kill-held.json finds the mark live and the delete refused. Once that holder is gone,
+# template-capture-kill-after.json finds the mark stale, clears it with a start of t-rk, and deletes the template.
+check_capture_kill() { # config
+  local label=template-capture-kill lock='' holder
+  start_case "${label}" "$1" || return
+  if wait_for_vol tpl@t-kill.qcow2 60; then
+    lock=$(marked_lock_path t-rk)
+    if [[ -z ${lock} ]]; then
+      record "${label}" failed "t-rk has no capture mark while its capture copies"
+    elif capture_lock_free "${lock}"; then
+      record "${label}" failed "no capture held ${lock} before the kill, so the copy was over and the kill proves nothing"
+    fi
+  else
+    record "${label}" failed "tpl@t-kill.qcow2 did not appear in 60 s, so no capture ran"
+  fi
+  echo "kill -9 of server ${CASE_SERVER} at $(date +%T)"
+  kill -9 "${CASE_SERVER}" || record "${label}" failed "could not kill the server ${CASE_SERVER}"
+  finish_case "${label}" killed
+  wait_until 120 pool_refreshes || record "${label}" failed "libvirt still refuses a rescan of the pool two minutes after the kill"
+  [[ -n ${lock} ]] || return
+  capture_lock_free "${lock}" || record "${label}" failed "${lock##*/} is held after the server died"
+  [[ -n $(owner_attr t-rk capturing) ]] || record "${label}" failed "the killed capture's mark is gone before any call cleared it"
+  has_vol tpl@t-kill.meta || record "${label}" failed "the killed capture left no record"
+  flock --exclusive --no-fork "${lock}" sleep 120 &
+  holder=$!
+  wait_until 10 capture_lock_held "${lock}" || record "${label}" failed "could not take ${lock} from the shell"
+  run_case template-capture-kill-held "$1"
+  kill "${holder}" 2> /dev/null
+  wait "${holder}" 2> /dev/null
+  capture_lock_free "${lock}" || record "${label}" failed "${lock##*/} is still held after the shell let it go"
+  run_case template-capture-kill-after "$1"
+  vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
+  [[ -z $(vols_named '^tpl@t-kill') ]] \
+    || record "${label}" failed "template_delete left volumes: $(vols_named '^tpl@t-kill' | tr '\n' ' ')"
+  [[ -z $(owner_attr t-rk capturing) ]] || record "${label}" failed "t-rk keeps a capture mark after the next call"
+  check_capture_locks_free "${label}"
+}
+
+# Whether lock file $1 is held.
+capture_lock_held() { ! capture_lock_free "$1"; }
+
+# template-capture-live.json makes t-rl with a lifetime of one minute, waits until that is nearly over, and captures it as
+# t-live while the case's calls on t-rl are refused. When t-rl's expiry time has come, with the copy still running, the
+# sweep command runs: it must leave t-rl alone and say why. Once the capture is over, a second sweep deletes t-rl.
+check_capture_live() { # config
+  local label=template-capture-live sweep=${WORK}/logs/template-capture-live-sweep.log at='' end
+  start_case "${label}" "$1" || return
+  end=$((SECONDS + 30))
+  until at=$(owner_attr t-rl expires) && [[ -n ${at} ]]; do
+    ((SECONDS < end)) || break
+    sleep 0.2
+  done
+  if [[ -z ${at} ]]; then
+    record "${label}" failed "t-rl has no expiry time"
+  elif wait_for_vol tpl@t-live.qcow2 100; then
+    while (($(date +%s) < at)); do sleep 0.2; done
+    "${BIN}" --config "${CASE_CONFIG}" sweep > "${sweep}" 2>&1 || record "${label}" failed "the sweep exited with an error, see ${sweep}"
+    echo "sweep at $(date +%T), $(($(date +%s) - at)) s after t-rl's expiry time, while t-live copies"
+    grep -E "the sweep leaves VM .* for a later sweep: VM 't-rl' is being captured into template 't-live'" "${sweep}" \
+      || record "${label}" failed "the sweep did not leave t-rl for the capture, see ${sweep}"
+  else
+    record "${label}" failed "tpl@t-live.qcow2 did not appear in 100 s, so no capture ran"
+  fi
+  finish_case "${label}"
+  [[ -z $(owner_attr t-rl capturing) ]] || record "${label}" failed "t-rl keeps a capture mark"
+  vsh dominfo t-rl > /dev/null 2>&1 || record "${label}" failed "t-rl is gone, which only a sweep during the copy could have done"
+  "${BIN}" --config "${CASE_CONFIG}" sweep >> "${sweep}" 2>&1 || record "${label}" failed "the second sweep exited with an error, see ${sweep}"
+  grep -E "expired VM 't-rl' .* deleted" "${sweep}" | cut -c1-120 \
+    || record "${label}" failed "the sweep after the capture did not delete t-rl, see ${sweep}"
+  vsh dominfo t-rl > /dev/null 2>&1 && record "${label}" failed "t-rl still exists after the sweep that followed the capture"
+  check_capture_locks_free "${label}"
+}
+
+# template-capture-races covers what happens to a capture's mark and volumes when something else touches the VM, on a VM
+# whose 3 GiB of random data make the copy last several seconds. It runs under config-templates.toml with agent_templates
+# on, max_vms 8, host_share_dirs and max_wait_secs 2, which the cases rely on: a call that starts a capture returns after
+# two seconds with the transfer running. The raw-disk cases come first, since no template copy may run while create_vm
+# copies a disk_image. They make t-rm from the raw debian13.img, have its guest write the qcow2 magic and a backing path
+# over the start of its disk, and need the refusal; the second then has this script write a whole qcow2 header with a
+# backing file, as libvirt reads one, from the host. The prepare case imports random3g.img as t-rsrc and makes t-rr (UEFI)
+# and t-rk from it, and then comes one capture each for the race, the kill, and the live capture (see check_capture_race,
+# check_capture_kill and check_capture_live). The unit deletes the VMs and templates and checks that the pool lists what it
+# listed before.
 unit_template_capture_races() {
   local label=template-capture-races cfg=${WORK}/config-template-capture-races.toml header=${WORK}/t-rm-header.bin
   local avail before after free dir
@@ -1893,9 +2081,10 @@ unit_template_capture_races() {
     return
   fi
   if ! { sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 8/' \
-    -e "s|^read_only = false\$|&\nhost_share_dirs = [\"${SHARE}\"]|" "${TESTBED}/config-templates.toml"; } > "${cfg}" \
+    -e "s|^read_only = false\$|&\nhost_share_dirs = [\"${SHARE}\"]|" "${TESTBED}/config-templates.toml" \
+    && printf '\n[limits]\nmax_wait_secs = 2\n'; } > "${cfg}" \
     || ! grep -qxF 'agent_templates = true' "${cfg}" || ! grep -qxF 'max_vms = 8' "${cfg}" \
-    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${cfg}"; then
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${cfg}" || ! grep -qxF 'max_wait_secs = 2' "${cfg}"; then
     record "${label}" failed "could not write ${cfg}"
     return
   fi
@@ -1912,7 +2101,13 @@ unit_template_capture_races() {
   vsh pool-refresh "${POOL}" > /dev/null || record template-capture-magic-header failed "could not refresh the pool"
   [[ -z $(vols_named '^tpl@t-') ]] \
     || record template-capture-magic-header failed "the refused captures left volumes: $(vols_named '^tpl@t-' | tr '\n' ' ')"
+  run_case template-capture-races-prepare "${cfg}"
+  check_capture_race "${cfg}"
+  check_capture_kill "${cfg}"
+  check_capture_live "${cfg}"
+  run_case template-capture-races-after "${cfg}"
   rm -f -- "${WORK:?}/vars.json" "${header}"
+  delete_test_templates "${label}" "${cfg}" t-live t-race t-kill t-rsrc
   vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
   after=$(pool_volumes)
   [[ ${before} == "${after}" ]] \

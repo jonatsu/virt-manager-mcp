@@ -1,0 +1,54 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-rk",
+      "name": "t-kill"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 10
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": "\"result\":\"matched\""
+    }
+  }
+]

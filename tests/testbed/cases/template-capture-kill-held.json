@@ -1,0 +1,29 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rk",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "VM 't-rk' is being captured into template 't-kill'",
+        "try again once the capture has finished"
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-kill"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-kill' is being captured",
+        "try again once the capture has finished"
+      ]
+    }
+  }
+]

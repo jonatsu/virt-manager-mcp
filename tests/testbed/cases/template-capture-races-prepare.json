@@ -1,0 +1,92 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-rsrc",
+      "image": "${share}/random3g.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 30
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "imported template 't-rsrc'"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rr",
+      "template": "t-rsrc",
+      "memory_mib": 512,
+      "start": false,
+      "firmware": "uefi",
+      "secure_boot": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rr' from template 't-rsrc'",
+        "UEFI without Secure Boot"
+      ]
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rr",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-rr': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rr",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rr' is shut off"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rk",
+      "template": "t-rsrc",
+      "memory_mib": 512,
+      "start": false
+    },
+    "expect": {
+      "contains": "created VM 't-rk' from template 't-rsrc'"
+    }
+  }
+]
