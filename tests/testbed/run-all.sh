@@ -1678,12 +1678,86 @@ check_captured_templates() { # template_sha vars_sha
   for vm in t-cs t-cb; do
     [[ -z $(owner_attr "${vm}" capturing) ]] || record "${label}" failed "${vm} keeps a capture mark"
   done
-  for lock in capture-t-capture.lock capture-t-capbios.lock; do
-    capture_lock_free "${HOME}/.cache/virtmanager-mcp/${lock}" || record "${label}" failed "${lock} is still held"
+  # The capture locks are 64 bucket files, one of which a template's name selects, so every one of them must be free.
+  for lock in "${HOME}"/.cache/virtmanager-mcp/capture-[0-9][0-9].lock; do
+    capture_lock_free "${lock}" || record "${label}" failed "${lock##*/} is still held"
   done
 }
 
-# template-capture captures VMs into templates, under config-templates.toml with agent_templates on, max_vms 4 and
+# While a capture copies, polls for $1 seconds what libvirt answers to a rescan of the pool and to a download of the first
+# bytes of a volume, and writes one line per answer to the log $2. libvirt refuses the rescan while a volume copy runs and
+# must not refuse the download, which the checks of a finished copy rely on.
+probe_pool_during_copy() { # seconds log
+  local end=$((SECONDS + $1)) out
+  : > "$2"
+  while ((SECONDS < end)); do
+    if out=$(vsh pool-refresh "${POOL}" 2>&1); then
+      echo "$(date +%T) refresh: ok" >> "$2"
+    else
+      echo "$(date +%T) refresh: ${out//$'\n'/ }" >> "$2"
+    fi
+    if out=$(vsh vol-download --pool "${POOL}" --length 4096 "${TEMPLATE}" /dev/null 2>&1); then
+      echo "$(date +%T) download: ok" >> "$2"
+    else
+      echo "$(date +%T) download: ${out//$'\n'/ }" >> "$2"
+    fi
+    sleep 1
+  done
+}
+
+# Writes the first 4 KiB of a qcow2 image that names /etc/hostname as its backing file to the file $1.
+make_backing_header() { # file
+  local full=$1.full
+  rm -f -- "${full}" \
+    && qemu-img create -q -f qcow2 -b /etc/hostname -F raw "${full}" 1M \
+    && head -c 4096 -- "${full}" > "$1" \
+    && rm -f -- "${full}"
+}
+
+# A capture of t-cr, a VM made from an 8 GiB random image that the unit imports as t-capsrc, copies for long enough that
+# the calls of template-capture-busy.json land inside it. While one template copy runs, a second import or capture is
+# refused, and so are create_vm for a UEFI VM and template_delete, each naming the copy, while the first start of the UEFI
+# VM t-cu, made in the prepare case, still records its firmware. A script loop polls libvirt meanwhile: it must refuse a
+# rescan of the pool with its asynchronous-jobs message and must not refuse a download of a volume's first bytes. The
+# check ends with the templates and the VM deleted. $1 is the config of the unit and $2 its config with max_wait_secs 1.
+check_capture_busy() { # base slow
+  local label=template-capture-busy probe=${WORK}/logs/template-capture-pool-probe.out pid dir free
+  dir=$(pool_path)
+  free=$(df --output=avail -BG -- "${dir}" | tail -n 1 | tr -dc '0-9')
+  if ((free < 30)); then
+    record "${label}" failed "needs 30 GiB free in ${dir}; it has ${free} GiB"
+    return
+  fi
+  if [[ ! -s ${SHARE}/random8g.img ]]; then
+    rm -f -- "${SHARE:?}/random8g.part"
+    if ! dd if=/dev/urandom of="${SHARE}/random8g.part" bs=1M count=8192 status=none \
+      || ! mv -- "${SHARE}/random8g.part" "${SHARE}/random8g.img"; then
+      record "${label}" failed "could not make ${SHARE}/random8g.img"
+      return
+    fi
+  fi
+  printf '{"share": "%s"}\n' "${SHARE}" > "${WORK}/vars.json"
+  run_case template-capture-busy-prepare "$2"
+  probe_pool_during_copy 60 "${probe}" &
+  pid=$!
+  run_case "${label}" "$2"
+  wait "${pid}"
+  rm -f -- "${WORK:?}/vars.json"
+  echo "pool probe: $(grep -c 'refresh: .*asynchronous jobs' "${probe}") rescans refused with the asynchronous-jobs message, $(grep -c 'download: ok' "${probe}") downloads that worked, $(grep -c 'download: [^o]' "${probe}") downloads refused" \
+    | tee -a "${probe}"
+  if grep -q 'download: [^o]' "${probe}"; then
+    record "${label}" failed "libvirt refused a download while a copy ran, see ${probe}"
+  fi
+  if ! grep -q 'refresh: .*asynchronous jobs' "${probe}"; then
+    record "${label}" failed "libvirt never refused a rescan while a copy ran, so the busy-pool calls proved nothing, see ${probe}"
+  fi
+  # t-cu started during the copy, and still has the record of its first start.
+  check_firmware_record t-cu off "${label}"
+  run_case template-capture-busy-after "$1"
+  delete_test_templates "${label}" "$1" t-caprace t-capafter t-capsrc
+}
+
+# template-capture captures VMs into templates, under config-templates.toml with agent_templates on, max_vms 8 and
 # max_wait_secs 1. The prepare case makes t-cs from debian13-uefi, has its guest write a marker file, 1.5 GiB of random data
 # and an EFI variable, refuses a capture while it runs, and shuts it off; it also makes t-cb (BIOS with a TPM) and t-cv
 # (UEFI), which this unit starts once with virsh so that the server's first start did not record its firmware. The
@@ -1694,7 +1768,7 @@ check_captured_templates() { # template_sha vars_sha
 unit_template_capture() {
   local base=${WORK}/config-template-capture.toml gib=${WORK}/config-template-capture-gib.toml
   local count=${WORK}/config-template-capture-count.toml slow=${WORK}/config-template-capture-slow.toml
-  local avail before after template_sha vars_sha free dir
+  local avail before after template_sha vars_sha free dir header=${WORK}/t-cx-vars-header.bin probe pid fmt backing
   avail=$(avail_mib)
   if ((avail < 2048)); then
     record template-capture failed "needs 2048 MiB of available memory; the host has ${avail} MiB"
@@ -1715,16 +1789,21 @@ unit_template_capture() {
     record template-capture failed "the pool holds agent-made templates already, which would change the cap cases"
     return
   fi
-  if ! sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 4/' \
+  if ! sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 8/' \
     "${TESTBED}/config-templates.toml" > "${base}" \
-    || ! grep -qxF 'agent_templates = true' "${base}" || ! grep -qxF 'max_vms = 4' "${base}"; then
+    || ! grep -qxF 'agent_templates = true' "${base}" || ! grep -qxF 'max_vms = 8' "${base}"; then
     record template-capture failed "could not write ${base}"
+    return
+  fi
+  if ! build_share_images; then
+    record template-capture failed "could not build the images in ${SHARE}"
     return
   fi
   if ! sed -e 's/^agent_templates = true$/&\nmax_template_gib = 1/' "${base}" > "${gib}" \
     || ! sed -e 's/^agent_templates = true$/&\nmax_templates = 2/' "${base}" > "${count}" \
-    || ! { cat -- "${base}" && printf '\n[limits]\nmax_wait_secs = 1\n'; } > "${slow}" \
-    || ! grep -qxF 'max_template_gib = 1' "${gib}" || ! grep -qxF 'max_templates = 2' "${count}"; then
+    || ! { sed -e "s|^read_only = false\$|&\nhost_share_dirs = [\"${SHARE}\"]|" "${base}" && printf '\n[limits]\nmax_wait_secs = 1\n'; } > "${slow}" \
+    || ! grep -qxF 'max_template_gib = 1' "${gib}" || ! grep -qxF 'max_templates = 2' "${count}" \
+    || ! grep -qxF "host_share_dirs = [\"${SHARE}\"]" "${slow}"; then
     record template-capture failed "could not write the configs"
     return
   fi
@@ -1743,12 +1822,35 @@ unit_template_capture() {
   fi
   vsh pool-refresh "${POOL}" > /dev/null || record template-capture failed "could not refresh the pool"
   vars_sha=$(vol_sha t-cs.vars) || record template-capture failed "could not read t-cs.vars"
+  # t-cx is a UEFI VM whose first start the server made, so it has its firmware record. Its variables file then gets the
+  # header of a qcow2 image with a backing file, written from the host while the VM is shut off, as a guest with Secure
+  # Boot off could write it into its flash. The capture must refuse it, and nothing may be left of the attempt.
+  run_case template-capture-vars-start "${base}"
+  check_firmware_record t-cx off template-capture-vars-start
+  if make_backing_header "${header}" \
+    && vsh pool-refresh "${POOL}" > /dev/null \
+    && vsh vol-upload --pool "${POOL}" t-cx.vars "${header}" > /dev/null \
+    && vsh pool-refresh "${POOL}" > /dev/null; then
+    probe=$(vsh vol-dumpxml --pool "${POOL}" t-cx.vars)
+    fmt=$(xmllint --xpath 'string(//target/format/@type)' - <<< "${probe}")
+    backing=$(xmllint --xpath 'string(//backingStore/path)' - <<< "${probe}")
+    echo "libvirt reports t-cx.vars after the header write and a rescan: format '${fmt}', backing file '${backing}', capacity $(xmllint --xpath 'string(//capacity)' - <<< "${probe}")" \
+      | tee -a "${WORK}/logs/template-capture-vars.out"
+    run_case template-capture-vars "${base}"
+    vsh pool-refresh "${POOL}" > /dev/null || record template-capture-vars failed "could not refresh the pool"
+    [[ -z $(vols_named '^tpl@t-capvars') ]] \
+      || record template-capture-vars failed "the refused capture left volumes: $(vols_named '^tpl@t-capvars' | tr '\n' ' ')"
+    [[ -z $(owner_attr t-cx capturing) ]] || record template-capture-vars failed "t-cx keeps a capture mark"
+  else
+    record template-capture-vars failed "could not write the doctored header into t-cx.vars"
+  fi
   run_case template-capture-refusals "${gib}"
   run_case template-capture "${slow}"
   check_captured_templates "${template_sha}" "${vars_sha}"
   run_case template-capture-count "${count}"
   run_case template-capture-after "${base}"
   delete_test_templates template-capture "${base}" t-capture t-capbios
+  check_capture_busy "${base}" "${slow}"
   run_case template-capture-delete "${base}"
   vsh pool-refresh "${POOL}" > /dev/null || record template-capture-delete failed "could not refresh the pool"
   after=$(pool_volumes)

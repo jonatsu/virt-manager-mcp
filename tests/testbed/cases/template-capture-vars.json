@@ -1,0 +1,35 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cx",
+      "name": "t-capvars"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "t-cx.vars",
+        "not raw",
+        "qcow2"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cx",
+      "name": "t-capvars"
+    },
+    "expect": {
+      "error": true,
+      "contains": "t-cx.vars"
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "absent": "t-capvars"
+    }
+  }
+]

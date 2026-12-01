@@ -1,0 +1,11 @@
+[
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cr"
+    },
+    "expect": {
+      "contains": "t-cr"
+    }
+  }
+]

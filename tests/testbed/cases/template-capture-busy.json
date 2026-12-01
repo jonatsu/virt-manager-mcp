@@ -1,0 +1,181 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cr",
+      "name": "t-caprace"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-capimp",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": "another import or capture is copying a template"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cb",
+      "name": "t-capbusy"
+    },
+    "expect": {
+      "error": true,
+      "contains": "another import or capture is copying a template"
+    }
+  },
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-cy",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 512,
+      "disk_gib": 1,
+      "firmware": "uefi",
+      "secure_boot": false
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-caprace'",
+        "try again when it finishes"
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-other"
+    },
+    "expect": {
+      "error": true,
+      "contains": "template 't-caprace'"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-cu",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-cu': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cu",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-cu' is shut off"
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 0
+    },
+    "expect": {
+      "contains": "\"result\":\"timed_out\""
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 45
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "captured VM 't-cr' as template 't-caprace'"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-caprace\"",
+        "\"origin\": \"captured\"",
+        "\"incomplete\": []"
+      ]
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-cb",
+      "name": "t-capafter"
+    },
+    "expect": {
+      "contains": "captured VM 't-cb' as template 't-capafter'"
+    }
+  }
+]

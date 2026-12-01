@@ -1,0 +1,22 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-cx",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-cx': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cx",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-cx' is shut off"
+    }
+  }
+]

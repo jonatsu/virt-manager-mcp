@@ -36,7 +36,7 @@
     },
     "expect": {
       "error": true,
-      "contains": "max_transfers"
+      "contains": "another import or capture is copying a template"
     }
   },
   {

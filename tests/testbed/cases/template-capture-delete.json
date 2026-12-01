@@ -25,5 +25,23 @@
     "expect": {
       "contains": "t-cv"
     }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cx"
+    },
+    "expect": {
+      "contains": "t-cx"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cu"
+    },
+    "expect": {
+      "contains": "t-cu"
+    }
   }
 ]

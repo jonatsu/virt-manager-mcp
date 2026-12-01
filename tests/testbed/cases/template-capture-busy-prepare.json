@@ -1,0 +1,56 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-capsrc",
+      "image": "${share}/random8g.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "save": {
+      "transfer": "transfer"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 45
+    }
+  },
+  {
+    "tool": "wait_for",
+    "args": {
+      "conditions": [
+        {
+          "kind": "transfer_done",
+          "transfer": "${transfer}"
+        }
+      ],
+      "timeout_secs": 1
+    },
+    "expect": {
+      "contains": [
+        "\"result\":\"matched\"",
+        "imported template 't-capsrc'"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cr",
+      "template": "t-capsrc",
+      "memory_mib": 512,
+      "start": false
+    },
+    "expect": {
+      "contains": "created VM 't-cr' from template 't-capsrc'"
+    }
+  }
+]
