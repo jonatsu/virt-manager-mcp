@@ -329,22 +329,35 @@ pub struct VarsFile {
     pub head: Vec<u8>,
 }
 
-/// The bytes a standalone qcow2 copy of a disk may take at most: the disk's virtual size `capacity`, a thirty-second of
+/// The bytes a standalone qcow2 copy of a disk can take at most: the disk's virtual size `capacity`, a thirty-second of
 /// it and 64 MiB for qcow2's own tables, which is the room `image::check_head` allows an image file beyond its data.
-///
-/// The plan's `allocated` bytes, the chain's allocation, are no bound: a standalone copy writes every cluster that any
-/// element of the chain holds in full, so a chain with a compressed element, such as a compressed cloud image, grows
-/// when it is copied. On the test bed's Debian template the copy of a 3 GiB disk took 2.49 GiB where the chain held
-/// 2.16. The virtual size is the one bound that always holds, and `max_disk_gib` caps it. `allocated` still sets the
-/// floor, for a disk whose chain somehow holds more than its virtual size.
+/// `allocated` sets the floor, for a disk whose chain somehow holds more than its virtual size.
 pub fn disk_copy_limit(allocated: u64, capacity: u64) -> u64 {
     let data = allocated.max(capacity);
     data.saturating_add(data / image::QCOW2_METADATA_DIVISOR)
         .saturating_add(image::QCOW2_METADATA_FLOOR)
 }
 
-/// Refuses a copy that took more than `limit` bytes, so a copy that grew beyond what any disk of its size can take,
-/// for instance because the wrong volume was copied, is abandoned.
+/// The share of the boot disk's copy is the chain's allocation and this fraction of it more.
+const COPY_MARGIN_DIVISOR: u64 = 4;
+
+/// The bytes a capture counts for the boot disk's copy against `manage.max_template_gib` and the free space, reserves
+/// while the copy runs, and lets the copy take before it is abandoned: `allocated`, the chain's allocation, a quarter
+/// more and 64 MiB for qcow2's tables, but never more than `disk_copy_limit`.
+///
+/// The allocation alone undershoots: a standalone copy writes every cluster that any element of the chain holds in
+/// full, so a chain with a compressed element, such as a compressed cloud image, grows when it is copied. On the test
+/// bed's Debian template the copy of a 3 GiB disk took 2.49 GiB where the chain held 2.16, about 15% more. A copy that
+/// grows by more than a quarter is abandoned, and its error names the bytes it took.
+pub fn disk_space(allocated: u64, capacity: u64) -> u64 {
+    allocated
+        .saturating_add(allocated / COPY_MARGIN_DIVISOR)
+        .saturating_add(image::QCOW2_METADATA_FLOOR)
+        .min(disk_copy_limit(allocated, capacity))
+}
+
+/// Refuses a copy that took more than `limit` bytes, the share the capture counted and reserved for it, so that the
+/// caps and the free space hold.
 ///
 /// # Errors
 ///
@@ -352,7 +365,8 @@ pub fn disk_copy_limit(allocated: u64, capacity: u64) -> u64 {
 pub fn check_copy_size(what: &str, allocated: u64, limit: u64) -> Result<()> {
     if allocated > limit {
         bail!(
-            "{what} took {} GiB, more than the {} GiB the capture was checked and reserved for, so it was not kept",
+            "{what} took {} GiB, more than the {} GiB the capture was checked and reserved for, so it was not kept; \
+             the chain grew more than a quarter when copied, which a compressed backing image can cause",
             image::gib_text(allocated),
             image::gib_text(limit)
         );
@@ -373,8 +387,8 @@ pub struct BootDisk {
     pub qcow2_magic: bool,
     /// The volume's capacity in bytes, which a VM made from the template gets as its disk's virtual size.
     pub capacity: u64,
-    /// The bytes allocated to the volume and every volume of its backing chain, which is what a standalone copy may
-    /// take at most.
+    /// The bytes allocated to the volume and every volume of its backing chain. A standalone copy can take more, so
+    /// the plan counts `disk_space` of it.
     pub allocated: u64,
 }
 
@@ -428,7 +442,7 @@ pub struct Plan {
     /// The bytes the copy may take at most: `disk_space` and `vars_space`. The caps and the free space were checked
     /// against it, and the reservation holds it.
     pub space: u64,
-    /// The share of `space` for the boot disk's copy: its allocation with its chain.
+    /// The share of `space` for the boot disk's copy, which the copy may take before it is abandoned (`disk_space`).
     pub disk_space: u64,
     /// The share of `space` for the variables' copy: `MAX_VARS_BYTES` for a UEFI VM, 0 for a BIOS VM.
     pub vars_space: u64,
@@ -506,10 +520,12 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     } else {
         0
     };
-    let space = boot.allocated.saturating_add(vars_space);
+    let disk = disk_space(boot.allocated, boot.capacity);
+    let space = disk.saturating_add(vars_space);
     let holds = format!(
-        "the boot disk, with its backing chain, holds {} GiB{}",
+        "the boot disk, with its backing chain, holds {} GiB and its copy may take {} GiB{}",
         image::gib_text(boot.allocated),
+        image::gib_text(disk),
         if vars_space == 0 {
             ""
         } else {
@@ -521,7 +537,7 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     Ok(Plan {
         boot_target: boot.target.clone(),
         space,
-        disk_space: boot.allocated,
+        disk_space: disk,
         vars_space,
         firmware,
     })
@@ -1088,8 +1104,8 @@ mod tests {
             plan,
             Plan {
                 boot_target: "vda".into(),
-                space: 10 * GIB,
-                disk_space: 10 * GIB,
+                space: 12 * GIB + GIB / 2 + (64 << 20),
+                disk_space: 12 * GIB + GIB / 2 + (64 << 20),
                 vars_space: 0,
                 firmware: None,
             }
@@ -1097,26 +1113,10 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_held_to_its_share_plus_the_room_of_qcow2_tables() {
-        // A 10 GiB disk may take a thirty-second more, 320 MiB, and 64 MiB beyond that, whatever its chain holds.
+    fn a_copy_is_held_to_its_chain_and_a_quarter_more_within_the_room_any_copy_of_the_disk_needs() {
+        // A 10 GiB disk can take a thirty-second more, 320 MiB, and 64 MiB beyond that, whatever its chain holds.
         let limit = disk_copy_limit(2 * GIB, 10 * GIB);
         assert_eq!(limit, 10 * GIB + 10 * GIB / 32 + (64 << 20));
-        // A chain with a compressed element grows when copied: 2.16 GiB of chain became 2.49 GiB on the test bed.
-        check_copy_size(
-            "the copy",
-            GIB * 5 / 2,
-            disk_copy_limit(GIB * 216 / 100, 3 * GIB),
-        )
-        .unwrap();
-        check_copy_size("the copy", limit, limit).unwrap();
-        let msg = format!(
-            "{:#}",
-            check_copy_size("the copy", limit + 1, limit).unwrap_err()
-        );
-        assert!(
-            msg.contains("the copy took") && msg.contains("GiB"),
-            "{msg}"
-        );
         // A chain that holds more than the disk's virtual size sets the floor, and an empty disk still has tables.
         assert_eq!(
             disk_copy_limit(12 * GIB, 10 * GIB),
@@ -1124,6 +1124,27 @@ mod tests {
         );
         assert_eq!(disk_copy_limit(0, 0), 64 << 20);
         assert_eq!(disk_copy_limit(u64::MAX, u64::MAX), u64::MAX);
+
+        // The share is the chain, a quarter more and 64 MiB of tables.
+        let share = disk_space(2 * GIB, 10 * GIB);
+        assert_eq!(share, 2 * GIB + GIB / 2 + (64 << 20));
+        // A chain with a compressed element grows when copied: 2.16 GiB of chain became 2.49 GiB on the test bed.
+        let debian = disk_space(GIB * 216 / 100, 3 * GIB);
+        check_copy_size("the copy", GIB * 249 / 100, debian).unwrap();
+        check_copy_size("the copy", share, share).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_copy_size("the copy", share + 1, share).unwrap_err()
+        );
+        assert!(
+            msg.contains("the copy took 2.56 GiB, more than the 2.56 GiB")
+                && msg.contains("compressed backing image"),
+            "{msg}"
+        );
+        // A chain near the disk's virtual size is held to what any copy of the disk can take, never more.
+        assert_eq!(disk_space(9 * GIB, 10 * GIB), limit);
+        assert_eq!(disk_space(0, 0), 64 << 20);
+        assert_eq!(disk_space(u64::MAX, u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -1133,8 +1154,8 @@ mod tests {
             plan,
             Plan {
                 boot_target: "vda".into(),
-                space: 10 * GIB + MAX_VARS_BYTES,
-                disk_space: 10 * GIB,
+                space: 12 * GIB + GIB / 2 + (64 << 20) + MAX_VARS_BYTES,
+                disk_space: 12 * GIB + GIB / 2 + (64 << 20),
                 vars_space: MAX_VARS_BYTES,
                 firmware: Some(FirmwareRecord {
                     code: "/usr/share/OVMF/OVMF_CODE_4M.fd".into(),
@@ -1225,21 +1246,31 @@ mod tests {
     #[test]
     fn the_variables_bound_is_part_of_a_uefi_capture_space() {
         let mut tight = config();
+        let disk = disk_space(10 * GIB, 20 * GIB);
         // The disk alone fits the free space, the disk and the variables bound do not.
         let mut facts = uefi();
-        facts.pool.free = 10 * GIB + MAX_VARS_BYTES - 1;
+        facts.pool.free = disk + MAX_VARS_BYTES - 1;
         let msg = refusal(&facts, &tight);
         assert!(msg.contains("free"), "{msg}");
-        facts.pool.free = 10 * GIB + MAX_VARS_BYTES;
+        facts.pool.free = disk + MAX_VARS_BYTES;
         check(&facts, &tight).unwrap();
         // A BIOS VM has no variables to count.
         let mut bios_facts = bios();
-        bios_facts.pool.free = 10 * GIB;
+        bios_facts.pool.free = disk;
         check(&bios_facts, &tight).unwrap();
         // The same holds for the template cap, which counts the whole copy.
-        tight.manage.max_template_gib = 10;
-        check(&bios(), &tight).unwrap();
-        let msg = refusal(&uefi(), &tight);
+        tight.manage.max_template_gib = 13;
+        let in_flight = 13 * GIB - disk;
+        let bios_facts = CaptureFacts {
+            template_bytes: in_flight,
+            ..bios()
+        };
+        check(&bios_facts, &tight).unwrap();
+        let facts = CaptureFacts {
+            template_bytes: in_flight,
+            ..uefi()
+        };
+        let msg = refusal(&facts, &tight);
         assert!(msg.contains("max_template_gib"), "{msg}");
     }
 
@@ -1490,16 +1521,17 @@ mod tests {
         config.manage.max_template_gib = 20;
         let mut facts = bios();
         facts.pool.template_volumes = vec![vol("tpl@a.qcow2", 6), vol("tpl@a.meta", 0)];
-        facts.template_bytes = 4 * GIB;
-        // 6 on disk, 4 in flight and 10 for the copy make exactly the cap, which passes.
+        facts.template_bytes = 4 * GIB - (64 << 20);
+        facts.boot.as_mut().unwrap().allocated = 8 * GIB;
+        // 6 on disk, 4 less 64 MiB in flight, and 8 for the chain with a quarter and 64 MiB more for the copy make
+        // exactly the cap, which passes.
         check(&facts, &config).unwrap();
-        facts.boot.as_mut().unwrap().allocated = 10 * GIB + 1;
+        facts.boot.as_mut().unwrap().allocated = 8 * GIB + 4;
         let msg = refusal(&facts, &config);
         assert!(
             msg.contains("occupy 6.00 GiB")
-                && msg.contains("imports that are running have reserved 4.00 GiB")
-                && msg.contains("boot disk")
-                && msg.contains("10.00 GiB")
+                && msg.contains("imports that are running have reserved 3.94 GiB")
+                && msg.contains("boot disk, with its backing chain, holds 8.00 GiB and its copy may take 10.06 GiB")
                 && msg.contains("manage.max_template_gib = 20"),
             "{msg}"
         );
@@ -1508,14 +1540,15 @@ mod tests {
     #[test]
     fn the_copy_must_fit_the_free_space_for_an_ordinary_user() {
         let mut facts = bios();
-        facts.pool.free = 10 * GIB;
+        // The chain holds 10 GiB, so the copy may take 12.5 GiB and 64 MiB.
+        facts.pool.free = 12 * GIB + GIB / 2 + (64 << 20);
         check(&facts, &config()).unwrap();
-        facts.pool.free = 10 * GIB - 1;
+        facts.pool.free -= 1;
         let msg = refusal(&facts, &config());
         assert!(
             msg.contains("boot disk")
                 && msg.contains("free for an ordinary user")
-                && msg.contains("10.00 GiB"),
+                && msg.contains("12.56 GiB"),
             "{msg}"
         );
     }

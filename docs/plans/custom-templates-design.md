@@ -143,7 +143,10 @@ flowchart LR
      boot disk whose first 4 KiB, read through a download stream, begin with the qcow2 magic. A guest writes its own
      raw disk, and libvirt would probe such a disk as a qcow2 that names a backing file of the guest's choosing;
    - a name in use, and a capture that would pass `max_templates`, `max_template_gib` or the free space. The space
-     estimate is the boot disk's allocated size, its chain included, plus 8 MiB for the variables of a UEFI VM.
+     estimate is the boot disk's allocated size, its chain included, a quarter more and 64 MiB for qcow2's tables, at
+     most the disk's virtual size with that room, plus 8 MiB for the variables of a UEFI VM. A standalone copy of a
+     chain with a compressed element grows; the quarter covers the 15% seen on the test bed. The capture reserves the
+     estimate while it copies, and abandons a copy that takes more.
 2. The mark is a `capturing` attribute on the VM's owner element, holding the template name, the capture's ID, its start
    time, and the uid and lock path of the process that holds it. A mark is live while that capture lock is held. A
    process with the same uid and lock path that finds the lock free treats the mark as stale, ignores it, and clears it;

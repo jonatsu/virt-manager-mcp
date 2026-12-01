@@ -313,9 +313,10 @@ The call refuses, with nothing changed, in these cases:
   disk outside `manage.disk_pool`, with a backing file outside it, or above `manage.max_disk_gib`;
 - the name is in use, `manage.max_templates` or `manage.max_template_gib` would be passed, counting the space of the
   imports and captures that run, or the copy does not fit the pool's free space for an ordinary user. The estimate is
-  the boot disk's allocated size with its backing chain, and 8 MiB more for a UEFI VM's variables. A chain with a
-  compressed element, such as a compressed cloud image, takes more space as a standalone copy than it does stored, so
-  the copy can pass the estimate, up to the disk's virtual size;
+  the boot disk's allocated size with its backing chain, a quarter more and 64 MiB for qcow2's tables, but no more
+  than the disk's virtual size with that room, and 8 MiB more for a UEFI VM's variables. The quarter is there because
+  a chain with a compressed element, such as a compressed cloud image, takes more space as a standalone copy than it
+  does stored. A copy that takes more than its estimate is deleted, and the error names the bytes it took;
 - libvirt is older than 10.10.
 
 Under the management lock the call takes the capture lock, one of 64 files `~/.cache/virtmanager-mcp/capture-NN.lock`

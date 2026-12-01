@@ -57,8 +57,7 @@ struct Job {
     source_vars: Option<String>,
     /// The boot disk's capacity in bytes.
     capacity: u64,
-    /// The bytes the boot disk's copy may take at most: its virtual size and the room qcow2's own tables need
-    /// (`capture::disk_copy_limit`).
+    /// The bytes the boot disk's copy may take at most: its share of the plan's space (`capture::disk_space`).
     disk_limit: u64,
     /// The bytes the variables' copy may take at most: its share of the plan's space.
     vars_limit: u64,
@@ -551,7 +550,7 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
             .uefi
             .then(|| volnames::vars_name(&gathered.facts.vm)),
         capacity: boot.capacity,
-        disk_limit: capture::disk_copy_limit(plan.disk_space, boot.capacity),
+        disk_limit: plan.disk_space,
         vars_limit: plan.vars_space,
         stamps: gathered.stamps.clone(),
         mark: Mark {
@@ -953,7 +952,7 @@ mod tests {
             source_volume: "t-src.qcow2".into(),
             source_vars: uefi.then(|| "t-src.vars".into()),
             capacity: 8 << 30,
-            disk_limit: capture::disk_copy_limit(3 << 30, 8 << 30),
+            disk_limit: plan(uefi).disk_space,
             vars_limit: if uefi { 8 << 20 } else { 0 },
             stamps: Stamps {
                 disk: Some("1.5".into()),
