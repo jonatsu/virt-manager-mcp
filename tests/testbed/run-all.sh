@@ -1741,15 +1741,20 @@ check_captured_templates() { # template_sha vars_sha
 
 # After template-captured.json made t-cd1 and t-cd2 from the captured template t-capture: each VM's persistent definition
 # is the explicit loader form (no firmware attribute and no <firmware> features, a secure pflash loader that is the code
-# file t-cs ran with, and an <nvram> whose template is tpl@t-capture.vars and whose file is the VM's own <vm>.vars in
+# file t-cs ran with, as t-cs's own owner element records it, and an <nvram> whose template is tpl@t-capture.vars and whose file is the VM's own <vm>.vars in
 # the pool); its owner element carries the template's name, the capture ID that the capture replied with ($2 reads it
 # from vars.json), the code path and its SHA-256; its variables file exists; and the template's variables did not
 # change. $1 is the SHA-256 of tpl@t-capture.vars before the VMs, which is that of t-cs's variables.
 check_captured_vms() { # vars_sha
-  local label=template-captured vm xml code sum id pool
+  local label=template-captured vm xml code sum id pool src_code src_sum
   pool=$(pool_path)
   id=$(jq -r '.transfer // empty' "${WORK}/vars.json")
   [[ -n ${id} ]] || record "${label}" failed "vars.json holds no capture ID"
+  # The file t-cs ran with, as the owner element of t-cs recorded at its first start, which the capture copied into the
+  # template's record. The VMs must run that file, as their definitions and their own records say.
+  src_code=$(owner_attr t-cs firmware_code)
+  src_sum=$(owner_attr t-cs firmware_sha256)
+  [[ -n ${src_code} && -n ${src_sum} ]] || record "${label}" failed "t-cs's owner element holds no firmware record"
   vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
   for vm in t-cd1 t-cd2; do
     xml=${WORK}/${vm}.captured.xml
@@ -1770,11 +1775,11 @@ check_captured_vms() { # vars_sha
       || record "${label}" failed "${vm} has a secure loader without <smm state='on'/>"
     [[ $(owner_attr "${vm}" template) == t-capture && $(owner_attr "${vm}" capture_id) == "${id}" ]] \
       || record "${label}" failed "${vm}'s owner element does not name template t-capture and capture ID '${id}'"
-    [[ -n ${code} && $(owner_attr "${vm}" firmware_code) == "${code}" ]] \
-      || record "${label}" failed "${vm}'s firmware_code is not the definition's loader '${code}'"
+    [[ -n ${code} && ${code} == "${src_code}" && $(owner_attr "${vm}" firmware_code) == "${src_code}" ]] \
+      || record "${label}" failed "${vm}'s loader '${code}' or firmware_code is not the file t-cs ran with, '${src_code}'"
     sum=$(sha256sum -- "${code}" | cut -d' ' -f1)
-    [[ -n ${sum} && $(owner_attr "${vm}" firmware_sha256) == "${sum}" ]] \
-      || record "${label}" failed "${vm}'s firmware_sha256 is not the SHA-256 of ${code}"
+    [[ -n ${sum} && ${sum} == "${src_sum}" && $(owner_attr "${vm}" firmware_sha256) == "${sum}" ]] \
+      || record "${label}" failed "${vm}'s firmware_sha256 is not the SHA-256 of ${code} that t-cs recorded, '${src_sum}'"
     has_vol "${vm}.vars" || record "${label}" failed "${vm}.vars is not in the pool"
     echo "${vm}: loader ${code}, owner capture_id $(owner_attr "${vm}" capture_id)"
   done
