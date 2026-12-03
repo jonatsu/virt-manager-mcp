@@ -6,6 +6,8 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-03
+
 ### Added
 
 - `template_create` imports a raw or qcow2 image from `host_share_dirs` as a template, in the background. It is shown
@@ -399,4 +401,5 @@ The first release of this fork. It covers every change since upstream's `v1.0`, 
 [0.5.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.4.0...v0.5.0
 [0.5.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.0...v0.5.1
 [0.6.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.1...v0.6.0
-[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.0...HEAD
+[0.6.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.0...v0.6.1
+[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.1...HEAD
