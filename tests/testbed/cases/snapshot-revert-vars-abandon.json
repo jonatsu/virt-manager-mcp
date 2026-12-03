@@ -1,0 +1,25 @@
+[
+  {
+    "tool": "snapshot_revert",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1",
+      "abandon": true
+    },
+    "expect": {
+      "contains": "rolled back the unfinished revert of 't-rv' to snapshot 's1'; restored its variables from t-rv@@revert@s1.vars"
+    }
+  },
+  {
+    "tool": "snapshot_revert",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1",
+      "abandon": true
+    },
+    "expect": {
+      "error": true,
+      "contains": "VM 't-rv' has no unfinished revert to snapshot 's1'"
+    }
+  }
+]

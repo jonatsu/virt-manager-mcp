@@ -1,0 +1,134 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rt",
+      "template": "debian13-tpm"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rt' from template 'debian13-tpm'",
+        "; TPM",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rt",
+      "command": "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tpm2-tools > /dev/null && tpm2_getcap handles-persistent | wc -l",
+      "timeout_secs": 300
+    },
+    "expect": {
+      "contains": "\"exit_code\":0"
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rt",
+      "command": "tpm2_createprimary -C o -c /tmp/rt-a.ctx > /dev/null && tpm2_evictcontrol -C o -c /tmp/rt-a.ctx 0x81010011 && echo made-a"
+    },
+    "expect": {
+      "contains": "made-a"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rt"
+    },
+    "expect": {
+      "contains": "VM 't-rt' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-rt",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "; saved its variables as t-rt@s1.vars; saved its TPM state as t-rt@s1.tpm"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rt",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-rt': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rt",
+      "command": "tpm2_createprimary -C o -c /tmp/rt-b.ctx > /dev/null && tpm2_evictcontrol -C o -c /tmp/rt-b.ctx 0x81010012 && echo made-b"
+    },
+    "expect": {
+      "contains": "made-b"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rt"
+    },
+    "expect": {
+      "contains": "VM 't-rt' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_revert",
+    "args": {
+      "vm": "t-rt",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "restored its variables from t-rt@s1.vars; restored its TPM state from t-rt@s1.tpm; the VM is now shutoff"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rt",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-rt': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rt",
+      "command": "for h in 0x81010011 0x81010012; do if tpm2_getcap handles-persistent | grep -q $h; then echo $h-present; else echo $h-absent; fi; done"
+    },
+    "expect": {
+      "contains": [
+        "0x81010011-present",
+        "0x81010012-absent"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rt",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rt' is shut off"
+    }
+  }
+]

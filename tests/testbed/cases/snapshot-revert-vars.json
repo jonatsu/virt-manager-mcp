@@ -1,0 +1,159 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rv",
+      "template": "debian13-uefi",
+      "memory_mib": 768
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rv' from template 'debian13-uefi'",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rv",
+      "command": "printf '\\007\\000\\000\\000value-a' > /sys/firmware/efi/efivars/VmmRevA-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && echo written-a"
+    },
+    "expect": {
+      "contains": "written-a"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "contains": "VM 't-rv' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "created snapshot 's1' of 't-rv' (shutoff); saved its variables as t-rv@s1.vars"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rv",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-rv': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rv",
+      "command": "printf '\\007\\000\\000\\000value-b' > /sys/firmware/efi/efivars/VmmRevB-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && echo written-b"
+    },
+    "expect": {
+      "contains": "written-b"
+    }
+  },
+  {
+    "tool": "snapshot_revert",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "VM 't-rv' is running, and snapshot 's1' has saved state (t-rv@s1.vars)",
+        "run stop_vm first"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rv",
+      "command": "ls /sys/firmware/efi/efivars | grep -c '^VmmRev'"
+    },
+    "expect": {
+      "contains": "2\n"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "contains": "VM 't-rv' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_revert",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": [
+        "reverted 't-rv' to snapshot 's1'; restored its variables from t-rv@s1.vars; the VM is now shutoff"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "matches": "\"unfinished_reverts\": \\[\\]",
+      "absent": "@@revert@"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rv",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-rv': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rv",
+      "command": "for n in A B; do if [ -e /sys/firmware/efi/efivars/VmmRev$n-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo $n-present; else echo $n-absent; fi; done"
+    },
+    "expect": {
+      "contains": [
+        "A-present",
+        "B-absent"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rv",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rv' is shut off"
+    }
+  }
+]

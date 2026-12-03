@@ -1,0 +1,21 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "error": true,
+      "contains": "unfinished revert to snapshot 's1'"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "contains": "deleted VM 't-rv'"
+    }
+  }
+]

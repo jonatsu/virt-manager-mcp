@@ -39,7 +39,7 @@ readonly UNITS=(
   smoke guest-agent-and-snapshots lifecycle-guardrails write-file-mode exec-args transfer-file transfer-push
   transfer-pull transfer-background addresses console-reopen console-stall
   start-vm-waits-for-agent console-closed-on-power-off console-after-start screenshot-region screen-settled
-  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm snapshot-vars templates-expiry
+  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm snapshot-vars snapshot-revert-vars templates-expiry
   templates-expiry-command
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
@@ -65,6 +65,7 @@ declare -A MEMBERS=(
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
   ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm tpm-refused"
   ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-hand snapshot-vars-tpm snapshot-vars-tpm-delete"
+  ["snapshot-revert-vars"]="snapshot-revert-vars snapshot-revert-vars-journal snapshot-revert-vars-abandon snapshot-revert-vars-abandon-after snapshot-revert-vars-delete snapshot-revert-tpm snapshot-revert-tpm-delete"
   ["jobs"]="jobs jobs-reopen"
   ["diag-stats"]="diag-stats diag-stats-read-only diag-stats-after"
   ["transfer-pull"]="transfer-pull transfer-pull-caps"
@@ -900,6 +901,86 @@ unit_snapshot_vars() {
   vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-tpm-delete failed "could not refresh the pool"
   left=$(vols_named '^t-sp')
   [[ -z ${left} ]] || record snapshot-vars-tpm-delete failed "volumes of t-sp remain: ${left//$'\n'/ }"
+}
+
+# Snapshot revert with a journal. t-rv, a UEFI VM from debian13-uefi, gets a guest variable A, a snapshot s1 and a
+# variable B; a revert of the running VM is refused, and after stop_vm the revert leaves A and not B. Then run-all.sh
+# plays the part of a revert that was cut short, with `virsh vol-clone` of t-rv.vars as the journal t-rv@@revert@s1.vars:
+# start_vm, snapshot_create, configure_vm and snapshot_delete refuse naming s1, the read-only calls show the journal, and
+# a repeated snapshot_revert completes. After a variable C and snapshot_delete of s1, a second journal, cloned from a copy
+# of the variables as they were with A alone, is rolled back by abandon: t-rv.vars equals that copy again, and C is gone.
+# A third journal goes with delete_vm. The copy is named t-rv@@keep.vars, which no tool derives, and is deleted here.
+# Runs under config-templates.toml with max_vms = 4.
+unit_snapshot_revert_vars() {
+  local config=${WORK}/config-snapshot-revert.toml avail left journal='t-rv@@revert@s1.vars' keep='t-rv@@keep.vars'
+  if ! sed 's/^max_vms = 3$/max_vms = 4/' "${TESTBED}/config-templates.toml" > "${config}" \
+    || ! grep -qxF 'max_vms = 4' "${config}"; then
+    record snapshot-revert-vars failed "could not write ${config}"
+    return
+  fi
+  avail=$(avail_mib)
+  if ((avail < 1024)); then
+    record snapshot-revert-vars failed "needs 1024 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  run_case snapshot-revert-vars "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars failed "could not refresh the pool"
+  has_vol t-rv@s1.vars || record snapshot-revert-vars failed "t-rv@s1.vars is not in the pool"
+  has_vol "${journal}" && record snapshot-revert-vars failed "the journal remains after a whole revert"
+  owned_by_qemu t-rv.vars || record snapshot-revert-vars failed "t-rv.vars is not owned by the QEMU user after the revert"
+  if ! vsh vol-clone --pool "${POOL}" t-rv.vars "${journal}" > /dev/null \
+    || ! vsh vol-clone --pool "${POOL}" t-rv.vars "${keep}" > /dev/null; then
+    record snapshot-revert-vars-journal failed "could not clone t-rv.vars into the journal"
+    return
+  fi
+  run_case snapshot-revert-vars-journal "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars-journal failed "could not refresh the pool"
+  has_vol "${journal}" && record snapshot-revert-vars-journal failed "the journal remains after the repeated revert"
+  has_vol t-rv@s1.vars && record snapshot-revert-vars-journal failed "t-rv@s1.vars remains after snapshot_delete"
+  vols_equal t-rv.vars "${keep}" && record snapshot-revert-vars-journal failed "t-rv.vars did not change when C was written"
+  if ! vsh vol-clone --pool "${POOL}" "${keep}" "${journal}" > /dev/null; then
+    record snapshot-revert-vars-abandon failed "could not clone ${keep} into the journal"
+    return
+  fi
+  run_case snapshot-revert-vars-abandon "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars-abandon failed "could not refresh the pool"
+  has_vol "${journal}" && record snapshot-revert-vars-abandon failed "the journal remains after abandon"
+  vols_equal t-rv.vars "${keep}" || record snapshot-revert-vars-abandon failed "t-rv.vars differs from the journal's content after abandon"
+  owned_by_qemu t-rv.vars || record snapshot-revert-vars-abandon failed "t-rv.vars is not owned by the QEMU user after abandon"
+  run_case snapshot-revert-vars-abandon-after "${config}"
+  if ! vsh vol-clone --pool "${POOL}" t-rv.vars "${journal}" > /dev/null; then
+    record snapshot-revert-vars-delete failed "could not clone t-rv.vars into the journal"
+    return
+  fi
+  run_case snapshot-revert-vars-delete "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars-delete failed "could not refresh the pool"
+  left=$(vols_named '^t-rv')
+  [[ ${left} == "${keep}" ]] || record snapshot-revert-vars-delete failed "volumes of t-rv remain besides ${keep}: ${left//$'\n'/ }"
+  vsh vol-delete --pool "${POOL}" "${keep}" > /dev/null || record snapshot-revert-vars-delete failed "could not delete ${keep}"
+  vsh dominfo t-rv > /dev/null 2>&1 && record snapshot-revert-vars-delete failed "t-rv is still defined"
+
+  # The TPM part needs the TPM gate, and a guest that can install tpm2-tools, which takes the network.
+  if ! tpm_gate_passes; then
+    for left in snapshot-revert-tpm snapshot-revert-tpm-delete; do record "${left}" skipped "the TPM gate fails on this host"; done
+    return
+  fi
+  if ! curl -fsI --max-time 10 http://deb.debian.org/debian/ > /dev/null 2>&1; then
+    for left in snapshot-revert-tpm snapshot-revert-tpm-delete; do
+      record "${left}" skipped "the host cannot reach deb.debian.org, so the guest cannot install tpm2-tools"
+    done
+    return
+  fi
+  run_case snapshot-revert-tpm "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-tpm failed "could not refresh the pool"
+  has_vol t-rt@s1.tpm || record snapshot-revert-tpm failed "t-rt@s1.tpm is not in the pool"
+  owned_by_swtpm t-rt.tpm || record snapshot-revert-tpm failed "t-rt.tpm is not owned by the swtpm user with mode 0600 after the revert"
+  owned_by_qemu t-rt.vars || record snapshot-revert-tpm failed "t-rt.vars is not owned by the QEMU user after the revert"
+  has_vol 't-rt@@revert@s1.tpm' && record snapshot-revert-tpm failed "the TPM journal remains after a whole revert"
+  has_vol 't-rt@@revert@s1.vars' && record snapshot-revert-tpm failed "the variables journal remains after a whole revert"
+  run_case snapshot-revert-tpm-delete "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-tpm-delete failed "could not refresh the pool"
+  left=$(vols_named '^t-rt')
+  [[ -z ${left} ]] || record snapshot-revert-tpm-delete failed "volumes of t-rt remain: ${left//$'\n'/ }"
 }
 
 unit_templates_expiry() {
@@ -2336,6 +2417,7 @@ run_unit() {
     uefi-vars-outside) unit_uefi_vars_outside ;;
     tpm) unit_tpm ;;
     snapshot-vars) unit_snapshot_vars ;;
+    snapshot-revert-vars) unit_snapshot_revert_vars ;;
     templates-expiry) unit_templates_expiry ;;
     templates-expiry-command) unit_templates_expiry_command ;;
     templates-outside-disk) unit_templates_outside_disk ;;

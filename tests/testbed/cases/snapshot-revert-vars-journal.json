@@ -1,0 +1,135 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "VM 't-rv' has an unfinished revert to snapshot 's1' (journal t-rv@@revert@s1.vars)",
+        "with abandon: true"
+      ]
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s2"
+    },
+    "expect": {
+      "error": true,
+      "contains": "unfinished revert to snapshot 's1'"
+    }
+  },
+  {
+    "tool": "configure_vm",
+    "args": {
+      "vm": "t-rv",
+      "memory_mib": 512
+    },
+    "expect": {
+      "error": true,
+      "contains": "unfinished revert to snapshot 's1'"
+    }
+  },
+  {
+    "tool": "snapshot_delete",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "error": true,
+      "contains": "unfinished revert to snapshot 's1'"
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "matches": "\"unfinished_reverts\": \\[\\s*\"s1\"\\s*\\]",
+      "contains": "\"t-rv@@revert@s1.vars\""
+    }
+  },
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "contains": [
+        "\"name\": \"s1\"",
+        "unfinished revert to snapshot 's1' (journal t-rv@@revert@s1.vars)"
+      ]
+    }
+  },
+  {
+    "tool": "snapshot_revert",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "reverted 't-rv' to snapshot 's1'; restored its variables from t-rv@s1.vars; the VM is now shutoff"
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "matches": "\"unfinished_reverts\": \\[\\]",
+      "absent": "@@revert@"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rv",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "VM 't-rv': started",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rv",
+      "command": "printf '\\007\\000\\000\\000value-c' > /sys/firmware/efi/efivars/VmmRevC-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && echo written-c"
+    },
+    "expect": {
+      "contains": "written-c"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "contains": "VM 't-rv' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_delete",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": [
+        "deleted snapshot 's1' of 't-rv'",
+        "; deleted the saved state t-rv@s1.vars"
+      ]
+    }
+  }
+]
