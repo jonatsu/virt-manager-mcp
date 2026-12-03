@@ -1468,6 +1468,7 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
             (Some(captured), true) => Some(templates::plan_firmware(
                 &vm.template,
                 captured,
+                hw.secure_boot,
                 &firmware::DESCRIPTOR_DIRS.map(Path::new),
             )?),
             _ => None,
@@ -1657,6 +1658,12 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
     hv.with_conn(|conn| {
         // 1. Everything that can fail without changing anything.
         let template = templates::resolve(conn, m, &template_name)?;
+        templates::check_reset_capture(
+            name,
+            &template_name,
+            owner.capture_id.as_deref(),
+            template.capture_id.as_deref(),
+        )?;
         let pool = disk_pool(conn, m)?;
         let (old_overlay_name, _) = generation_volumes(name, generation);
         let old_overlay = StorageVol::lookup_by_name(&pool, &old_overlay_name).map_err(|e| {
@@ -1869,6 +1876,45 @@ fn with_firmware_record(xml: &str, path: &str, sha256: &str) -> Result<String> {
             ..owner
         },
     )
+}
+
+/// `xml` with the firmware record of a VM made from a captured template replaced by the code file `path` and its
+/// SHA-256 `sha256`, which libvirt resolved at the VM's first start. The record of such a VM exists from the create,
+/// and the file may have changed since. The other attributes stay. Refuses a definition without an owner element,
+/// which no record may create, and an owner element without a capture ID or without a record, which are not this case.
+fn refresh_firmware_record(xml: &str, path: &str, sha256: &str) -> Result<String> {
+    let owner = owner_in_domain_xml(xml)?.ok_or_else(|| anyhow!("the VM has no owner element"))?;
+    if owner.capture_id.is_none() || !owner.has_firmware_record() {
+        bail!("the VM's owner element has no capture ID and firmware record to refresh");
+    }
+    replace_owner(
+        xml,
+        &Owner {
+            firmware_code: Some(path.to_string()),
+            firmware_sha256: Some(sha256.to_string()),
+            ..owner
+        },
+    )
+}
+
+/// The definition to redefine at a first start that found code file `path` with SHA-256 `sha256`, or `None` when it
+/// needs none: a VM without a record takes it (`with_firmware_record`), and a VM from a captured template, whose record
+/// the create wrote, takes it only when the file or its hash differs (`refresh_firmware_record`).
+///
+/// # Errors
+///
+/// Fails for a definition without an owner element, and for one that holds a record but no capture ID.
+fn firmware_record_update(xml: &str, path: &str, sha256: &str) -> Result<Option<String>> {
+    let owner = owner_in_domain_xml(xml)?.ok_or_else(|| anyhow!("the VM has no owner element"))?;
+    if !owner.has_firmware_record() {
+        return with_firmware_record(xml, path, sha256).map(Some);
+    }
+    if owner.firmware_code.as_deref() == Some(path)
+        && owner.firmware_sha256.as_deref() == Some(sha256)
+    {
+        return Ok(None);
+    }
+    refresh_firmware_record(xml, path, sha256).map(Some)
 }
 
 /// Owned VMs with an expiry, as (UUID, owner) pairs, for the sweep to choose from.
@@ -3120,7 +3166,7 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
         let may_manage = hv.can_manage(dom);
         let xml = inactive_xml(dom)?;
         let owner = owner_in_domain_xml(&xml)?;
-        if !firmware::should_record(may_manage, owner.as_ref(), &xml, &dir, name, false) {
+        if !records_first_start(may_manage, owner.as_ref(), &xml, &dir, name, false) {
             return Ok(false);
         }
         let listed = hv.with_conn(|conn| {
@@ -3129,7 +3175,7 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
                 file_exists(&dir.join(volnames::vars_name(name)))
             })
         })?;
-        Ok(firmware::should_record(
+        Ok(records_first_start(
             may_manage,
             owner.as_ref(),
             &xml,
@@ -3144,8 +3190,37 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
     })
 }
 
+/// Whether a start is the first of a VM whose owner element should hold the firmware record afterwards: a VM that has
+/// none yet (`firmware::should_record`), or a VM from a captured template, whose record from the create is checked
+/// against the file libvirt resolves (`firmware::should_refresh`).
+fn records_first_start(
+    may_manage: bool,
+    owner: Option<&Owner>,
+    inactive_xml: &str,
+    pool_dir: &Path,
+    vm: &str,
+    vars_listed_before: bool,
+) -> bool {
+    firmware::should_record(
+        may_manage,
+        owner,
+        inactive_xml,
+        pool_dir,
+        vm,
+        vars_listed_before,
+    ) || firmware::should_refresh(
+        may_manage,
+        owner,
+        inactive_xml,
+        pool_dir,
+        vm,
+        vars_listed_before,
+    )
+}
+
 /// After the first start of the VM with `uuid`, named `name`: records the firmware code file that libvirt resolved
-/// and its SHA-256 in the VM's owner element. It takes the management lock, rescans the pool, reads the loader path
+/// and its SHA-256 in the VM's owner element, and for a VM from a captured template, whose record the create wrote,
+/// replaces that record when the file or its hash differs. It takes the management lock, rescans the pool, reads the loader path
 /// from the live definition, hashes the file, and redefines the VM from its inactive definition with the element
 /// replaced. A redefinition of a running VM changes only its persistent definition, which is where a later capture reads
 /// the record. Its checks run again under the lock: a concurrent delete, or a VM that no longer qualifies, records
@@ -3174,7 +3249,7 @@ pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
         let qualifying_definition = || -> Result<String> {
             let inactive = inactive_xml(dom)?;
             let owner = owner_in_domain_xml(&inactive)?;
-            if !firmware::should_record(
+            if !records_first_start(
                 hv.can_manage(dom),
                 owner.as_ref(),
                 &inactive,
@@ -3195,7 +3270,11 @@ pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
         })?;
         let code = firmware::loader_path(&live)?;
         let sha256 = firmware::sha256_file(Path::new(&code))?;
-        let xml = with_firmware_record(&qualifying_definition()?, &code, &sha256)?;
+        // A VM from a captured template has its record from the create; it is replaced only when the file libvirt
+        // resolved now is not the one recorded then.
+        let Some(xml) = firmware_record_update(&qualifying_definition()?, &code, &sha256)? else {
+            return Ok(());
+        };
         Domain::define_xml(conn, &xml)
             .map_err(|e| anyhow!("cannot redefine '{name}': {}", e.message()))?;
         Ok(())
@@ -5154,6 +5233,7 @@ mod tests {
             code: "/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into(),
             sha256: "cd".repeat(32),
             recorded_sha256: "ab".repeat(32),
+            changed: true,
             vars_template: format!("{POOL}/tpl@t-cap.vars"),
         }
     }
@@ -5213,10 +5293,10 @@ mod tests {
     }
 
     #[test]
-    fn the_firmware_record_of_a_captured_vm_is_neither_rewritten_nor_taken_again_at_its_first_start()
-     {
-        // Guardrail: the owner element's firmware record belongs to the first start only. A VM from a captured
-        // template has it from the create, so the first start records nothing, and nothing may overwrite it.
+    fn the_normal_record_never_overwrites_the_firmware_record_of_a_captured_vm() {
+        // Guardrail: the normal first-start record takes the firmware record once. A VM from a captured template has
+        // it from the create, so that path records nothing and refuses to overwrite it; only the narrow refresh of
+        // `firmware_record_update` replaces it, at the first start.
         let firmware = captured_firmware(SecureBoot::On);
         let owner = template_vm_owner(
             "t-cap",
@@ -5249,6 +5329,114 @@ mod tests {
         let unowned = xml.replace(&owner.element(), "");
         assert!(replace_owner(&unowned, &owner).is_err());
         assert!(with_firmware_record(&unowned, "/o/C.fd", "ab").is_err());
+    }
+
+    #[test]
+    fn the_first_start_of_a_captured_vm_replaces_its_record_only_when_the_file_changed() {
+        let firmware = captured_firmware(SecureBoot::On);
+        let owner = template_vm_owner(
+            "t-cap",
+            Some("cap-7"),
+            1,
+            Some(99),
+            true,
+            SecureBoot::On,
+            Some(&plan()),
+        );
+        let xml = domain_xml(&DomainSpec {
+            uefi: true,
+            pinned: Some(&firmware),
+            owner: owner.clone(),
+            ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+        });
+        // The same file with the same hash leaves the definition as it is.
+        let (code, sum) = (
+            owner.firmware_code.clone().unwrap(),
+            owner.firmware_sha256.clone().unwrap(),
+        );
+        assert_eq!(firmware_record_update(&xml, &code, &sum).unwrap(), None);
+        // A new hash, or a new path, replaces the record and keeps every other attribute.
+        for (path, hash) in [
+            (code.as_str(), "ef".repeat(32)),
+            ("/usr/share/OVMF/OVMF_CODE_4M.new.fd", sum.clone()),
+        ] {
+            let new = firmware_record_update(&xml, path, &hash).unwrap().unwrap();
+            assert_eq!(
+                owner_in_domain_xml(&new).unwrap().unwrap(),
+                Owner {
+                    firmware_code: Some(path.into()),
+                    firmware_sha256: Some(hash.clone()),
+                    ..owner.clone()
+                }
+            );
+            assert_eq!(
+                new.replace(&new_owner_element(path, &hash, &owner), &owner.element()),
+                xml
+            );
+        }
+    }
+
+    /// The owner element of `owner` with another firmware record.
+    fn new_owner_element(path: &str, sha256: &str, owner: &Owner) -> String {
+        Owner {
+            firmware_code: Some(path.into()),
+            firmware_sha256: Some(sha256.into()),
+            ..owner.clone()
+        }
+        .element()
+    }
+
+    #[test]
+    fn the_refresh_of_a_firmware_record_needs_an_owner_with_a_capture_id_and_a_record() {
+        // Guardrail: the record is rewritten only on a VM that already has the owner element, and a VM that has no
+        // record yet takes the normal first-start record instead.
+        let firmware = captured_firmware(SecureBoot::On);
+        let owned = |owner: Owner| {
+            domain_xml(&DomainSpec {
+                uefi: true,
+                pinned: Some(&firmware),
+                owner,
+                ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+            })
+        };
+        let captured = template_vm_owner(
+            "t-cap",
+            Some("c"),
+            1,
+            None,
+            true,
+            SecureBoot::On,
+            Some(&plan()),
+        );
+        let unowned = owned(captured.clone()).replace(&captured.element(), "");
+        assert!(refresh_firmware_record(&unowned, "/o/C.fd", &"ef".repeat(32)).is_err());
+        assert!(firmware_record_update(&unowned, "/o/C.fd", &"ef".repeat(32)).is_err());
+        // No capture ID: a VM that the normal path recorded keeps its record.
+        let no_id = owned(Owner {
+            capture_id: None,
+            ..captured.clone()
+        });
+        assert!(refresh_firmware_record(&no_id, "/o/C.fd", &"ef".repeat(32)).is_err());
+        // No record: the refresh is not the way to make one.
+        let no_record = owned(Owner {
+            firmware_code: None,
+            firmware_sha256: None,
+            ..captured
+        });
+        assert!(refresh_firmware_record(&no_record, "/o/C.fd", &"ef".repeat(32)).is_err());
+        // The dispatcher takes the normal record for it, and the owner element is still the only one.
+        let recorded = firmware_record_update(&no_record, "/o/C.fd", &"ef".repeat(32))
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.matches("<vmm:owner").count(), 1);
+        assert_eq!(
+            owner_in_domain_xml(&recorded)
+                .unwrap()
+                .unwrap()
+                .firmware_code
+                .as_deref(),
+            Some("/o/C.fd")
+        );
     }
 
     #[test]

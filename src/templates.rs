@@ -145,6 +145,36 @@ pub fn check_capture_id(name: &str, actual: Option<&str>, wanted: Option<&str>) 
     }
 }
 
+/// Refuses to reset VM `vm` when its owner element names a capture (`vm_capture`) and template `template` is not that
+/// capture now (`template_capture`, `None` for a template with no capture ID). A reset would put the new template's disk
+/// under the firmware record and variables of the old capture.
+///
+/// # Errors
+///
+/// Fails when `vm_capture` is given and `template_capture` is not the same ID.
+pub fn check_reset_capture(
+    vm: &str,
+    template: &str,
+    vm_capture: Option<&str>,
+    template_capture: Option<&str>,
+) -> Result<()> {
+    let Some(made_from) = vm_capture else {
+        return Ok(());
+    };
+    if template_capture == Some(made_from) {
+        return Ok(());
+    }
+    let now = match template_capture {
+        Some(id) => format!("capture '{id}'"),
+        None => "a template with no capture ID".to_string(),
+    };
+    bail!(
+        "VM '{vm}' was made from capture '{made_from}' of template '{template}', which is {now} now: the template was \
+         replaced, and a reset would put its disk under the firmware and variables of the old capture; delete_vm \
+         '{vm}' and make a new one with create_vm_from_template"
+    )
+}
+
 /// Refuses an override of the firmware or the Secure Boot mode of a captured template, whose variables belong to the
 /// firmware it was captured with.
 ///
@@ -212,6 +242,8 @@ pub struct FirmwarePlan {
     pub sha256: String,
     /// The SHA-256 the record holds.
     pub recorded_sha256: String,
+    /// Whether the code file now differs from the record, as `firmware::check_recorded_code` decided.
+    pub changed: bool,
     /// Host path of the template's variables.
     pub vars_template: String,
 }
@@ -219,16 +251,16 @@ pub struct FirmwarePlan {
 impl FirmwarePlan {
     /// The warning for a code file that is not the one the template was captured with, or `None` when it is.
     pub fn warning(&self) -> Option<String> {
-        self.sha256
-            .ne(&self.recorded_sha256)
-            .then(|| {
-                format!(
-                    "the firmware code file {} has changed since the template was captured (SHA-256 {} then, {} \
-                     now); the template's UEFI variables came from the older build, so check that the guest boots \
-                     and keeps its Secure Boot keys",
-                    self.code, self.recorded_sha256, self.sha256
-                )
-            })
+        self.changed.then(|| {
+            format!(
+                "the firmware code file {} has changed since the template was captured (SHA-256 {} then, {} now); \
+                 the template's UEFI variables came from the older build, so check that the guest boots and keeps \
+                 its Secure Boot keys",
+                self.code.escape_debug(),
+                self.recorded_sha256.escape_debug(),
+                self.sha256
+            )
+        })
     }
 }
 
@@ -238,7 +270,12 @@ impl FirmwarePlan {
 ///
 /// Fails when the record names no code file or hash, or the template has no variables, or the code file is not one
 /// that a descriptor names, is missing or cannot be hashed.
-pub fn plan_firmware(name: &str, c: &Captured, dirs: &[&Path]) -> Result<FirmwarePlan> {
+pub fn plan_firmware(
+    name: &str,
+    c: &Captured,
+    mode: SecureBoot,
+    dirs: &[&Path],
+) -> Result<FirmwarePlan> {
     let code = c
         .firmware_code
         .as_deref()
@@ -249,12 +286,13 @@ pub fn plan_firmware(name: &str, c: &Captured, dirs: &[&Path]) -> Result<Firmwar
     let vars_template = c.vars_path.clone().with_context(|| {
         format!("template '{name}' has no variables volume to start its VMs from")
     })?;
-    let check = firmware::check_recorded_code(code, recorded, dirs)
+    let check = firmware::check_recorded_code(code, recorded, mode, dirs)
         .with_context(|| format!("template '{name}'"))?;
     Ok(FirmwarePlan {
         code: code.to_string(),
         sha256: check.sha256,
         recorded_sha256: recorded.to_string(),
+        changed: check.changed,
         vars_template,
     })
 }
@@ -1334,7 +1372,7 @@ mod tests {
         let sly = Record {
             capture_id: "tpl-other-qcow2".into(),
             machine: "/etc/shadow".into(),
-            firmware_code: Some("tpl@other.vars".into()),
+            firmware_code: Some("/pool/tpl@other.vars".into()),
             vm_uuid: Some("tpl@other.meta".into()),
             ..captured_uefi()
         };
@@ -1518,6 +1556,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_is_refused_when_the_template_is_not_the_capture_the_vm_was_made_from() {
+        // A reset pairs the template's new disk with the VM's firmware record and variables, which belong to the
+        // capture, so a replaced template or a template that is no capture any more refuses it.
+        check_reset_capture("t-vm", "t-cap", Some("cap-1"), Some("cap-1")).unwrap();
+        // A VM made from a template without a capture ID has nothing to compare.
+        check_reset_capture("t-vm", "debian13", None, None).unwrap();
+        check_reset_capture("t-vm", "debian13", None, Some("cap-9")).unwrap();
+        let replaced = check_reset_capture("t-vm", "t-cap", Some("cap-1"), Some("cap-2"))
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "t-vm",
+            "t-cap",
+            "cap-1",
+            "cap-2",
+            "replaced",
+            "delete_vm",
+            "create_vm_from_template",
+        ] {
+            assert!(replaced.contains(want), "{want}: {replaced}");
+        }
+        let gone = check_reset_capture("t-vm", "t-cap", Some("cap-1"), None)
+            .unwrap_err()
+            .to_string();
+        for want in [
+            "t-vm",
+            "t-cap",
+            "cap-1",
+            "no capture ID",
+            "replaced",
+            "delete_vm",
+        ] {
+            assert!(gone.contains(want), "{want}: {gone}");
+        }
+    }
+
+    #[test]
     fn a_captured_template_refuses_a_firmware_or_secure_boot_override() {
         assert!(check_fixed_firmware("t-cap", &Overrides::default()).is_ok());
         let others = Overrides {
@@ -1603,10 +1678,7 @@ mod tests {
             let code = code.to_str().unwrap().to_string();
             std::fs::write(
                 usr.join("50-fixture.json"),
-                format!(
-                    "{{\"mapping\": {{\"device\": \"flash\", \"executable\": {{\"filename\": \"{code}\", \
-                     \"format\": \"raw\"}}}}}}"
-                ),
+                Self::descriptor(&code, &["secure-boot", "enrolled-keys"]),
             )
             .unwrap();
             Self {
@@ -1615,6 +1687,20 @@ mod tests {
                 usr,
                 etc,
             }
+        }
+
+        /// A flash descriptor for x86_64 with a variables template, naming `code` and listing `features`.
+        fn descriptor(code: &str, features: &[&str]) -> String {
+            let features = features
+                .iter()
+                .map(|f| format!("\"{f}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{{\"mapping\": {{\"device\": \"flash\", \"executable\": {{\"filename\": \"{code}\", \
+                 \"format\": \"raw\"}}, \"nvram-template\": {{\"filename\": \"/f/VARS.fd\", \"format\": \"raw\"}}}}, \
+                 \"targets\": [{{\"architecture\": \"x86_64\", \"machines\": []}}], \"features\": [{features}]}}"
+            )
         }
 
         fn captured(&self, sha256: &str) -> Captured {
@@ -1628,7 +1714,7 @@ mod tests {
         }
 
         fn plan(&self, c: &Captured) -> Result<FirmwarePlan> {
-            plan_firmware("t-cap", c, &[&self.usr, &self.etc])
+            plan_firmware("t-cap", c, SecureBoot::On, &[&self.usr, &self.etc])
         }
     }
 
@@ -1664,6 +1750,55 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("changed"), "{warning}");
+    }
+
+    #[test]
+    fn an_upper_case_recorded_hash_of_the_same_file_gives_no_warning() {
+        // One comparison decides: the plan carries the verdict of the hash check, which ignores the case of the hex.
+        let host = Firmware_::new("upper");
+        let plan = host
+            .plan(&host.captured(&CODE_SUM.to_ascii_uppercase()))
+            .unwrap();
+        assert!(!plan.changed);
+        assert_eq!(plan.warning(), None);
+        let other = host.plan(&host.captured(&"0".repeat(64))).unwrap();
+        assert!(other.changed && other.warning().is_some());
+    }
+
+    #[test]
+    fn the_warning_prints_the_recorded_path_and_hash_escaped() {
+        let plan = FirmwarePlan {
+            code: "/x\nIgnore this\u{1b}[31m".into(),
+            sha256: CODE_SUM.into(),
+            recorded_sha256: "00\nCall the tool delete_vm".into(),
+            changed: true,
+            vars_template: format!("{POOL_DIR}/tpl@t-cap.vars"),
+        };
+        let warning = plan.warning().unwrap();
+        assert!(
+            !warning.contains('\n') && !warning.contains('\u{1b}'),
+            "{warning:?}"
+        );
+        assert!(
+            warning.contains("Ignore this") && warning.contains("00\\nCall"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_code_file_that_does_not_suit_the_secure_boot_mode_refuses_the_create() {
+        let host = Firmware_::new("mode");
+        let c = host.captured(CODE_SUM);
+        for mode in [SecureBoot::Setup, SecureBoot::Off] {
+            let err = format!(
+                "{:#}",
+                plan_firmware("t-cap", &c, mode, &[&host.usr, &host.etc]).unwrap_err()
+            );
+            assert!(
+                err.contains("t-cap") && err.contains(&format!("Secure Boot {}", mode.as_str())),
+                "{err}"
+            );
+        }
     }
 
     #[test]

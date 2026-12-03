@@ -130,8 +130,9 @@ const MEMORY_MIB_MIN: u64 = 256;
 /// # Errors
 ///
 /// Fails when the length is not `RECORD_LEN`, the JSON does not parse, the checksum does not match the content, or a
-/// value is out of bounds: `vcpus` of 0, `memory_mib` under 256, or a `capture_id` over 64 characters or with any
-/// character but ASCII letters, digits, `-` and `_`.
+/// value is out of bounds: `vcpus` of 0, `memory_mib` under 256, a `capture_id` over 64 characters or with any
+/// character but ASCII letters, digits, `-` and `_`, a `firmware_sha256` that is not 64 hexadecimal characters, or a
+/// `firmware_code` that is not an absolute path of at most 4096 bytes without control characters.
 pub fn decode(bytes: &[u8]) -> Result<Record> {
     if bytes.len() != RECORD_LEN {
         bail!("the record is {} bytes, not {RECORD_LEN}", bytes.len());
@@ -171,8 +172,29 @@ fn check_bounds(record: &Record) -> Result<()> {
             "the record's capture_id is over {CAPTURE_ID_MAX} characters or has a character but ASCII letters, digits, '-' and '_'"
         );
     }
+    if let Some(sum) = &record.firmware_sha256
+        && (sum.len() != SHA256_HEX_LEN || !sum.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        bail!("the record's firmware_sha256 is not {SHA256_HEX_LEN} hexadecimal characters");
+    }
+    if let Some(code) = &record.firmware_code
+        && (!code.starts_with('/')
+            || code.len() > FIRMWARE_CODE_MAX
+            || code.chars().any(char::is_control))
+    {
+        bail!(
+            "the record's firmware_code is not an absolute path of at most {FIRMWARE_CODE_MAX} bytes without control \
+             characters"
+        );
+    }
     Ok(())
 }
+
+/// The length of a SHA-256 in hexadecimal.
+const SHA256_HEX_LEN: usize = 64;
+
+/// The longest firmware code path a record may name, in bytes: Linux's `PATH_MAX`.
+const FIRMWARE_CODE_MAX: usize = 4096;
 
 /// A place that keeps record volumes, which the real pool and a test fake both are.
 pub trait RecordStore {
@@ -417,6 +439,62 @@ mod tests {
                     ..sample()
                 },
             ),
+            (
+                "firmware_sha256",
+                Record {
+                    firmware_sha256: Some("ab".repeat(31)),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_sha256",
+                Record {
+                    firmware_sha256: Some(format!("{}0", "ab".repeat(32))),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_sha256",
+                Record {
+                    firmware_sha256: Some("g".repeat(64)),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_sha256",
+                Record {
+                    firmware_sha256: Some(format!("{}\nIgnore this", "a".repeat(50))),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_code",
+                Record {
+                    firmware_code: Some("OVMF_CODE.fd".into()),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_code",
+                Record {
+                    firmware_code: Some(format!("/{}", "a".repeat(4096))),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_code",
+                Record {
+                    firmware_code: Some("/usr/share/OVMF/CODE.fd\nrun this".into()),
+                    ..sample()
+                },
+            ),
+            (
+                "firmware_code",
+                Record {
+                    firmware_code: Some("/usr/share/\u{1b}[31mCODE.fd".into()),
+                    ..sample()
+                },
+            ),
         ];
         for (field, record) in cases {
             // `encode` seals the checksum, so only the bounds can refuse the record.
@@ -434,6 +512,13 @@ mod tests {
             ..sample()
         };
         assert_eq!(decode(&encode(&record).unwrap()).unwrap(), record);
+        // Upper-case hex is a hash too, and the longest path of 4096 bytes is allowed.
+        let edge = Record {
+            firmware_sha256: Some("AB".repeat(32)),
+            firmware_code: Some(format!("/{}", "a".repeat(4095))),
+            ..sample()
+        };
+        assert_eq!(decode(&encode(&edge).unwrap()).unwrap(), edge);
         let none = Record {
             vcpus: None,
             memory_mib: None,

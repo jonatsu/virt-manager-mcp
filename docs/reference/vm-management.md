@@ -380,19 +380,38 @@ variables, and `<vm>.vars` is deleted with the VM like any other.
 
 The server uses a code file only when a firmware descriptor names it. The descriptors are JSON files in QEMU's
 firmware interop format, in `/usr/share/qemu/firmware` and `/etc/qemu/firmware`, where a file in `/etc` replaces the
-one of the same name in `/usr/share` and an empty one disables it. A descriptor counts when its device is `flash` and
-its `mapping.executable.filename` is the recorded path. A record that names any other path, a file in the pool
-included, is refused without the file being opened, because anyone who can write the pool can forge a record. A code
-file that a descriptor names but the host lacks is refused too, and the error says to install the firmware package or
-capture the template again.
+one of the same name in `/usr/share` and an empty one disables it. A descriptor counts when its
+`mapping.executable.filename` is the recorded path and all of these hold:
+
+- its `mapping.device` is `flash`, and its `mapping.mode` is `split` or absent, which QEMU reads as `split`;
+- it has an `nvram-template`, and an `x86_64` entry in `targets`;
+- its `features` suit the template's Secure Boot mode: `secure-boot` and `enrolled-keys` for `"on"`, `secure-boot`
+  without `enrolled-keys` for `"setup"`, and no `secure-boot` for `"off"`. On a Debian host these are the descriptors
+  for `OVMF_CODE_4M.ms.fd`, `OVMF_CODE_4M.secboot.fd` and `OVMF_CODE_4M.fd`.
+
+A record that names any other path, a file in the pool included, or a file whose descriptor breaks a rule, is refused
+without the file being opened, because anyone who can write the pool can forge a record. A forged record could otherwise
+name a code file without Secure Boot for a template that says Secure Boot is on, and `describe_vm` would report it
+falsely. A record whose `firmware_sha256` is not 64 hexadecimal characters, or whose `firmware_code` is not an absolute
+path of at most 4096 bytes without control characters, is refused when the record is read. A code file that a
+descriptor names but the host lacks is refused too, and the error says to install the firmware package or capture the
+template again. Wherever a refusal or warning prints the recorded path or hash, it prints them with escapes.
 
 When the code file exists but its SHA-256 differs from the record, for instance after an `ovmf` upgrade, the VM is
-made and the reply carries a warning with both hashes. The VM's owner element records the hash of the file it will run,
-so a capture of that VM later passes its own firmware check.
+made and the reply carries a warning with both hashes, compared without regard to the case of the recorded hex. The
+VM's owner element records the hash of the file it will run, so a capture of that VM later passes its own firmware
+check.
 
 The reply names the template's capture ID (`from capture 'ID'`), and the VM's owner element carries it as `capture_id`
-besides the firmware code path and hash, so that the VM can be captured in turn. The first start of the VM records no
-firmware, because the element has the record already.
+besides the firmware code path and hash, so that the VM can be captured in turn. At the VM's first start the server
+reads the code file that libvirt resolved and its SHA-256, and replaces the record in the owner element when either
+differs from what the create wrote, as after an `ovmf` upgrade between the create and the start. The owner element is
+never added at that point, and a VM without one gets no record.
+
+`reset_vm` of such a VM is refused when the template under the VM's template name is not the capture the VM was made
+from any more, because it was deleted and made again, or is a template with another ID. The error names both IDs and
+says to delete the VM and make a new one. A reset would otherwise put the new template's disk under the old firmware
+record and variables.
 
 #### One template copy at a time
 
@@ -461,7 +480,9 @@ expiry as cause `expiry`, and an expiry by `virtmanager-mcp sweep` as `outside`.
 
 `reset_vm` returns a VM made from a template to the template's state: new disks, no snapshots, and the same name, MAC
 address, hardware and expiry. A VM made by `create_vm` cannot be reset. `reset_vm` needs `manage.delete` as well as
-`manage.create`, because a reset destroys disk state.
+`manage.create`, because a reset destroys disk state. A VM whose owner element names a capture, which a VM made from a
+captured or imported template has, is not reset when its template now has another capture ID or none: the template was
+replaced, so delete the VM and make a new one.
 
 ## Change a VM
 
