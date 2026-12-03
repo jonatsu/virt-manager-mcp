@@ -1,8 +1,8 @@
 # Custom templates and images: implementation plan
 
 Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 15 are released
-(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 21 are built and reviewed.
-Release C (unit 9 and units 16 to 21) comes next. Built from
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 21 are released as 0.6.1
+(release C). Unit 22 comes next. Built from
 [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`, which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
 [`fork-roadmap.md`](fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
