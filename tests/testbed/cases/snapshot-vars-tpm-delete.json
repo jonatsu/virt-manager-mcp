@@ -1,0 +1,14 @@
+[
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-sp"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-sp'",
+        "; deleted the saved state t-sp@s1.tpm, t-sp@s1.vars"
+      ]
+    }
+  }
+]

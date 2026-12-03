@@ -1,0 +1,33 @@
+[
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-hf",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "created snapshot 's1' of 't-hf' (shutoff); no variables were saved, because the VM has no t-hf.vars volume in the disk pool"
+    }
+  },
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-hf"
+    },
+    "expect": {
+      "contains": "\"name\": \"s1\"",
+      "matches": "\"saved_state\": \\[\\]"
+    }
+  },
+  {
+    "tool": "snapshot_delete",
+    "args": {
+      "vm": "t-hf",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "deleted snapshot 's1' of 't-hf'",
+      "absent": "saved state"
+    }
+  }
+]

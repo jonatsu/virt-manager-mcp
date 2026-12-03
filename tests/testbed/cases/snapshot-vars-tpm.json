@@ -1,0 +1,57 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-sp",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 256,
+      "disk_gib": 1,
+      "firmware": "uefi",
+      "tpm": true,
+      "secure_boot": false
+    },
+    "expect": {
+      "contains": "created VM 't-sp' (1 vCPUs, 256 MiB, 1 GiB disk agent-vms/t-sp.qcow2, UEFI without Secure Boot, TPM"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-sp",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-sp': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-sp",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-sp' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-sp",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "; saved its variables as t-sp@s1.vars; saved its TPM state as t-sp@s1.tpm"
+    }
+  },
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-sp"
+    },
+    "expect": {
+      "matches": "\"saved_state\": \\[\\s*\"variables\",\\s*\"tpm\"\\s*\\]"
+    }
+  }
+]

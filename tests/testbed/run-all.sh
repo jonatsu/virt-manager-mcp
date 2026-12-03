@@ -39,7 +39,7 @@ readonly UNITS=(
   smoke guest-agent-and-snapshots lifecycle-guardrails write-file-mode exec-args transfer-file transfer-push
   transfer-pull transfer-background addresses console-reopen console-stall
   start-vm-waits-for-agent console-closed-on-power-off console-after-start screenshot-region screen-settled
-  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm templates-expiry
+  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm snapshot-vars templates-expiry
   templates-expiry-command
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
@@ -64,6 +64,7 @@ declare -A MEMBERS=(
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
   ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm tpm-refused"
+  ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-hand snapshot-vars-tpm snapshot-vars-tpm-delete"
   ["jobs"]="jobs jobs-reopen"
   ["diag-stats"]="diag-stats diag-stats-read-only diag-stats-after"
   ["transfer-pull"]="transfer-pull transfer-pull-caps"
@@ -802,6 +803,102 @@ unit_tpm() {
   for name in t-tg t-tg2 t-tg3; do
     has_vol "${name}.tpm" && record templates-tpm failed "${name}.tpm remains after delete_vm"
   done
+}
+
+# Whether pool volumes $1 and $2 hold the same bytes. They are read with virsh vol-download, since the pool files are
+# not readable by this account.
+vols_equal() {
+  local one=${WORK}/vol-one.bin two=${WORK}/vol-two.bin status
+  rm -f -- "${one:?}" "${two:?}"
+  vsh vol-download --pool "${POOL}" "$1" "${one}" > /dev/null && vsh vol-download --pool "${POOL}" "$2" "${two}" > /dev/null \
+    && cmp -s -- "${one}" "${two}"
+  status=$?
+  rm -f -- "${one:?}" "${two:?}"
+  return "${status}"
+}
+
+# Snapshots keep variables and TPM state. t-sv, a UEFI VM made by create_vm and started once so that libvirt makes
+# t-sv.vars, is snapshotted while shut off: the pool gets t-sv@s1.vars, owned by the QEMU user and equal to t-sv.vars.
+# snapshot_delete removes it. Two snapshots are made again, and run-all.sh adds a copy of a snapshot that does not exist,
+# a name that only a revert's journal has, and t-svb@s1.vars, another VM's volume that must stay. delete_vm removes the
+# first three with the VM and leaves the last. t-hf, defined here with firmware='efi' and no <nvram> path, for which
+# libvirt picks a path in its own directory at the define, is snapshotted with the note that no variables were saved.
+# With the TPM gate passing, t-sp also gets t-sp@s1.tpm, owned by the swtpm user, and delete_vm removes both copies.
+# Runs under config-templates.toml with max_vms = 4 and t-hf granted through allowed_vms and manage_vms.
+unit_snapshot_vars() {
+  local config=${WORK}/config-snapshot-vars.toml xml=${WORK}/t-hf.xml avail left
+  if ! sed -e 's/^max_vms = 3$/max_vms = 4/' -e 's/^allowed_vms = \[/allowed_vms = ["t-hf", /' \
+    -e 's/^manage_vms = \[/manage_vms = ["t-hf", /' "${TESTBED}/config-templates.toml" > "${config}" \
+    || ! grep -qxF 'max_vms = 4' "${config}" || ! grep -qF 'manage_vms = ["t-hf", ' "${config}"; then
+    record snapshot-vars failed "could not write ${config}"
+    return
+  fi
+  avail=$(avail_mib)
+  if ((avail < 1024)); then
+    record snapshot-vars failed "needs 1024 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  run_case snapshot-vars "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars failed "could not refresh the pool"
+  has_vol t-sv@s1.vars || record snapshot-vars failed "t-sv@s1.vars is not in the pool"
+  has_vol t-sv@s1.tpm && record snapshot-vars failed "t-sv@s1.tpm exists for a VM without a TPM"
+  owned_by_qemu t-sv@s1.vars || record snapshot-vars failed "t-sv@s1.vars is not owned by the QEMU user"
+  vols_equal t-sv.vars t-sv@s1.vars || record snapshot-vars failed "t-sv@s1.vars differs from t-sv.vars"
+  run_case snapshot-vars-delete "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-delete failed "could not refresh the pool"
+  for left in t-sv@s1.vars t-sv@s2.vars; do
+    has_vol "${left}" || record snapshot-vars-delete failed "${left} is not in the pool"
+  done
+  if ! vsh vol-clone --pool "${POOL}" t-sv.vars t-sv@gone.vars > /dev/null \
+    || ! vsh vol-clone --pool "${POOL}" t-sv.vars 't-sv@@revert@s1.vars' > /dev/null \
+    || ! vsh vol-clone --pool "${POOL}" t-sv.vars t-svb@s1.vars > /dev/null; then
+    record snapshot-vars-leftover failed "could not clone t-sv.vars into the leftover copies"
+    return
+  fi
+  run_case snapshot-vars-leftover "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-leftover failed "could not refresh the pool"
+  left=$(vols_named '^t-sv')
+  [[ ${left} == t-svb@s1.vars ]] \
+    || record snapshot-vars-leftover failed "volumes of t-sv remain besides t-svb@s1.vars: ${left//$'\n'/ }"
+  vsh vol-delete --pool "${POOL}" t-svb@s1.vars > /dev/null || record snapshot-vars-leftover failed "could not delete t-svb@s1.vars"
+  vsh dominfo t-sv > /dev/null 2>&1 && record snapshot-vars-leftover failed "t-sv is still defined"
+
+  if ! vsh vol-create-as "${POOL}" t-hf.qcow2 64M --format qcow2 > /dev/null; then
+    record snapshot-vars-hand failed "could not make t-hf.qcow2"
+    return
+  fi
+  printf '%s\n' "<domain type='kvm'><name>t-hf</name><memory unit='MiB'>128</memory><vcpu>1</vcpu>" \
+    "<os firmware='efi'><type arch='x86_64' machine='q35'>hvm</type></os><features><acpi/></features>" \
+    "<devices><disk type='file' device='disk'><driver name='qemu' type='qcow2'/>" \
+    "<source file='$(pool_path)/t-hf.qcow2'/><target dev='vda' bus='virtio'/></disk></devices></domain>" > "${xml}"
+  if vsh define "${xml}" > /dev/null; then
+    [[ $(vsh dumpxml --inactive t-hf | xmllint --xpath 'string(//os/nvram)' -) != "$(pool_path)/t-hf.vars" ]] \
+      || record snapshot-vars-hand failed "t-hf keeps its variables in the pool, so it is not the case to test"
+    run_case snapshot-vars-hand "${config}"
+    vsh pool-refresh "${POOL}" > /dev/null
+    left=$(vols_named '^t-hf')
+    [[ ${left} == t-hf.qcow2 ]] || record snapshot-vars-hand failed "volumes of t-hf besides t-hf.qcow2: ${left//$'\n'/ }"
+    vsh undefine t-hf --nvram --snapshots-metadata > /dev/null || record snapshot-vars-hand failed "could not undefine t-hf"
+  else
+    record snapshot-vars-hand failed "could not define t-hf"
+  fi
+  vsh vol-delete --pool "${POOL}" t-hf.qcow2 > /dev/null || record snapshot-vars-hand failed "could not delete t-hf.qcow2"
+
+  if ! tpm_gate_passes; then
+    for left in snapshot-vars-tpm snapshot-vars-tpm-delete; do record "${left}" skipped "the TPM gate fails on this host"; done
+    return
+  fi
+  run_case snapshot-vars-tpm "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-tpm failed "could not refresh the pool"
+  has_vol t-sp@s1.tpm || record snapshot-vars-tpm failed "t-sp@s1.tpm is not in the pool"
+  has_vol t-sp@s1.vars || record snapshot-vars-tpm failed "t-sp@s1.vars is not in the pool"
+  owned_by_swtpm t-sp@s1.tpm || record snapshot-vars-tpm failed "t-sp@s1.tpm is not owned by the swtpm user with mode 0600"
+  owned_by_qemu t-sp@s1.vars || record snapshot-vars-tpm failed "t-sp@s1.vars is not owned by the QEMU user"
+  vols_equal t-sp.tpm t-sp@s1.tpm || record snapshot-vars-tpm failed "t-sp@s1.tpm differs from t-sp.tpm"
+  run_case snapshot-vars-tpm-delete "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-tpm-delete failed "could not refresh the pool"
+  left=$(vols_named '^t-sp')
+  [[ -z ${left} ]] || record snapshot-vars-tpm-delete failed "volumes of t-sp remain: ${left//$'\n'/ }"
 }
 
 unit_templates_expiry() {
@@ -2237,6 +2334,7 @@ run_unit() {
     uefi-vars) unit_uefi_vars ;;
     uefi-vars-outside) unit_uefi_vars_outside ;;
     tpm) unit_tpm ;;
+    snapshot-vars) unit_snapshot_vars ;;
     templates-expiry) unit_templates_expiry ;;
     templates-expiry-command) unit_templates_expiry_command ;;
     templates-outside-disk) unit_templates_outside_disk ;;

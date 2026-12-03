@@ -1,0 +1,59 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-sv",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 256,
+      "disk_gib": 1,
+      "firmware": "uefi",
+      "secure_boot": false
+    },
+    "expect": {
+      "contains": "created VM 't-sv' (1 vCPUs, 256 MiB, 1 GiB disk agent-vms/t-sv.qcow2, UEFI without Secure Boot"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-sv",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-sv': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-sv",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-sv' is shut off"
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-sv",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "contains": "created snapshot 's1' of 't-sv' (shutoff); saved its variables as t-sv@s1.vars",
+      "absent": "TPM"
+    }
+  },
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-sv"
+    },
+    "expect": {
+      "contains": "\"name\": \"s1\"",
+      "matches": "\"saved_state\": \\[\\s*\"variables\"\\s*\\]",
+      "absent": "belongs to no snapshot"
+    }
+  }
+]
