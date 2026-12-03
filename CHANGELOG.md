@@ -18,6 +18,28 @@ Notable changes for people who run the server and for the agents that use it, ne
   `describe_vm` shows `snapshots_with_saved_state` and `saved_state_volumes`. `snapshot_create` refuses a VM named
   `tpl`.
 
+- `snapshot_revert` of a shut-off VM restores the VM's UEFI variables and TPM state from the snapshot's copies, with the
+  disk. Before it changes a state file, it writes the file's content to a journal volume in `disk_pool`,
+  `<vm>@@revert@<snapshot>.vars` or `.tpm`, reads it back, and deletes it when the revert is whole; a failed disk revert
+  or copy puts the journal back. A snapshot without copies, or a state the VM keeps outside the pool, reverts the disk
+  only, and the reply says which state was not restored. A revert that was cut short leaves the journal: the next
+  `snapshot_revert` to the same snapshot completes it, and `snapshot_revert` with the new argument `abandon: true`
+  copies the journal back and deletes it, also once the snapshot is deleted. `describe_vm` shows `unfinished_reverts`,
+  and `snapshot_list` names the journal.
+
+### Changed
+
+- While a journal of an unfinished revert exists, every call that changes the VM refuses and names the snapshot,
+  except `delete_vm`, `reset_vm` and the expiry sweep, which delete the journal with the VM. Calls that only read
+  proceed. The refused calls are `start_vm`, `stop_vm`, `configure_vm`, `set_display`, `set_cdrom`, `attach_disk`,
+  `detach_disk`, `attach_nic`, `detach_nic`, `snapshot_create`, `snapshot_delete`, `template_create` of the VM, and a
+  revert to another snapshot. A journal exists only after a revert of a shut-off snapshot with saved state, which
+  needs the saved state that this release adds, so no VM of an earlier release is refused.
+- `snapshot_revert` of a running VM to a shut-off snapshot that has saved variables or TPM state is refused, with the
+  advice to run `stop_vm` first, because libvirt stops the VM inside the revert and the server cannot copy the files at
+  that point. A snapshot without saved state still reverts a running VM. Only a snapshot made by this release has saved
+  state, so no earlier call is refused.
+
 ## [0.6.1] - 2026-12-03
 
 ### Added

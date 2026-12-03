@@ -198,7 +198,7 @@ impl Boot for LibvirtBoot<'_> {
         let changing = manage::lock_for_change(
             self.hv,
             manage::Target::Domain(self.dom),
-            manage::Checks::Mark,
+            manage::Checks::MarkAndJournal,
         )?;
         let _memory = manage::start_guard(self.hv, self.dom, None, changing.guard.as_ref())?;
         self.dom
@@ -356,21 +356,34 @@ impl State {
     /// capture holds the guest from the snapshot on; a revert to a shut-off snapshot opens nothing. Refused while a
     /// start of the VM runs.
     ///
+    /// A revert to a snapshot of a shut-off VM that saved variables or TPM state restores them with the disk, through a
+    /// journal (`manage::snapshot_revert`); a revert that was cut short leaves the journal, and the next call to
+    /// change the VM names it. With `abandon` the call rolls the journal back instead (`abandon_revert`).
+    ///
     /// # Errors
     ///
-    /// Fails for a VM the management tools may not touch, a missing snapshot, a VM that is starting, or a libvirt
-    /// refusal.
-    pub fn revert(&self, name: &str, snapshot: &str) -> Result<String> {
+    /// Fails for a VM the management tools may not touch, a missing snapshot, a VM that is starting, a journal of
+    /// another snapshot, a running VM whose snapshot has saved state, or a libvirt refusal.
+    pub fn revert(&self, name: &str, snapshot: &str, abandon: bool) -> Result<String> {
+        if abandon {
+            return self.abandon_revert(name, snapshot);
+        }
         let target = manage::snapshot_target(&self.hv, name, snapshot)?;
         let uuid = target.dom.get_uuid_string()?;
         let _guard = self.starting.claim(&uuid, name)?;
         // The one take of the management lock for the whole revert: a VM under a live capture is refused here, before
-        // the console session ends. A revert to a running snapshot hands the guard to its start.
+        // the console session ends. A revert to a running snapshot hands the guard to its start. The funnel's journal
+        // check is not used, because a revert is the call that completes a journal: `check_revert` reads it instead.
         let manage::Changing { guard: held, .. } = manage::lock_for_change(
             &self.hv,
             manage::Target::Domain(&target.dom),
-            manage::Checks::MarkAndJournal,
+            manage::Checks::Mark,
         )?;
+        // A VM without an owner element has no journal and no state of the server's to restore.
+        let owned = held.is_some();
+        if owned {
+            manage::check_revert(&self.hv, &target, snapshot)?;
+        }
         // A revert replaces the guest's state under the console, so the session ends here, running or not.
         let closed = if self.consoles.close(&uuid, "closed by snapshot_revert") {
             "; the console session before it moved to the previous run (console_read run: \"previous\")"
@@ -388,13 +401,14 @@ impl State {
             let reverted = if target.activates {
                 manage::start_guard(&self.hv, &target.dom, target.memory_mib, held.as_ref())
                     .and_then(|_memory| manage::snapshot_revert(&target, snapshot))
+                    .map(|()| String::new())
             } else {
-                manage::snapshot_revert(&target, snapshot)
+                manage::revert_shut_off(&self.hv, &target, name, snapshot, owned)
             };
             self.events.finish(id, now_epoch());
-            reverted?;
+            let state = reverted?;
             return Ok(format!(
-                "{done}; the VM is now {}{closed}",
+                "{done}{state}; the VM is now {}{closed}",
                 hypervisor::state_name(&target.dom)
             ));
         }
@@ -423,6 +437,23 @@ impl State {
         )?;
         let console = console.replace("captured from boot", "captured from the snapshot on");
         Ok(format!("{done}; the VM is now running{console}{closed}"))
+    }
+
+    /// `snapshot_revert` with `abandon`: rolls back the unfinished revert of `name` to `snapshot` from its journal. It
+    /// needs no snapshot, so it works once the snapshot is deleted, and it leaves the disk as it is. Refused while a
+    /// start of the VM runs.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a VM the management tools may not touch, a VM that is starting, running or without a journal for the
+    /// snapshot, or a libvirt refusal.
+    fn abandon_revert(&self, name: &str, snapshot: &str) -> Result<String> {
+        let dom = self.hv.manage_domain(name)?;
+        let uuid = dom.get_uuid_string()?;
+        let _guard = self.starting.claim(&uuid, name)?;
+        let manage::Changing { guard: held, .. } =
+            manage::lock_for_change(&self.hv, manage::Target::Domain(&dom), manage::Checks::Mark)?;
+        manage::abandon_revert(&self.hv, &dom, name, snapshot, held.as_ref())
     }
 
     /// `start_vm`: boots a shut-off VM, resumes a paused one, or wakes a suspended one. Returns what happened.

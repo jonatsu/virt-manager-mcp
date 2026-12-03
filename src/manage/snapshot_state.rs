@@ -22,7 +22,10 @@ use crate::image::{self, Format};
 use crate::volnames::{self, CopyRole, StateKind};
 
 /// The kinds of state a VM has, in the order the copies are made.
-const KINDS: [StateKind; 2] = [StateKind::Vars, StateKind::Tpm];
+pub(super) const KINDS: [StateKind; 2] = [StateKind::Vars, StateKind::Tpm];
+
+/// The most bytes `StateVolumes::same` reads from one volume. A variables or TPM state file is a few hundred KiB.
+const READ_BACK_LIMIT: u64 = 32 << 20;
 
 /// The pool volumes the sequence reads and changes, by name.
 pub(super) trait StateVolumes {
@@ -34,6 +37,9 @@ pub(super) trait StateVolumes {
     /// Copies the volume `source` to the new volume `target`, raw, keeping the owner, and checks the copy. A failed
     /// copy leaves no `target` behind, and a `target` that exists already is never touched.
     fn copy(&mut self, source: &str, target: &str) -> Result<()>;
+    /// Reads both volumes in full and tells whether their bytes are equal, which `copy`'s check of the first bytes does
+    /// not. A revert reads its journal back with it.
+    fn same(&mut self, first: &str, second: &str) -> Result<bool>;
     /// Deletes the volume `name`: `true` when it was deleted, `false` when the pool had none.
     fn delete(&mut self, name: &str) -> Result<bool>;
     /// The name of every volume in the pool, from libvirt's listing.
@@ -154,12 +160,12 @@ pub(super) struct StateListing {
 }
 
 /// Whether `vm` is the name that owns no copy: `tpl@<name>.vars` is a template's volume (`volnames::RESERVED_VM_NAME`).
-fn owns_no_copy(vm: &str) -> bool {
+pub(super) fn owns_no_copy(vm: &str) -> bool {
     vm == volnames::RESERVED_VM_NAME
 }
 
 /// The name of the volume that holds the VM's own state of `kind`.
-fn own_name(vm: &str, kind: StateKind) -> String {
+pub(super) fn own_name(vm: &str, kind: StateKind) -> String {
     match kind {
         StateKind::Vars => volnames::vars_name(vm),
         StateKind::Tpm => volnames::tpm_name(vm),
@@ -167,7 +173,7 @@ fn own_name(vm: &str, kind: StateKind) -> String {
 }
 
 /// The name of the copy of `kind` saved with `snapshot`.
-fn copy_name(vm: &str, snapshot: &str, kind: StateKind) -> String {
+pub(super) fn copy_name(vm: &str, snapshot: &str, kind: StateKind) -> String {
     match kind {
         StateKind::Vars => volnames::snapshot_vars_name(vm, snapshot),
         StateKind::Tpm => volnames::snapshot_tpm_name(vm, snapshot),
@@ -175,7 +181,7 @@ fn copy_name(vm: &str, snapshot: &str, kind: StateKind) -> String {
 }
 
 /// What a kind of state is called in a message.
-fn what(kind: StateKind) -> &'static str {
+pub(super) fn what(kind: StateKind) -> &'static str {
     match kind {
         StateKind::Vars => "variables",
         StateKind::Tpm => "TPM state",
@@ -664,6 +670,27 @@ impl StateVolumes for PoolVolumes<'_> {
         Ok(())
     }
 
+    fn same(&mut self, first: &str, second: &str) -> Result<bool> {
+        let read = |name: &str| -> Result<Vec<u8>> {
+            let vol = self
+                .lookup(name)
+                .map_err(|e| anyhow!("cannot find volume '{name}': {}", e.message()))?;
+            let capacity = vol
+                .get_info()
+                .map_err(|e| anyhow!("cannot read the size of '{name}': {}", e.message()))?
+                .capacity;
+            if capacity > READ_BACK_LIMIT {
+                bail!(
+                    "volume '{name}' holds {capacity} bytes, more than the {READ_BACK_LIMIT} that a read-back reads"
+                );
+            }
+            image::download_head(self.conn, &vol, capacity)
+                .with_context(|| format!("cannot read volume '{name}'"))
+        };
+        let (first, second) = (read(first)?, read(second)?);
+        Ok(first == second)
+    }
+
     fn delete(&mut self, name: &str) -> Result<bool> {
         let vol = match self.lookup(name) {
             Ok(vol) => vol,
@@ -748,6 +775,11 @@ mod tests {
                 .clone();
             self.volumes.insert(target.into(), content);
             Ok(())
+        }
+
+        fn same(&mut self, first: &str, second: &str) -> Result<bool> {
+            self.calls.push(format!("same {first} {second}"));
+            Ok(self.volumes.get(first) == self.volumes.get(second))
         }
 
         fn delete(&mut self, name: &str) -> Result<bool> {

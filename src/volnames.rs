@@ -66,13 +66,11 @@ pub fn snapshot_tpm_name(vm: &str, snapshot: &str) -> String {
 }
 
 /// `<vm>@@revert@<snapshot>.vars`, the variables a revert to `snapshot` saved before it began.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 23"))]
 pub fn journal_vars_name(vm: &str, snapshot: &str) -> String {
     copy_name(vm, snapshot, StateKind::Vars, CopyRole::Journal)
 }
 
 /// `<vm>@@revert@<snapshot>.tpm`, the TPM state a revert to `snapshot` saved before it began.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 23"))]
 pub fn journal_tpm_name(vm: &str, snapshot: &str) -> String {
     copy_name(vm, snapshot, StateKind::Tpm, CopyRole::Journal)
 }

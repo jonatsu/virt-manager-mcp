@@ -135,7 +135,7 @@ tables.
 | `detach_nic` | Removes a network interface by its MAC address. | Nothing | `manage.reconfigure` | No |
 | `snapshot_create` | Creates a snapshot, and saves a shut-off VM's variables and TPM state with it. | Nothing | `manage.snapshots` | No |
 | `snapshot_list` | Lists a VM's snapshots, oldest first, with the state saved for each. | Nothing | `manage.snapshots` | No |
-| `snapshot_revert` | Reverts a VM to a snapshot. | Nothing | `manage.snapshots` | No |
+| `snapshot_revert` | Reverts a VM to a snapshot, with its variables and TPM state when it is shut off, or rolls back a revert that was cut short (`abandon`). | Nothing | `manage.snapshots` | No |
 | `snapshot_delete` | Deletes a snapshot and the state saved with it. | Nothing | `manage.snapshots` | No |
 
 ## Details of single tools

@@ -541,8 +541,39 @@ a VM named `tpl`, because `tpl@<name>.vars` is the variables of a template named
 in place.
 
 `snapshot_list` shows the kinds of state each snapshot has in `saved_state` (`variables`, `tpm`), and a second block
-names copies that belong to no snapshot. `describe_vm` shows `snapshots_with_saved_state` and `saved_state_volumes`. A
-revert restores the disk only, and leaves the VM's variables and TPM state as they are.
+names copies that belong to no snapshot or to a revert that was cut short. `describe_vm` shows
+`snapshots_with_saved_state`, `saved_state_volumes` and `unfinished_reverts`.
+
+### Revert and its journal
+
+`snapshot_revert` of a shut-off VM restores the disk, and the variables and TPM state from the snapshot's copies. A
+snapshot that has no copy of a state the VM keeps in the pool reverts the disk only, and the reply says which state was
+not restored. The same holds for a state that the VM keeps outside the pool, and for a VM the server did not create,
+which reverts its disk only. A state file is written back only when the definition names it as `<vm>.vars` or `<vm>.tpm`
+in the pool.
+
+A running VM whose snapshot has copies is refused with the advice to run `stop_vm` first: libvirt stops the VM inside
+the revert call, so the server has no step in which to copy the files. A snapshot without copies still reverts a
+running VM, and a revert to a snapshot that was taken while the VM ran is unchanged.
+
+Before it changes a state file, the revert writes the file's current content in full to a journal,
+`<vm>@@revert@<snapshot>.vars` or `.tpm`, reads it back, and never overwrites a journal that exists. It then replaces
+the state file with the snapshot's copy (libvirt clones onto no existing name, and an upload over a longer volume leaves
+the old tail, so the file is deleted and cloned again), reverts the disk, and deletes the journal. When the disk revert
+or a copy fails, the journal is copied back and deleted, and the error says so.
+
+A revert that was cut short, such as by a killed server, leaves the journal. While it exists, every call that changes
+the VM except `delete_vm`, `reset_vm` and the expiry sweep is refused, and the error names the snapshot. Calls that
+only read, such as `describe_vm` and `snapshot_list`, show the journal and are not refused. Two calls end it:
+
+- `snapshot_revert` to the same snapshot completes the revert from where it stopped.
+- `snapshot_revert` with `abandon: true` copies the journal's content back into the state files and deletes the journal.
+  It needs no snapshot, so it works once the snapshot is deleted, and it leaves the disk as it is: libvirt cannot undo a
+  disk revert that has happened. It needs the VM shut off.
+
+A journal of one snapshot refuses a revert to another. `delete_vm`, `reset_vm` and the expiry sweep delete the journal
+with the VM's other volumes, so a journal never keeps a VM alive. A journal is a volume in `disk_pool`, and the server
+finds it by the name it derives from the VM and snapshot names, never by a prefix.
 
 > [!CAUTION]
 > `snapshot_revert` discards the changes made since the snapshot.

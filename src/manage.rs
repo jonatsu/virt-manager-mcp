@@ -40,6 +40,7 @@ use crate::volnames;
 use snapshot_state::{PoolVolumes, StateVolumes};
 
 pub(crate) mod import;
+mod snapshot_revert;
 mod snapshot_state;
 mod template_capture;
 mod template_delete;
@@ -205,9 +206,12 @@ impl Locker for HomeLock {
 /// What a call that changes a VM checks under the lock, beyond the capture mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
-    /// The capture mark. Delete, reset and expiry use it.
+    /// The capture mark alone. Delete, reset and expiry use it, so that a journal never keeps a VM alive, and delete
+    /// removes the journal with the VM's other volumes. `snapshot_revert` uses it and reads the journal itself, because
+    /// it is the call that completes or rolls back a journal.
     Mark,
-    /// The capture mark and, once a revert can leave a journal (unit 23), the journal.
+    /// The capture mark and the journal of a revert that was cut short, which refuses the call and names the snapshot.
+    /// Every other call that changes a VM uses it.
     MarkAndJournal,
 }
 
@@ -258,6 +262,8 @@ trait CaptureSubject {
     /// The owner element of the persistent definition, or `None` when it has none. It is the persistent one, not the
     /// live one: a redefinition of a running VM changes only the persistent definition.
     fn persistent_owner(&self) -> Result<Option<Owner>>;
+    /// The reverts that a journal in the disk pool shows were cut short, one for each snapshot.
+    fn unfinished_reverts(&self) -> Result<Vec<snapshot_revert::Unfinished>>;
     /// Removes the capture mark from the persistent definition.
     fn clear_mark(&self) -> Result<()>;
 }
@@ -354,10 +360,14 @@ fn lock_checked(
     Ok(Some(guard))
 }
 
-/// Refuses a VM whose last revert left a journal of its variables and TPM state. A revert's journal lands in unit 23;
-/// until then there is none to find.
-fn check_journal(_vm: &impl CaptureSubject) -> Result<()> {
-    Ok(())
+/// Refuses a VM whose last revert left a journal of its variables and TPM state, naming the snapshot. A pool that cannot
+/// be read refuses too, because a journal in it could not be ruled out.
+fn check_journal(vm: &impl CaptureSubject) -> Result<()> {
+    let found = vm.unfinished_reverts()?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    bail!("{}", snapshot_revert::refusal(&vm.name(), &found))
 }
 
 /// Reads the capture mark of `vm` at `now` without a lock and clears nothing: a live mark is refused, a stale or absent
@@ -392,6 +402,23 @@ impl CaptureSubject for LibvirtVm<'_> {
 
     fn persistent_owner(&self) -> Result<Option<Owner>> {
         owner_in_domain_xml(&inactive_xml(self.dom)?)
+    }
+
+    fn unfinished_reverts(&self) -> Result<Vec<snapshot_revert::Unfinished>> {
+        let hv = self
+            .hv
+            .ok_or_else(|| anyhow!("a check without the lock reads no journal"))?;
+        // Without a pool there is nowhere for a journal to be.
+        if hv.config.manage.disk_pool.is_empty() {
+            return Ok(Vec::new());
+        }
+        let name = self.name();
+        let volumes = hv
+            .with_conn(|conn| PoolVolumes::open(hv, conn)?.names())
+            .with_context(|| {
+                format!("cannot read the disk pool to look for an unfinished revert of VM '{name}'")
+            })?;
+        Ok(snapshot_revert::unfinished(&name, &volumes))
     }
 
     fn clear_mark(&self) -> Result<()> {
@@ -2230,9 +2257,12 @@ pub fn describe(hv: &Hypervisor, name: &str) -> Result<Value> {
     // The variables and TPM state saved with snapshots, and any journal, as the pool lists them. A VM with none, and a
     // pool that cannot be read, show empty lists.
     let snapshots = snapshot_names(&dom).unwrap_or_default();
-    let state = pool_names(hv)
-        .map(|volumes| snapshot_state::listing(name, &snapshots, &volumes))
-        .unwrap_or_default();
+    let volumes = pool_names(hv).unwrap_or_default();
+    let state = snapshot_state::listing(name, &snapshots, &volumes);
+    let unfinished: Vec<String> = snapshot_revert::unfinished(name, &volumes)
+        .into_iter()
+        .map(|found| found.snapshot)
+        .collect();
     // The port exists only while the VM runs, and only the live definition has it.
     let vnc = if dom.is_active()? {
         graphics::vnc_endpoint(&dom.get_xml_desc(0)?)
@@ -2253,6 +2283,7 @@ pub fn describe(hv: &Hypervisor, name: &str) -> Result<Value> {
         "tpm": has("tpm"),
         "snapshots_with_saved_state": state.saved.keys().collect::<Vec<_>>(),
         "saved_state_volumes": state.volumes,
+        "unfinished_reverts": unfinished,
         "hibernate": suspends_to_disk(root),
         "displays": graphics::displays(&xml)?,
         "vnc": vnc,
@@ -2273,7 +2304,7 @@ pub fn set_resources(
     if vcpus.is_none() && memory_mib.is_none() {
         bail!("provide vcpus and/or memory_mib");
     }
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     let xml = inactive_xml(dom)?;
     let doc = roxmltree::Document::parse(&xml)?;
@@ -2336,7 +2367,7 @@ pub fn set_resources(
 pub fn attach_disk(hv: &Hypervisor, name: &str, size_gib: u64) -> Result<String> {
     let m = &hv.config.manage;
     check_disk(m, size_gib)?;
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     let used: Vec<String> = parse_disks(&inactive_xml(dom)?)?
         .into_iter()
@@ -2371,7 +2402,7 @@ pub fn attach_disk(hv: &Hypervisor, name: &str, size_gib: u64) -> Result<String>
 /// Detaches a disk from a shut-off VM and deletes its volume if it is in the disk pool.
 pub fn detach_disk(hv: &Hypervisor, name: &str, target: &str) -> Result<String> {
     let m = &hv.config.manage;
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     if dom.is_active()? {
         bail!(
@@ -2420,7 +2451,7 @@ pub fn set_cdrom(
     iso: Option<&str>,
 ) -> Result<String> {
     let iso = iso.map(|p| hv.config.iso_file(p)).transpose()?;
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     let active = dom.is_active()?;
     // The live definition carries the fields libvirt compares when changing media.
@@ -2492,7 +2523,7 @@ const SET_DISPLAY_XML_FLAGS: u32 = sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAI
 /// else. The VM must be one the server may manage, and not under a capture. The definition it reads holds secrets, so it
 /// serves the check and the rewrite only, and no log line, error or reply carries any of it.
 pub fn set_display(hv: &Hypervisor, name: &str, display: DisplayKind) -> Result<String> {
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     if dom.is_active()? {
         bail!(
@@ -2533,7 +2564,7 @@ pub fn vnc_note(hv: &Hypervisor, dom: &Domain) -> String {
 
 pub fn attach_nic(hv: &Hypervisor, name: &str, network: &str) -> Result<String> {
     let m = &hv.config.manage;
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     hv.with_conn(|conn| check_network(conn, m, network))?;
     let before: Vec<String> = parse_nics(&inactive_xml(dom)?)?
@@ -2563,7 +2594,7 @@ pub fn attach_nic(hv: &Hypervisor, name: &str, network: &str) -> Result<String> 
 }
 
 pub fn detach_nic(hv: &Hypervisor, name: &str, mac: &str) -> Result<String> {
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     let xml = inactive_xml(dom)?;
     let nic = parse_nics(&xml)?
@@ -2698,6 +2729,8 @@ pub struct SnapshotListing {
     pub snapshots: Vec<Value>,
     /// Copies of no snapshot that exists, and journals, named for the reply to tell. Empty when there are none.
     pub leftovers: Vec<String>,
+    /// What to do about the journals of reverts that were cut short, when the pool shows any.
+    pub unfinished: Option<String>,
 }
 
 /// The names of every volume in `disk_pool`, or `None` when the pool is not set or cannot be read. A listing that
@@ -2719,7 +2752,15 @@ pub fn snapshot_list(hv: &Hypervisor, name: &str) -> Result<SnapshotListing> {
     for snap in &snapshots {
         names.extend(snap.get_name().ok());
     }
-    let state = pool_names(hv).map(|volumes| snapshot_state::listing(name, &names, &volumes));
+    let volumes = pool_names(hv);
+    let state = volumes
+        .as_deref()
+        .map(|volumes| snapshot_state::listing(name, &names, volumes));
+    let unfinished = volumes
+        .as_deref()
+        .map(|volumes| snapshot_revert::unfinished(name, volumes))
+        .filter(|found| !found.is_empty())
+        .map(|found| snapshot_revert::refusal(name, &found));
     for snap in snapshots {
         let xml = snap.get_xml_desc(0)?;
         let doc = roxmltree::Document::parse(&xml)?;
@@ -2747,6 +2788,7 @@ pub fn snapshot_list(hv: &Hypervisor, name: &str) -> Result<SnapshotListing> {
     Ok(SnapshotListing {
         snapshots: out,
         leftovers: state.map(|s| s.leftovers).unwrap_or_default(),
+        unfinished,
     })
 }
 
@@ -2850,6 +2892,96 @@ pub fn snapshot_revert(target: &RevertTarget, snapshot: &str) -> Result<()> {
         .revert(flags)
         .map_err(|e| anyhow!("cannot revert to '{snapshot}': {}", e.message()))?;
     Ok(())
+}
+
+/// Refuses what a revert of the VM of `target` to `snapshot` may not do, before anything changes, for a VM whose state
+/// files the revert writes (one the server created): a journal of an unfinished revert to another snapshot, and a
+/// running VM whose snapshot has saved state. The pool is read, and a pool that cannot be read refuses.
+///
+/// # Errors
+///
+/// Fails with each of those refusals, and when the pool cannot be read.
+pub fn check_revert(hv: &Hypervisor, target: &RevertTarget, snapshot: &str) -> Result<()> {
+    if hv.config.manage.disk_pool.is_empty() {
+        return Ok(());
+    }
+    let name = target.dom.get_name()?;
+    let volumes = hv
+        .with_conn(|conn| PoolVolumes::open(hv, conn)?.names())
+        .with_context(|| {
+            format!(
+                "cannot read the disk pool to look for the saved state of snapshot '{snapshot}'"
+            )
+        })?;
+    snapshot_revert::check_revert(
+        &name,
+        snapshot,
+        &volumes,
+        target.dom.is_active()?,
+        target.activates,
+    )
+}
+
+/// Reverts the VM of `target`, which was snapshotted shut off, to `snapshot`, and its variables and TPM state with it
+/// when `owned` says the server created the VM and the snapshot saved them (`snapshot_revert::revert`). A VM the server
+/// did not create, and a server with no disk pool, revert the disk only. Returns what to add to the reply.
+///
+/// # Errors
+///
+/// Fails as `snapshot_revert::revert` does, and when the pool or the definition cannot be read.
+pub fn revert_shut_off(
+    hv: &Hypervisor,
+    target: &RevertTarget,
+    name: &str,
+    snapshot: &str,
+    owned: bool,
+) -> Result<String> {
+    if !owned || hv.config.manage.disk_pool.is_empty() {
+        snapshot_revert(target, snapshot)?;
+        return Ok(String::new());
+    }
+    let xml = inactive_xml(&target.dom)?;
+    hv.with_conn(|conn| {
+        let pool = PoolVolumes::open(hv, conn)?;
+        // Only the state the definition names as the pool's own volumes is written.
+        let definition = snapshot_state::definition(&xml, pool.dir()?.as_deref(), name)?;
+        let mut io = snapshot_revert::LibvirtRevertIo::new(pool, &target.snap, snapshot);
+        Ok(snapshot_revert::revert(&mut io, name, snapshot, &definition)?.note())
+    })
+}
+
+/// Rolls back the unfinished revert of the VM `name` to `snapshot`: copies the journal's variables and TPM state back
+/// and deletes it, whether or not the snapshot still exists. The caller holds the management lock, as `held` shows.
+///
+/// # Errors
+///
+/// Fails when the VM runs, has no owner element or no disk pool is set, and as `snapshot_revert::abandon` does.
+pub fn abandon_revert(
+    hv: &Hypervisor,
+    dom: &Domain,
+    name: &str,
+    snapshot: &str,
+    held: Option<&Held>,
+) -> Result<String> {
+    if held.is_none() || hv.config.manage.disk_pool.is_empty() {
+        bail!("VM '{name}' has no unfinished revert to snapshot '{snapshot}'");
+    }
+    if dom.is_active()? {
+        bail!(
+            "VM '{name}' is running; run stop_vm first, because the rollback writes its variables and TPM state"
+        );
+    }
+    let xml = inactive_xml(dom)?;
+    hv.with_conn(|conn| {
+        let mut pool = PoolVolumes::open(hv, conn)?;
+        let definition = snapshot_state::definition(&xml, pool.dir()?.as_deref(), name)?;
+        let done = snapshot_revert::abandon(&mut pool, name, snapshot, &definition)?;
+        Ok(format!(
+            "rolled back the unfinished revert of '{name}' to snapshot '{snapshot}'{}; the disk stays as the revert \
+             left it",
+            done.note()
+        ))
+    })
 }
 
 pub fn snapshot_delete(hv: &Hypervisor, name: &str, snapshot: &str) -> Result<String> {
@@ -7459,6 +7591,8 @@ mod tests {
     struct FakeVm {
         owner: std::cell::RefCell<Option<Owner>>,
         cleared: std::cell::Cell<u32>,
+        /// The unfinished reverts the pool shows, or the reason it cannot be read.
+        journals: std::cell::RefCell<std::result::Result<Vec<snapshot_revert::Unfinished>, String>>,
     }
 
     impl FakeVm {
@@ -7473,7 +7607,17 @@ mod tests {
             Self {
                 owner: owner.into(),
                 cleared: 0.into(),
+                journals: Ok(Vec::new()).into(),
             }
+        }
+
+        /// The VM with a journal of a revert to `snapshot` in the pool.
+        fn with_journal(self, snapshot: &str) -> Self {
+            *self.journals.borrow_mut() = Ok(vec![snapshot_revert::Unfinished {
+                snapshot: snapshot.into(),
+                volumes: vec![format!("t-a@@revert@{snapshot}.vars")],
+            }]);
+            self
         }
     }
 
@@ -7483,6 +7627,9 @@ mod tests {
         }
         fn persistent_owner(&self) -> Result<Option<Owner>> {
             Ok(self.owner.borrow().clone())
+        }
+        fn unfinished_reverts(&self) -> Result<Vec<snapshot_revert::Unfinished>> {
+            self.journals.borrow().clone().map_err(|e| anyhow!("{e}"))
         }
         fn clear_mark(&self) -> Result<()> {
             self.cleared.set(self.cleared.get() + 1);
@@ -7621,6 +7768,105 @@ mod tests {
         locker.remove();
     }
 
+    #[test]
+    fn a_journal_refuses_a_call_that_changes_the_vm_naming_the_snapshot_and_lets_go_of_the_lock() {
+        let (vm, locker) = (
+            FakeVm::with(Some(Owner::default())).with_journal("s1"),
+            FileLock::new("journal"),
+        );
+        let refused = lock_checked(
+            &locker,
+            &vm,
+            Checks::MarkAndJournal,
+            StaleMark::Clear,
+            NOW,
+            &CAPTURE_HELD,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains("'s1'") && refused.contains("'t-a'"),
+            "{refused}"
+        );
+        assert!(refused.contains("abandon: true"), "{refused}");
+        // The refusal returns no guard, so the next call can take the lock at once.
+        drop(locker.acquire().unwrap());
+        locker.remove();
+    }
+
+    #[test]
+    fn delete_reset_and_expiry_go_on_with_a_journal_present() {
+        // They check the mark only, so they reach the VM and delete the journal with its other volumes.
+        let (vm, locker) = (
+            FakeVm::with(Some(Owner::default())).with_journal("s1"),
+            FileLock::new("journal-mark"),
+        );
+        let guard = lock_checked(
+            &locker,
+            &vm,
+            Checks::Mark,
+            StaleMark::Clear,
+            NOW,
+            &CAPTURE_HELD,
+        )
+        .unwrap();
+        assert!(guard.is_some());
+        drop(guard);
+        locker.remove();
+    }
+
+    #[test]
+    fn a_read_only_check_goes_on_with_a_journal_present() {
+        let vm = FakeVm::with(Some(Owner::default())).with_journal("s1");
+        check_unlocked(&vm, NOW, &CAPTURE_HELD).unwrap();
+    }
+
+    #[test]
+    fn a_pool_that_cannot_be_read_refuses_the_journal_check_and_not_the_mark_check() {
+        let (vm, locker) = (
+            FakeVm::with(Some(Owner::default())),
+            FileLock::new("journal-unreadable"),
+        );
+        *vm.journals.borrow_mut() = Err("the pool is not active".into());
+        let refused = lock_checked(
+            &locker,
+            &vm,
+            Checks::MarkAndJournal,
+            StaleMark::Clear,
+            NOW,
+            &CAPTURE_HELD,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("the pool is not active"), "{refused}");
+        drop(locker.acquire().unwrap());
+        lock_checked(
+            &locker,
+            &vm,
+            Checks::Mark,
+            StaleMark::Clear,
+            NOW,
+            &CAPTURE_HELD,
+        )
+        .unwrap();
+        locker.remove();
+    }
+
+    #[test]
+    fn a_vm_without_an_owner_element_is_not_asked_for_a_journal() {
+        let vm = FakeVm::with(None).with_journal("s1");
+        let guard = lock_checked(
+            &NoLock,
+            &vm,
+            Checks::MarkAndJournal,
+            StaleMark::Clear,
+            NOW,
+            &CAPTURE_HELD,
+        )
+        .unwrap();
+        assert!(guard.is_none());
+    }
+
     /// A locker for a call that must not lock: taking it fails the test.
     struct NoLock;
 
@@ -7666,6 +7912,9 @@ mod tests {
         }
         fn persistent_owner(&self) -> Result<Option<Owner>> {
             Err(self.0.clone().into())
+        }
+        fn unfinished_reverts(&self) -> Result<Vec<snapshot_revert::Unfinished>> {
+            unreachable!("a VM that is gone has no journal to read")
         }
         fn clear_mark(&self) -> Result<()> {
             unreachable!("a VM that is gone has no mark to clear")
@@ -7850,6 +8099,46 @@ mod tests {
             !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
                 && !line[..i].trim_end().ends_with("fn")
         })
+    }
+
+    #[test]
+    fn only_delete_reset_expiry_the_firmware_record_and_the_revert_calls_skip_the_journal_check() {
+        // Every other call that changes a VM refuses while a journal exists. `revert` and `abandon_revert` read the
+        // journal on their own terms, and `record_firmware` runs only inside a start that the check let through.
+        let sources = [
+            include_str!("manage.rs"),
+            include_str!("start.rs"),
+            include_str!("hypervisor.rs"),
+            include_str!("manage/template_capture.rs"),
+            include_str!("manage/template_delete.rs"),
+            include_str!("manage/import.rs"),
+        ];
+        let mut names: Vec<String> = Vec::new();
+        for source in sources {
+            let (code, _) = source
+                .split_once("#[cfg(test)]\nmod tests {")
+                .unwrap_or((source, ""));
+            names.extend(
+                lines_by_function(code)
+                    .into_iter()
+                    .filter(|(_, line)| {
+                        line.contains("Checks::Mark") && !line.contains("Checks::MarkAndJournal")
+                    })
+                    .map(|(name, _)| name),
+            );
+        }
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "abandon_revert",
+                "delete",
+                "expire",
+                "record_firmware",
+                "reset",
+                "revert"
+            ]
+        );
     }
 
     #[test]

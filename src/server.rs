@@ -851,6 +851,17 @@ pub struct SnapshotParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SnapshotRevertParams {
+    pub vm: String,
+    /// Snapshot name.
+    pub snapshot: String,
+    /// Roll back an unfinished revert to this snapshot instead of reverting: copies the journal's variables and TPM
+    /// state back and deletes the journal. Works once the snapshot is deleted. Default false.
+    pub abandon: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotCreateParams {
     pub vm: String,
     /// Snapshot name: 1-64 characters of A-Z, a-z, 0-9, '.', '_', '-'.
@@ -2613,6 +2624,9 @@ impl VirtServer {
                     listing.leftovers.join(", ")
                 )));
             }
+            if let Some(text) = &listing.unfinished {
+                blocks.push(ContentBlock::text(text.clone()));
+            }
             Ok(blocks)
         })
         .await
@@ -2626,14 +2640,25 @@ impl VirtServer {
         ),
         description = "Revert a managed VM to a snapshot. Changes made since the snapshot are lost. The console \
         session before the revert moves to the previous run. A revert to a snapshot of a running VM opens the console \
-        before the guest runs on, so console_read from offset 0 holds its output from the snapshot on."
+        before the guest runs on, so console_read from offset 0 holds its output from the snapshot on. A shut-off \
+        VM's snapshot that saved variables or TPM state restores them with the disk; a VM that runs must be stopped \
+        first (stop_vm) when its snapshot has saved state. A revert that was cut short leaves a journal in the disk \
+        pool: every call that changes the VM then refuses and names the snapshot. Run snapshot_revert to that \
+        snapshot again to complete it, or with abandon: true to copy the variables and TPM state back from the \
+        journal, which also works once the snapshot is deleted."
     )]
     async fn snapshot_revert(
         &self,
-        Parameters(p): Parameters<SnapshotParams>,
+        Parameters(p): Parameters<SnapshotRevertParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.blocking(move |s| Ok(vec![ContentBlock::text(s.revert(&p.vm, &p.snapshot)?)]))
-            .await
+        self.blocking(move |s| {
+            Ok(vec![ContentBlock::text(s.revert(
+                &p.vm,
+                &p.snapshot,
+                p.abandon.unwrap_or(false),
+            )?)])
+        })
+        .await
     }
 
     #[tool(
@@ -3917,6 +3942,35 @@ mod tests {
                     json!(["boolean", "null"])
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn snapshot_revert_takes_abandon_and_nothing_else_besides_the_vm_and_the_snapshot() {
+        let params = |value: Value| serde_json::from_value::<SnapshotRevertParams>(value);
+        assert_eq!(
+            params(json!({ "vm": "a", "snapshot": "s1" }))
+                .unwrap()
+                .abandon,
+            None
+        );
+        assert_eq!(
+            params(json!({ "vm": "a", "snapshot": "s1", "abandon": true }))
+                .unwrap()
+                .abandon,
+            Some(true)
+        );
+        assert!(params(json!({ "vm": "a", "snapshot": "s1", "abandon": "yes" })).is_err());
+        let err = params(json!({ "vm": "a", "snapshot": "s1", "force": true }))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("unknown field `force`"), "{err}");
+        // `snapshot_delete` takes no `abandon`.
+        assert!(
+            serde_json::from_value::<SnapshotParams>(
+                json!({ "vm": "a", "snapshot": "s1", "abandon": true })
+            )
+            .is_err()
         );
     }
 

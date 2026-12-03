@@ -491,8 +491,11 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
     }
     // The name is checked before the capture lock is taken, so that a refused name leaves no lock file.
     check_template_name(m, &request.name)?;
-    let super::Changing { dom, guard } =
-        lock_for_change(hv, super::Target::Managed(&request.vm), super::Checks::Mark)?;
+    let super::Changing { dom, guard } = lock_for_change(
+        hv,
+        super::Target::Managed(&request.vm),
+        super::Checks::MarkAndJournal,
+    )?;
     let Some(held) = guard else {
         // A VM without an owner element: no lock or mark may be taken for it, and nothing about it is read.
         return Err(capture::not_owned(&request.vm));
