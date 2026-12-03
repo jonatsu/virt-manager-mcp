@@ -820,9 +820,10 @@ vols_equal() {
 # Snapshots keep variables and TPM state. t-sv, a UEFI VM made by create_vm and started once so that libvirt makes
 # t-sv.vars, is snapshotted while shut off: the pool gets t-sv@s1.vars, owned by the QEMU user and equal to t-sv.vars.
 # snapshot_delete removes it. Two snapshots are made again, and run-all.sh adds a copy of a snapshot that does not exist,
-# a name that only a revert's journal has, and t-svb@s1.vars, another VM's volume that must stay. delete_vm removes the
-# first three with the VM and leaves the last. t-hf, defined here with firmware='efi' and no <nvram> path, for which
-# libvirt picks a path in its own directory at the define, is snapshotted with the note that no variables were saved.
+# a name that only a revert's journal has, and t-svb@s1.vars, another VM's volume that must stay. snapshot_delete of the
+# missing snapshot removes its copy, and delete_vm removes the rest with the VM but not t-svb@s1.vars. t-hf, defined
+# here with firmware='efi' and no <nvram> path, for which libvirt picks a path in its own directory at the define, is
+# snapshotted with the note that no variables were saved.
 # With the TPM gate passing, t-sp also gets t-sp@s1.tpm, owned by the swtpm user, and delete_vm removes both copies.
 # Runs under config-templates.toml with max_vms = 4 and t-hf granted through allowed_vms and manage_vms.
 unit_snapshot_vars() {

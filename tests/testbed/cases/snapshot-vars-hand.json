@@ -6,7 +6,7 @@
       "snapshot": "s1"
     },
     "expect": {
-      "contains": "created snapshot 's1' of 't-hf' (shutoff); no variables were saved, because the VM has no t-hf.vars volume in the disk pool"
+      "contains": "created snapshot 's1' of 't-hf' (shutoff); no variables were saved, because the VM keeps them in /var/lib/libvirt/qemu/nvram/t-hf_VARS.fd, not in the volume t-hf.vars of the disk pool"
     }
   },
   {
