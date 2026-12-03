@@ -17,12 +17,14 @@
 //! 2. Each state file is replaced by the snapshot's copy. libvirt cannot clone onto an existing name, and an upload
 //!    over a longer volume leaves the old tail behind (`docs/research/2026-11-24-custom-templates-build-probes.md`,
 //!    probe 6), so the file is deleted and cloned again. The clone carries the owner.
-//! 3. The disk is reverted. When that fails, or a copy in step 2 fails, the journals are copied back.
+//! 3. The disk is reverted. When that fails, or a copy in step 2 fails, the journals are copied back into the state
+//!    files, and then deleted in the reverse order of `KINDS`.
 //! 4. The journals are deleted in the order of `KINDS`.
 //!
 //! So a state file is never missing or changed while its journal is absent, except after step 3, when the revert has
-//! happened already. A cut in step 1 leaves the journals of a prefix of `KINDS`, and a cut in step 4 leaves those of a
-//! suffix, which is how a repeated call tells the two apart.
+//! happened already. A cut in step 1 leaves the journals of a prefix of `KINDS`, and so does a cut while the rollback
+//! of step 3 deletes them. A cut in step 4 leaves those of a suffix, which is how a repeated call tells a finished
+//! revert from the other two.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,10 +130,11 @@ pub(crate) fn refusal(vm: &str, unfinished: &[Unfinished]) -> String {
         .collect();
     let first = unfinished.first().map_or("", |u| u.snapshot.as_str());
     format!(
-        "VM '{vm}' has {}; snapshot_revert to '{first}' checks the journal against the state files and completes the \
-         revert, and snapshot_revert to '{first}' with abandon: true copies the journal back, which also works once the \
-         snapshot is gone. If an earlier revert said that a journal failed its read-back, neither is safe: delete_vm \
-         deletes the journal with the VM",
+        "VM '{vm}' has {}; snapshot_revert to '{first}' completes the revert after it checks that the journal is whole, \
+         and refuses without changing anything when it is not; snapshot_revert to '{first}' with abandon: true copies \
+         the journal back without that check, also once the snapshot is gone, so it is wrong for a journal that failed \
+         its read-back and for one that a reset left behind; reset_vm and delete_vm delete the journal with the VM's \
+         other volumes",
         each.join(" and ")
     )
 }
@@ -464,7 +467,10 @@ pub(super) fn revert(
             .context("cannot refresh the disk pool to find the VM's state files")?;
         io.names().context("cannot list the disk pool")?
     } else {
-        io.names().unwrap_or_default()
+        io.names().unwrap_or_else(|e| {
+            tracing::warn!("cannot list the disk pool to look for journals of '{vm}': {e:#}");
+            Vec::new()
+        })
     };
     let others: Vec<Unfinished> = unfinished(vm, &names)
         .into_iter()
@@ -494,13 +500,16 @@ pub(super) fn revert(
             })?;
         if !whole {
             bail!(
-                "journal '{}' matches neither the {} '{}' nor the snapshot's copy '{}', so it may be damaged and is not \
-                 used; nothing was changed. snapshot_revert to '{snapshot}' with abandon: true writes the journal back \
-                 over '{}', which is right only if the journal is whole, and delete_vm deletes the journal with the VM",
+                "journal '{}' matches neither the {} '{}' nor the snapshot's copy '{}', so it is not used and nothing was \
+                 changed. Either the journal is damaged, or '{}' changed after the journal was written, for example \
+                 because the VM ran outside the server. snapshot_revert to '{snapshot}' with abandon: true writes the \
+                 journal back over '{}' without a check, which is right only if the journal is whole; delete_vm deletes \
+                 the journal with the VM and all its other volumes",
                 item.journal,
                 what(item.kind),
                 item.own,
                 item.copy,
+                item.own,
                 item.own
             );
         }
@@ -1235,6 +1244,12 @@ mod tests {
                 err.contains("abandon: true") && err.contains("neither"),
                 "{err}"
             );
+            // The state file may have changed since the journal was written, and the exits are named.
+            assert!(err.contains("ran outside the server"), "{err}");
+            assert!(
+                err.contains("without a check") && err.contains("delete_vm"),
+                "{err}"
+            );
             assert_eq!(world.volumes, before);
             assert!(world.log.is_empty(), "{:?}", world.log);
             assert_eq!(world.disk, "old");
@@ -1278,14 +1293,25 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_for_a_journal_does_not_promise_a_repeated_revert_after_a_failed_read_back() {
+    fn the_refusal_for_a_journal_says_what_each_exit_does_and_that_a_reset_clears_it() {
         let found = unfinished("a", &["a@@revert@s1.vars".into()]);
         let text = refusal("a", &found);
+        // A revert to the snapshot checks the journal and refuses a damaged one without changing anything.
         assert!(
-            text.contains("read-back") && text.contains("delete_vm"),
+            text.contains("checks that the journal is whole") && text.contains("refuses"),
             "{text}"
         );
-        assert!(text.contains("checks the journal"), "{text}");
+        // Abandon writes the journal back without that check, so it is wrong for a damaged journal, and for one that a
+        // reset left behind, whose state is from before the reset.
+        assert!(
+            text.contains("abandon: true") && text.contains("without that check"),
+            "{text}"
+        );
+        assert!(
+            text.contains("read-back") && text.contains("reset_vm") && text.contains("delete_vm"),
+            "{text}"
+        );
+        assert!(!text.contains("neither is safe"), "{text}");
     }
 
     #[test]

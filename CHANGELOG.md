@@ -45,7 +45,12 @@ Notable changes for people who run the server and for the agents that use it, ne
   it deleted nothing, so a journal would have refused the start that follows a reset.
 - `create_vm`, also with `disk_image`, and `create_vm_from_template` refuse a name for which the pool still holds
   a snapshot copy or a journal of an earlier VM of that name, and name the volumes. `snapshot_create` refuses a copy
-  under its own name also when the VM has no state file in the pool.
+  under its own name also when the VM has no state file in the pool. While a template import or capture copies, the
+  create reads libvirt's cached listing, because the pool refuses the rescan, and so does not wait for the copy.
+- The refusal for a journal says that a revert to the snapshot checks the journal and refuses a damaged one, that
+  `abandon` writes it back without that check, and that `reset_vm` and `delete_vm` delete it. The refusal of a revert
+  for a journal that matches neither the state file nor the snapshot's copy says the file may have changed since, for
+  example because the VM ran outside the server.
 - `snapshot_revert` of a running VM to a shut-off snapshot that has saved variables or TPM state is refused, with the
   advice to run `stop_vm` first, because libvirt stops the VM inside the revert and the server cannot copy the files at
   that point. A snapshot without saved state still reverts a running VM. Only a snapshot made by this release has saved

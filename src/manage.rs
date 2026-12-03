@@ -206,9 +206,10 @@ impl Locker for HomeLock {
 /// What a call that changes a VM checks under the lock, beyond the capture mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
-    /// The capture mark alone. Delete, reset and expiry use it, so that a journal never keeps a VM alive, and delete
-    /// removes the journal with the VM's other volumes. `snapshot_revert` uses it and reads the journal itself, because
-    /// it is the call that completes or rolls back a journal.
+    /// The capture mark alone. Delete, reset and expiry use it, so that a journal never keeps a VM alive, and each
+    /// removes the journal with the VM's other volumes. Stop uses it too: it writes no state, and a VM that runs while
+    /// a journal exists must stay stoppable, because the revert, the abandon and delete ask for that. `snapshot_revert`
+    /// uses it and reads the journal itself, because it is the call that completes or rolls back a journal.
     Mark,
     /// The capture mark and the journal of a revert that was cut short, which refuses the call and names the snapshot.
     /// Every other call that changes a VM uses it.
@@ -3484,13 +3485,27 @@ fn leftover_state_error(uri: &str, pool: &str, vm: &str, volumes: &[String]) -> 
 
 /// Refuses a create while the pool holds any snapshot copy or revert journal of a VM named `vm`, that is, any volume
 /// that `volnames::copy_of` reads as one. The rescan comes first, and its failure fails the check, as in
-/// `check_no_leftover`. `refusal` builds the error from the volumes found.
+/// `check_no_leftover`, except a busy pool: the cached listing holds what this server made. `refusal` builds the error
+/// from the volumes found.
 fn check_no_leftover_state(
     pool: &impl PoolListing,
     vm: &str,
     refusal: impl FnOnce(&[String]) -> anyhow::Error,
 ) -> Result<()> {
-    pool.refresh()?;
+    // Copies and journals are made through libvirt calls of this server, so libvirt's cached listing holds them: a pool
+    // that is busy with a template copy, whose rescan is refused at once, does not stop a create. Any other failure of
+    // the rescan fails the check.
+    if let Err(e) = pool.refresh() {
+        if e.downcast_ref::<hypervisor::RefreshFailed>()
+            .is_some_and(|failed| failed.busy)
+        {
+            tracing::warn!(
+                "looking for saved state of '{vm}' in the cached listing of a busy pool: {e:#}"
+            );
+        } else {
+            return Err(e);
+        }
+    }
     let mut found: Vec<String> = pool
         .volume_names()?
         .into_iter()
@@ -6172,12 +6187,23 @@ mod tests {
         /// The error a lookup of a volume fails with, in place of the listing.
         lookup_error: Option<&'static str>,
         calls: std::cell::RefCell<Vec<&'static str>>,
+        /// A refresh failure is the busy pool of a running volume copy.
+        busy: bool,
     }
 
     impl PoolListing for FakePool {
         fn refresh(&self) -> Result<()> {
             self.calls.borrow_mut().push("refresh");
-            self.refresh.map_err(|m| anyhow!("{m}"))
+            self.refresh.map_err(|m| {
+                if self.busy {
+                    anyhow::Error::new(hypervisor::RefreshFailed {
+                        message: m.into(),
+                        busy: true,
+                    })
+                } else {
+                    anyhow!("{m}")
+                }
+            })
         }
 
         fn has_volume(&self, name: &str) -> Result<bool> {
@@ -6205,6 +6231,7 @@ mod tests {
             refresh,
             volumes: volumes.to_vec(),
             lookup_error: None,
+            busy: false,
             calls: Default::default(),
         }
     }
@@ -6368,6 +6395,29 @@ mod tests {
         let mut broken = fake_pool(Ok(()), &[]);
         broken.lookup_error = Some("pool is gone");
         let err = check_no_leftover_state(&broken, "t-x", |_| refusal()).unwrap_err();
+        assert!(format!("{err:#}").contains("pool is gone"), "{err:#}");
+    }
+
+    #[test]
+    fn a_create_goes_on_with_the_cached_listing_while_a_template_copy_keeps_the_pool_busy() {
+        // The copies and journals are made through libvirt calls of this server, so the cached listing holds them. A
+        // plain create must not wait for an import or a capture to end, as it did not before the check existed.
+        let mut clean = fake_pool(Err("pool is busy"), &["t-x.qcow2", "t-xy@s1.vars"]);
+        clean.busy = true;
+        check_no_leftover_state(&clean, "t-x", |_| refusal()).unwrap();
+        assert_eq!(*clean.calls.borrow(), ["refresh", "volume_names"]);
+        // A leftover in the cached listing still refuses it.
+        let mut left = fake_pool(Err("pool is busy"), &["t-x@@revert@s1.vars"]);
+        left.busy = true;
+        let err = check_no_leftover_state(&left, "t-x", |found| {
+            leftover_state_error("qemu:///system", "agent-vms", "t-x", found)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("t-x@@revert@s1.vars"), "{err}");
+        // A refresh that fails for another reason fails the check, as before.
+        let other = fake_pool(Err("pool is gone"), &[]);
+        let err = check_no_leftover_state(&other, "t-x", |_| refusal()).unwrap_err();
         assert!(format!("{err:#}").contains("pool is gone"), "{err:#}");
     }
 

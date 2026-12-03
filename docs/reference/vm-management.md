@@ -542,7 +542,9 @@ a VM named `tpl`, because `tpl@<name>.vars` is the variables of a template named
 snapshot of the VM, so it deletes the copies of those snapshots and any journal by the same derived names, after it has
 put the new disks into the definition and before the start, and the reply names anything it could not delete. A create
 that finds such a copy or journal in the pool, left by an earlier VM of the same name, is refused and names the volumes,
-because a revert would write the old copy into the new VM. A snapshot that finds a copy under its own name is refused
+because a revert would write the old copy into the new VM. While a template import or capture copies, libvirt refuses
+the rescan of the pool, and the check then reads libvirt's cached listing, which holds the copies and journals this
+server made, so a create does not wait for the copy. A snapshot that finds a copy under its own name is refused
 the same way, whether or not the VM has its state file in the pool.
 
 `snapshot_list` shows the kinds of state each snapshot has in `saved_state` (`variables`, `tpm`), and a second block
@@ -576,12 +578,15 @@ a journal exists, started outside the server, must stay stoppable. Calls that on
 - `snapshot_revert` to the same snapshot completes the revert from where it stopped. Before it goes on, it compares
   each journal with the state file it protects: the file must equal its journal (not replaced yet) or the snapshot's
   copy (replaced already). A journal that matches neither, such as one that failed its read-back and could not be
-  deleted, or a clone that was cut off, is refused and named, and nothing changes.
+  deleted, or a clone that was cut off, is refused and named, and nothing changes. The state file may also have
+  changed since the journal was written, for example because the VM ran outside the server.
 - `snapshot_revert` with `abandon: true` copies the journal's content back into the state files and deletes the journal.
   It needs no snapshot, so it works once the snapshot is deleted, and it leaves the disk as it is: libvirt cannot undo a
   disk revert that has happened. It needs the VM shut off. When a state has no journal, because the revert had deleted
-  it already, the reply names that state and says what it holds. A journal that is not whole must not be rolled back
-  with `abandon`: `delete_vm` deletes it.
+  it already, the reply names that state and says what it holds. `abandon` writes the journal back without a check, so
+  it is wrong for a journal that is not whole, and for one that a `reset_vm` left behind because its cleanup failed,
+  whose state is from before the reset. `reset_vm` and `delete_vm` delete the journal with the VM's other volumes, and a
+  repeated `reset_vm` clears it.
 
 The copy back of a rollback writes every state file first and deletes the journals after, in the reverse order of
 their writing, so that a stop in the middle leaves the journals of the first states, as a stop in the middle of the
