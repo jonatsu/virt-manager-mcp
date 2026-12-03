@@ -6,6 +6,7 @@
 //! This module is the only code outside `config.rs` and `record.rs` that reads either, so a further source joins here.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use virt::connect::Connect;
@@ -14,12 +15,14 @@ use virt::storage_vol::StorageVol;
 use virt::sys;
 
 use crate::config::{Config, Firmware, GuestOs, Manage, SecureBoot, Seed, Template, is_hostname};
+use crate::firmware;
 use crate::manage::{
     check_memory, check_secure_boot, check_vcpus, disk_pool, parse_disks, uses_volume,
     volume_format,
 };
 use crate::record::{self, PoolStore, Record, RecordStore, Source, State};
 use crate::seed;
+use crate::tpm;
 use crate::volnames;
 
 /// Where a template is defined.
@@ -93,6 +96,167 @@ pub struct Resolved {
     pub user_data: String,
     /// Bytes the template's volumes occupy in the pool: the disk, and the firmware variables of a captured one.
     pub space: u64,
+    /// What a captured template records beyond the hardware; `None` for a config template and an imported one.
+    pub captured: Option<Captured>,
+}
+
+/// What the record of a captured template holds that a VM made from it needs: the machine type and disk bus of the
+/// captured VM, and for a UEFI template its firmware code file, the file's SHA-256 then, and where the template's
+/// variables are. These are data from the pool, so `plan_firmware` and `check_machine` check them before use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Captured {
+    pub machine: String,
+    pub disk_bus: record::DiskBus,
+    pub firmware_code: Option<String>,
+    pub firmware_sha256: Option<String>,
+    /// Host path of the volume `tpl@<name>.vars`, which a UEFI template has.
+    pub vars_path: Option<String>,
+}
+
+/// The captured form of `record`, or `None` when the template was imported.
+fn captured_of(record: &Record, vars_path: Option<String>) -> Option<Captured> {
+    (record.origin == Source::Captured).then(|| Captured {
+        machine: record.machine.clone(),
+        disk_bus: record.disk_bus,
+        firmware_code: record.firmware_code.clone(),
+        firmware_sha256: record.firmware_sha256.clone(),
+        vars_path,
+    })
+}
+
+/// Refuses a `capture_id` that is not the one the template under that name has now, so a VM is not made from a
+/// template that someone replaced since the caller read its ID.
+///
+/// # Errors
+///
+/// Fails when `wanted` is given and `actual` is not that ID.
+pub fn check_capture_id(name: &str, actual: Option<&str>, wanted: Option<&str>) -> Result<()> {
+    match (actual, wanted) {
+        (_, None) => Ok(()),
+        (Some(now), Some(asked)) if now == asked => Ok(()),
+        (Some(now), Some(asked)) => bail!(
+            "template '{name}' is capture '{now}' now, not '{asked}': it was replaced after you read that ID; call \
+             list_templates, and pass the current ID if the new template is the one you want"
+        ),
+        (None, Some(asked)) => bail!(
+            "template '{name}' has no capture ID, so capture_id '{asked}' cannot match: only a template that an agent \
+             made has one; leave capture_id out"
+        ),
+    }
+}
+
+/// Refuses an override of the firmware or the Secure Boot mode of a captured template, whose variables belong to the
+/// firmware it was captured with.
+///
+/// # Errors
+///
+/// Fails when `o` sets `firmware` or `secure_boot`.
+pub fn check_fixed_firmware(name: &str, o: &Overrides) -> Result<()> {
+    let named = match (o.firmware, o.secure_boot) {
+        (None, None) => return Ok(()),
+        (Some(_), None) => "firmware",
+        (None, Some(_)) => "secure_boot",
+        (Some(_), Some(_)) => "firmware and secure_boot",
+    };
+    bail!(
+        "template '{name}' was captured from a VM, so its firmware and Secure Boot mode are fixed: its UEFI variables \
+         belong to that firmware; leave out {named}, or capture a VM that has the firmware you want"
+    )
+}
+
+/// Refuses a machine type that the server does not give VMs: `q35`, or a versioned `pc-q35-…` that a capture reads from
+/// a VM the server made. The record is not trusted, and the value goes into the VM's definition.
+///
+/// # Errors
+///
+/// Fails for any other value.
+pub fn check_machine(machine: &str) -> Result<()> {
+    let versioned = machine
+        .strip_prefix("pc-q35-")
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    if machine.len() > MACHINE_MAX || !(machine == "q35" || versioned) {
+        bail!(
+            "the template records the machine type '{}', which is none the server gives a VM (q35, or pc-q35- and a \
+             version); capture the template again from a VM that this server made",
+            machine.escape_debug()
+        );
+    }
+    Ok(())
+}
+
+/// The longest machine type a record may name.
+const MACHINE_MAX: usize = 32;
+
+/// Refuses a libvirt older than 10.10, which cannot take the `templateFormat` of a variables template.
+///
+/// # Errors
+///
+/// Fails when `version`, as `Connect::get_lib_version` reads it, is below 10.10.0.
+pub fn check_libvirt(version: u32) -> Result<()> {
+    if version < tpm::MIN_LIBVIRT {
+        bail!(
+            "making a VM from a captured template needs libvirt 10.10 or later, which added the format of the \
+             variables template that the VM names; this host runs {}",
+            tpm::version_text(version)
+        );
+    }
+    Ok(())
+}
+
+/// The firmware of a VM made from a captured UEFI template: the code file the record names, once a descriptor has named
+/// it and the file is here, and the variables template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwarePlan {
+    pub code: String,
+    /// The SHA-256 of the code file now, which the VM's owner element records.
+    pub sha256: String,
+    /// The SHA-256 the record holds.
+    pub recorded_sha256: String,
+    /// Host path of the template's variables.
+    pub vars_template: String,
+}
+
+impl FirmwarePlan {
+    /// The warning for a code file that is not the one the template was captured with, or `None` when it is.
+    pub fn warning(&self) -> Option<String> {
+        self.sha256
+            .ne(&self.recorded_sha256)
+            .then(|| {
+                format!(
+                    "the firmware code file {} has changed since the template was captured (SHA-256 {} then, {} \
+                     now); the template's UEFI variables came from the older build, so check that the guest boots \
+                     and keeps its Secure Boot keys",
+                    self.code, self.recorded_sha256, self.sha256
+                )
+            })
+    }
+}
+
+/// Decides the firmware of a VM made from captured UEFI template `name`, with the descriptors in `dirs`.
+///
+/// # Errors
+///
+/// Fails when the record names no code file or hash, or the template has no variables, or the code file is not one
+/// that a descriptor names, is missing or cannot be hashed.
+pub fn plan_firmware(name: &str, c: &Captured, dirs: &[&Path]) -> Result<FirmwarePlan> {
+    let code = c
+        .firmware_code
+        .as_deref()
+        .with_context(|| format!("the record of template '{name}' names no firmware code file"))?;
+    let recorded = c.firmware_sha256.as_deref().with_context(|| {
+        format!("the record of template '{name}' holds no SHA-256 of its firmware code file")
+    })?;
+    let vars_template = c.vars_path.clone().with_context(|| {
+        format!("template '{name}' has no variables volume to start its VMs from")
+    })?;
+    let check = firmware::check_recorded_code(code, recorded, dirs)
+        .with_context(|| format!("template '{name}'"))?;
+    Ok(FirmwarePlan {
+        code: code.to_string(),
+        sha256: check.sha256,
+        recorded_sha256: recorded.to_string(),
+        vars_template,
+    })
 }
 
 /// Whether any template source exists: a config template, or agents may make their own.
@@ -175,6 +339,7 @@ fn resolve_config(conn: &Connect, m: &Manage, name: &str, t: &Template) -> Resul
         seed: seed_choice,
         user_data,
         space: disk.allocation,
+        captured: None,
     })
 }
 
@@ -188,6 +353,7 @@ fn resolve_agent(
 ) -> Result<Resolved> {
     let disk = template_disk(conn, m, &found.name, pool, &found.disk)?;
     let mut space = disk.allocation;
+    let mut vars_path = None;
     if let Some(vars) = &found.vars {
         let vol = StorageVol::lookup_by_name(pool, vars).map_err(|e| {
             anyhow!(
@@ -197,6 +363,7 @@ fn resolve_agent(
             )
         })?;
         space += vol.get_info()?.allocation;
+        vars_path = Some(vol.get_path()?);
     }
     let spec = spec_of(&found.record, &found.disk);
     let seed_choice = spec.seed();
@@ -214,6 +381,7 @@ fn resolve_agent(
             Seed::None => String::new(),
         },
         space,
+        captured: captured_of(&found.record, vars_path),
     })
 }
 
@@ -896,6 +1064,7 @@ mod tests {
             capacity: 0,
             user_data: String::new(),
             space: 5 << 30,
+            captured: None,
         }
     }
 
@@ -1287,5 +1456,300 @@ mod tests {
             "v",
         );
         assert_eq!(t.seed(), Seed::Nocloud);
+    }
+
+    // ---- VMs from a captured template -------------------------------------------------------------------------
+
+    const CODE_SUM: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const POOL_DIR: &str = "/var/lib/libvirt/images/agent-vms";
+
+    #[test]
+    fn a_captured_record_gives_the_machine_the_bus_and_the_firmware_of_the_captured_vm() {
+        let record = Record {
+            machine: "pc-q35-10.2".into(),
+            disk_bus: DiskBus::Sata,
+            firmware_code: Some("/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into()),
+            firmware_sha256: Some(CODE_SUM.into()),
+            ..captured_uefi()
+        };
+        let vars = format!("{POOL_DIR}/tpl@t-cap.vars");
+        let c = captured_of(&record, Some(vars.clone())).unwrap();
+        assert_eq!(c.machine, "pc-q35-10.2");
+        assert_eq!(c.disk_bus, DiskBus::Sata);
+        assert_eq!(
+            c.firmware_code.as_deref(),
+            Some("/usr/share/OVMF/OVMF_CODE_4M.ms.fd")
+        );
+        assert_eq!(c.firmware_sha256.as_deref(), Some(CODE_SUM));
+        assert_eq!(c.vars_path, Some(vars));
+        // A captured BIOS template has no firmware record and no variables.
+        let bios = Record {
+            firmware: Firmware::Bios,
+            ..captured_uefi()
+        };
+        let c = captured_of(&bios, None).unwrap();
+        assert_eq!((c.firmware_code, c.vars_path), (None, None));
+        // An import records the same fields, and a VM from it takes the defaults as before.
+        assert_eq!(captured_of(&rec(), None), None);
+    }
+
+    #[test]
+    fn a_capture_id_that_is_not_the_templates_current_one_refuses_the_create() {
+        assert!(check_capture_id("t-cap", Some("cap-1"), None).is_ok());
+        assert!(check_capture_id("t-cap", None, None).is_ok());
+        assert!(check_capture_id("t-cap", Some("cap-1"), Some("cap-1")).is_ok());
+        let err = check_capture_id("t-cap", Some("cap-2"), Some("cap-1"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("t-cap"), "{err}");
+        assert!(err.contains("cap-2") && err.contains("cap-1"), "{err}");
+        assert!(
+            err.contains("replaced") && err.contains("list_templates"),
+            "{err}"
+        );
+        // A config template has no capture ID, so one that is given cannot match.
+        let err = check_capture_id("debian13", None, Some("cap-1"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("debian13") && err.contains("no capture ID"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_captured_template_refuses_a_firmware_or_secure_boot_override() {
+        assert!(check_fixed_firmware("t-cap", &Overrides::default()).is_ok());
+        let others = Overrides {
+            vcpus: Some(1),
+            memory_mib: Some(512),
+            tpm: Some(true),
+            hibernate: Some(true),
+            ..Overrides::default()
+        };
+        assert!(check_fixed_firmware("t-cap", &others).is_ok());
+        for (o, named) in [
+            (
+                Overrides {
+                    firmware: Some(Firmware::Bios),
+                    ..Overrides::default()
+                },
+                "firmware",
+            ),
+            (
+                Overrides {
+                    secure_boot: Some(SecureBoot::Off),
+                    ..Overrides::default()
+                },
+                "secure_boot",
+            ),
+        ] {
+            let err = check_fixed_firmware("t-cap", &o).unwrap_err().to_string();
+            assert!(err.contains("t-cap") && err.contains(named), "{err}");
+            assert!(err.contains("variables") && err.contains("fixed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn only_a_q35_machine_type_goes_into_a_definition() {
+        for ok in ["q35", "pc-q35-10.2", "pc-q35-9.2", "pc-q35-8.0"] {
+            assert!(check_machine(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "pc",
+            "pc-q35-",
+            "pc-i440fx-9.2",
+            "pc-q35-9.2'/><x",
+            "pc-q35-9 2",
+            "pc-q35-9.2\n",
+            &format!("pc-q35-{}", "9".repeat(60)),
+        ] {
+            let err = check_machine(bad).unwrap_err().to_string();
+            assert!(err.contains("machine type"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_libvirt_older_than_10_10_refuses_a_captured_template() {
+        assert!(check_libvirt(10_010_000).is_ok());
+        assert!(check_libvirt(12_000_000).is_ok());
+        let err = check_libvirt(10_009_000).unwrap_err().to_string();
+        assert!(err.contains("10.10"), "{err}");
+        assert!(err.contains("10.9.0"), "{err}");
+    }
+
+    /// A host's firmware in a scratch directory: the code file holding `abc` and one descriptor that names it.
+    struct Firmware_ {
+        root: std::path::PathBuf,
+        code: String,
+        usr: std::path::PathBuf,
+        etc: std::path::PathBuf,
+    }
+
+    impl Firmware_ {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "virtmanager-mcp-templates-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let usr = root.join("usr");
+            let etc = root.join("etc");
+            std::fs::create_dir_all(&usr).unwrap();
+            std::fs::create_dir_all(&etc).unwrap();
+            let code = root.join("OVMF_CODE.fd");
+            std::fs::write(&code, b"abc").unwrap();
+            let code = code.to_str().unwrap().to_string();
+            std::fs::write(
+                usr.join("50-fixture.json"),
+                format!(
+                    "{{\"mapping\": {{\"device\": \"flash\", \"executable\": {{\"filename\": \"{code}\", \
+                     \"format\": \"raw\"}}}}}}"
+                ),
+            )
+            .unwrap();
+            Self {
+                root,
+                code,
+                usr,
+                etc,
+            }
+        }
+
+        fn captured(&self, sha256: &str) -> Captured {
+            Captured {
+                machine: "pc-q35-10.2".into(),
+                disk_bus: DiskBus::Virtio,
+                firmware_code: Some(self.code.clone()),
+                firmware_sha256: Some(sha256.into()),
+                vars_path: Some(format!("{POOL_DIR}/tpl@t-cap.vars")),
+            }
+        }
+
+        fn plan(&self, c: &Captured) -> Result<FirmwarePlan> {
+            plan_firmware("t-cap", c, &[&self.usr, &self.etc])
+        }
+    }
+
+    impl Drop for Firmware_ {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_code_file_with_the_recorded_hash_is_planned_without_a_warning() {
+        let host = Firmware_::new("same");
+        let plan = host.plan(&host.captured(CODE_SUM)).unwrap();
+        assert_eq!(plan.code, host.code);
+        assert_eq!(plan.sha256, CODE_SUM);
+        assert_eq!(plan.recorded_sha256, CODE_SUM);
+        assert_eq!(plan.vars_template, format!("{POOL_DIR}/tpl@t-cap.vars"));
+        assert_eq!(plan.warning(), None);
+    }
+
+    #[test]
+    fn a_changed_code_file_warns_and_the_plan_records_the_file_the_vm_will_run() {
+        let host = Firmware_::new("changed");
+        let old = "0".repeat(64);
+        let plan = host.plan(&host.captured(&old)).unwrap();
+        // The owner element records what the VM runs, so that a later capture of it passes its own check.
+        assert_eq!(plan.sha256, CODE_SUM);
+        assert_eq!(plan.recorded_sha256, old);
+        let warning = plan.warning().unwrap();
+        assert!(warning.contains(&host.code), "{warning}");
+        assert!(
+            warning.contains(&old) && warning.contains(CODE_SUM),
+            "{warning}"
+        );
+        assert!(warning.contains("changed"), "{warning}");
+    }
+
+    #[test]
+    fn a_record_that_names_a_path_outside_every_descriptor_is_refused() {
+        let host = Firmware_::new("outside");
+        for path in [
+            "/etc/passwd",
+            "/usr/share/OVMF/OVMF_CODE_4M.ms.fd",
+            "OVMF_CODE.fd",
+        ] {
+            let c = Captured {
+                firmware_code: Some(path.into()),
+                ..host.captured(CODE_SUM)
+            };
+            let err = format!("{:#}", host.plan(&c).unwrap_err());
+            assert!(
+                err.contains(path) && err.contains("no firmware descriptor"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_whose_code_path_names_a_file_in_the_pool_is_refused() {
+        // The trust rule: the record can be forged by anyone who can write the pool, so a path in the pool, such as the
+        // template's own variables or another VM's disk, is never opened as firmware.
+        let host = Firmware_::new("pool");
+        let in_pool = host.root.join("tpl@t-cap.vars");
+        std::fs::write(&in_pool, b"abc").unwrap();
+        for path in [
+            in_pool.to_str().unwrap().to_string(),
+            format!("{POOL_DIR}/tpl@t-cap.vars"),
+            format!("{POOL_DIR}/t-vm-g1.qcow2"),
+        ] {
+            let c = Captured {
+                firmware_code: Some(path.clone()),
+                ..host.captured(CODE_SUM)
+            };
+            let err = format!("{:#}", host.plan(&c).unwrap_err());
+            assert!(err.contains("no firmware descriptor"), "{path}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_code_file_the_host_lacks_refuses_the_create() {
+        let host = Firmware_::new("gone");
+        std::fs::remove_file(&host.code).unwrap();
+        let err = format!("{:#}", host.plan(&host.captured(CODE_SUM)).unwrap_err());
+        assert!(
+            err.contains("not on this host") && err.contains(&host.code),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_uefi_record_without_a_code_file_a_hash_or_variables_refuses_the_create() {
+        let host = Firmware_::new("partial");
+        let full = host.captured(CODE_SUM);
+        for (c, missing) in [
+            (
+                Captured {
+                    firmware_code: None,
+                    ..full.clone()
+                },
+                "code file",
+            ),
+            (
+                Captured {
+                    firmware_sha256: None,
+                    ..full.clone()
+                },
+                "SHA-256",
+            ),
+            (
+                Captured {
+                    vars_path: None,
+                    ..full
+                },
+                "variables",
+            ),
+        ] {
+            let err = format!("{:#}", host.plan(&c).unwrap_err());
+            assert!(
+                err.contains("t-cap") && err.contains(missing),
+                "{missing}: {err}"
+            );
+        }
     }
 }

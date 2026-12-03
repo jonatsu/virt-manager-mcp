@@ -742,6 +742,9 @@ pub struct CreateFromTemplateParams {
     pub name: String,
     /// Template name, from list_templates.
     pub template: String,
+    /// The `id` that list_templates shows for the template. The call is refused when the template under that name has
+    /// another ID now, because someone deleted it and made another. Omit to take whatever template has the name.
+    pub capture_id: Option<String>,
     /// The template's value, else 2 (or the limit if lower). Above the limit is refused, and so is a template
     /// that records more than the limit; list_templates shows what a template records.
     pub vcpus: Option<u32>,
@@ -2191,7 +2194,11 @@ impl VirtServer {
         the guest agent already installed, and the VM's name as its hostname. By default it starts the VM and waits \
         for the guest agent. The VM takes the template's memory, vCPUs, TPM and hibernation unless the call sets \
         them, within the limits; a template that records more than a limit is refused. firmware and secure_boot \
-        may be chosen per VM. With lifetime_minutes the server deletes the VM, disks included, when it expires. \
+        may be chosen per VM, except for a template captured from a VM, whose UEFI variables belong to the firmware it \
+        was captured with: such a VM gets that firmware and Secure Boot mode, its machine type and disk bus, and a \
+        copy of the template's variables, and the reply warns when the firmware code file has changed since the \
+        capture. capture_id, from list_templates, refuses the call when the template under that name was replaced. \
+        With lifetime_minutes the server deletes the VM, disks included, when it expires. \
         delete_vm removes it earlier."
     )]
     async fn create_vm_from_template(
@@ -2205,6 +2212,7 @@ impl VirtServer {
                 manage::NewTemplateVm {
                     name: p.name,
                     template: p.template,
+                    capture_id: p.capture_id,
                     vcpus: p.vcpus,
                     memory_mib: p.memory_mib,
                     disk_gib: p.disk_gib,

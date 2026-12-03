@@ -3,9 +3,10 @@
 //! (`docs/plans/custom-templates-design.md`, "Capturing a VM"). This module holds the pure parts: which start to record,
 //! what to read from the definition, and the hash. `manage::record_firmware` does the libvirt calls.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -136,6 +137,103 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     sha256_reader(file, MAX_CODE_BYTES).with_context(|| format!("reading {}", path.display()))
 }
 
+/// The directories that hold firmware descriptors, in qemu's interop format (`docs/interop/firmware.json` in QEMU),
+/// lowest priority first: a descriptor in a later directory replaces the one of the same file name in an earlier one.
+pub const DESCRIPTOR_DIRS: [&str; 2] = ["/usr/share/qemu/firmware", "/etc/qemu/firmware"];
+
+/// What `check_recorded_code` found out about a template's firmware code file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeCheck {
+    /// The SHA-256 of the file now, in lower-case hex.
+    pub sha256: String,
+    /// Whether it differs from the recorded one.
+    pub changed: bool,
+}
+
+/// The largest descriptor read. They are a few hundred bytes; a bigger file is not one.
+const MAX_DESCRIPTOR_BYTES: u64 = 1 << 20;
+
+/// Whether a firmware descriptor in `dirs` names `code` as the executable of a flash device, the kind a `<loader
+/// type='pflash'>` takes. `dirs` run from the lowest priority to the highest, and a descriptor replaces the one of the
+/// same file name in an earlier directory, so an empty file in `/etc/qemu/firmware` disables a descriptor of
+/// `/usr/share/qemu/firmware`, as QEMU's interop document says. A directory that does not exist counts as empty, and a
+/// file that is not a readable JSON descriptor names nothing.
+///
+/// # Errors
+///
+/// Fails when a directory exists and cannot be listed.
+pub fn descriptor_names(code: &Path, dirs: &[&Path]) -> Result<bool> {
+    let mut by_name: BTreeMap<std::ffi::OsString, Option<PathBuf>> = BTreeMap::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("listing the firmware descriptors in {}", dir.display())
+                });
+            }
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!("listing the firmware descriptors in {}", dir.display())
+            })?;
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            by_name.insert(entry.file_name(), flash_executable(&path));
+        }
+    }
+    Ok(by_name.values().flatten().any(|named| named == code))
+}
+
+/// The code file the descriptor at `path` names for a flash device, or `None` for a file that is empty, is not a
+/// descriptor, or maps another kind of device.
+fn flash_executable(path: &Path) -> Option<PathBuf> {
+    let mut text = String::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_DESCRIPTOR_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mapping = doc.get("mapping")?;
+    if mapping.get("device")?.as_str()? != "flash" {
+        return None;
+    }
+    Some(PathBuf::from(
+        mapping.get("executable")?.get("filename")?.as_str()?,
+    ))
+}
+
+/// Checks the firmware code file `code` that a template's record names, and hashes it. The record is data that anyone
+/// with write access to the pool could forge, so a path is opened only after a descriptor in `dirs` has named it.
+///
+/// # Errors
+///
+/// Fails when `code` is not an absolute path that a flash descriptor names, is not on this host, or cannot be hashed.
+pub fn check_recorded_code(code: &str, recorded_sha256: &str, dirs: &[&Path]) -> Result<CodeCheck> {
+    let path = Path::new(code);
+    if !path.is_absolute() || !descriptor_names(path, dirs)? {
+        bail!(
+            "the template's record names the firmware code file '{code}', which no firmware descriptor on this host \
+             names; the server starts a VM only from code files that a descriptor in {} names, so capture the \
+             template again from a VM made here",
+            DESCRIPTOR_DIRS.join(" or ")
+        );
+    }
+    if !path.is_file() {
+        bail!(
+            "the firmware code file '{code}' that the template was captured with is not on this host; install the \
+             firmware package that provides it, or capture the template again from a VM made here"
+        );
+    }
+    let sha256 = sha256_file(path)?;
+    let changed = !sha256.eq_ignore_ascii_case(recorded_sha256);
+    Ok(CodeCheck { sha256, changed })
+}
+
 /// The SHA-256 of what `reader` yields, in lower-case hex. A reader that yields more than `max` bytes, such as a file
 /// that grew after its size was checked, is refused.
 fn sha256_reader(reader: impl Read, max: u64) -> Result<String> {
@@ -163,8 +261,6 @@ fn sha256_reader(reader: impl Read, max: u64) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     const POOL: &str = "/var/lib/libvirt/images/agent-vms";
@@ -426,5 +522,216 @@ mod tests {
         assert!(sha256_file(&dir).is_err());
         assert!(sha256_file(&dir.join("missing.fd")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A descriptor in qemu's interop format, naming `code` as the executable of a `device` mapping.
+    fn descriptor(device: &str, code: &Path) -> String {
+        format!(
+            "{{\"description\": \"fixture\", \"interface-types\": [\"uefi\"], \"mapping\": {{\"device\": \"{device}\", \
+             \"executable\": {{\"filename\": \"{}\", \"format\": \"raw\"}}, \
+             \"nvram-template\": {{\"filename\": \"/fixture/VARS.fd\", \"format\": \"raw\"}}}}, \
+             \"targets\": [{{\"architecture\": \"x86_64\", \"machines\": [\"pc-q35-*\"]}}], \
+             \"features\": [\"secure-boot\"], \"tags\": []}}",
+            code.display()
+        )
+    }
+
+    /// A host's firmware: the code file `OVMF_CODE.fd` holding `content`, and `usr` and `etc` descriptor directories.
+    struct Host {
+        root: PathBuf,
+        code: PathBuf,
+        usr: PathBuf,
+        etc: PathBuf,
+    }
+
+    impl Host {
+        fn new(name: &str, content: &[u8]) -> Self {
+            let root = scratch_dir(name);
+            let code = root.join("OVMF_CODE.fd");
+            std::fs::write(&code, content).unwrap();
+            let usr = root.join("usr-share-qemu-firmware");
+            let etc = root.join("etc-qemu-firmware");
+            std::fs::create_dir(&usr).unwrap();
+            std::fs::create_dir(&etc).unwrap();
+            Self {
+                root,
+                code,
+                usr,
+                etc,
+            }
+        }
+
+        fn dirs(&self) -> [&Path; 2] {
+            [&self.usr, &self.etc]
+        }
+
+        fn code_text(&self) -> &str {
+            self.code.to_str().unwrap()
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_flash_descriptor_names_its_code_file() {
+        let host = Host::new("names", b"code");
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("flash", &host.code),
+        )
+        .unwrap();
+        assert!(descriptor_names(&host.code, &host.dirs()).unwrap());
+        // Another file, the pool's variables file for one, is named by no descriptor.
+        let pool_file = Path::new(POOL).join("tpl@t-x.vars");
+        assert!(!descriptor_names(&pool_file, &host.dirs()).unwrap());
+        // A prefix or a relative form of the name is not the name.
+        assert!(!descriptor_names(Path::new("OVMF_CODE.fd"), &host.dirs()).unwrap());
+        assert!(!descriptor_names(&host.root, &host.dirs()).unwrap());
+    }
+
+    #[test]
+    fn only_a_flash_descriptor_names_a_code_file_for_a_pflash_loader() {
+        let host = Host::new("memory", b"code");
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("memory", &host.code),
+        )
+        .unwrap();
+        assert!(!descriptor_names(&host.code, &host.dirs()).unwrap());
+    }
+
+    #[test]
+    fn a_descriptor_in_etc_replaces_the_one_of_the_same_name_in_usr_share() {
+        let host = Host::new("mask", b"code");
+        let other = host.root.join("OTHER_CODE.fd");
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("flash", &host.code),
+        )
+        .unwrap();
+        std::fs::write(
+            host.etc.join("60-fixture.json"),
+            descriptor("flash", &other),
+        )
+        .unwrap();
+        assert!(!descriptor_names(&host.code, &host.dirs()).unwrap());
+        assert!(descriptor_names(&other, &host.dirs()).unwrap());
+        // An empty file of the same name disables the descriptor, as qemu's interop document says.
+        std::fs::write(host.etc.join("60-fixture.json"), b"").unwrap();
+        assert!(!descriptor_names(&host.code, &host.dirs()).unwrap());
+        assert!(!descriptor_names(&other, &host.dirs()).unwrap());
+        // A descriptor of another name in etc adds to the ones in usr.
+        std::fs::remove_file(host.etc.join("60-fixture.json")).unwrap();
+        std::fs::write(host.etc.join("70-other.json"), descriptor("flash", &other)).unwrap();
+        assert!(descriptor_names(&host.code, &host.dirs()).unwrap());
+        assert!(descriptor_names(&other, &host.dirs()).unwrap());
+    }
+
+    #[test]
+    fn missing_directories_and_unreadable_descriptors_name_nothing() {
+        let host = Host::new("junk", b"code");
+        let absent = host.root.join("absent");
+        std::fs::write(host.usr.join("10-junk.json"), b"{ not json").unwrap();
+        std::fs::write(host.usr.join("20-array.json"), b"[1, 2]").unwrap();
+        std::fs::write(
+            host.usr.join("30-no-mapping.json"),
+            b"{\"description\": \"x\"}",
+        )
+        .unwrap();
+        std::fs::write(host.usr.join("README.txt"), descriptor("flash", &host.code)).unwrap();
+        assert!(!descriptor_names(&host.code, &[&absent, &host.usr]).unwrap());
+        // A path that is a file, not a directory, cannot be listed, which is no excuse to name nothing.
+        let err = descriptor_names(&host.code, &[host.code.as_path()]).unwrap_err();
+        assert!(format!("{err:#}").contains("OVMF_CODE.fd"), "{err:#}");
+    }
+
+    #[test]
+    fn a_recorded_code_file_with_the_recorded_hash_passes() {
+        let host = Host::new("same", b"abc");
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("flash", &host.code),
+        )
+        .unwrap();
+        let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let check = check_recorded_code(host.code_text(), sum, &host.dirs()).unwrap();
+        assert_eq!(check.sha256, sum);
+        assert!(!check.changed);
+        // The recorded hash is compared without regard to case.
+        let upper = sum.to_ascii_uppercase();
+        assert!(
+            !check_recorded_code(host.code_text(), &upper, &host.dirs())
+                .unwrap()
+                .changed
+        );
+    }
+
+    #[test]
+    fn a_recorded_code_file_with_another_hash_is_reported_as_changed() {
+        let host = Host::new("changed", b"abc");
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("flash", &host.code),
+        )
+        .unwrap();
+        let check = check_recorded_code(host.code_text(), &"0".repeat(64), &host.dirs()).unwrap();
+        assert!(check.changed);
+        assert_eq!(
+            check.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_recorded_path_that_no_descriptor_names_is_refused_unopened() {
+        let host = Host::new("outside", b"abc");
+        // The file exists and is readable, but no descriptor names it.
+        let err = check_recorded_code(host.code_text(), &"0".repeat(64), &host.dirs())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(host.code_text()), "{err}");
+        assert!(err.contains("no firmware descriptor"), "{err}");
+        // A file of the pool, which a forged record could name, is refused the same way.
+        let in_pool = host.root.join("tpl@t-x.vars");
+        std::fs::write(&in_pool, b"vars").unwrap();
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("flash", &host.code),
+        )
+        .unwrap();
+        let err = check_recorded_code(in_pool.to_str().unwrap(), &"0".repeat(64), &host.dirs())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no firmware descriptor"), "{err}");
+        // So is a path that is not absolute, or one that reaches the named file through `..`.
+        for path in [
+            "OVMF_CODE.fd",
+            &format!("{}/../{}", host.usr.display(), "OVMF_CODE.fd"),
+        ] {
+            assert!(
+                check_recorded_code(path, &"0".repeat(64), &host.dirs()).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_code_file_a_descriptor_names_but_the_host_lacks_is_refused() {
+        let host = Host::new("missing", b"abc");
+        std::fs::write(
+            host.usr.join("60-fixture.json"),
+            descriptor("flash", &host.code),
+        )
+        .unwrap();
+        std::fs::remove_file(&host.code).unwrap();
+        let err = check_recorded_code(host.code_text(), &"0".repeat(64), &host.dirs())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not on this host"), "{err}");
+        assert!(err.contains(host.code_text()), "{err}");
     }
 }

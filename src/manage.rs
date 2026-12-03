@@ -31,6 +31,7 @@ use crate::firmware;
 use crate::graphics::{self, DisplayKind};
 use crate::hypervisor::{self, Hypervisor};
 use crate::image::{self, ForcedFormat, Format, Source};
+use crate::record;
 use crate::seed;
 use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
@@ -532,6 +533,8 @@ pub struct Owner {
     pub firmware_code: Option<String>,
     /// The SHA-256 of that file at that start, in lower-case hex.
     pub firmware_sha256: Option<String>,
+    /// The ID of the capture that made the template the VM was made from, for a VM made from a captured template.
+    pub capture_id: Option<String>,
     /// The value of the `capturing` attribute, as `Mark::encode` writes it, while a capture copies the VM. It stays text
     /// here, so that a rewrite of the element keeps a value this server cannot read; `mark` reads it.
     pub capturing: Option<String>,
@@ -559,6 +562,9 @@ impl Owner {
         if let Some(sum) = &self.firmware_sha256 {
             attrs.push_str(&format!(" firmware_sha256='{}'", esc(sum)));
         }
+        if let Some(id) = &self.capture_id {
+            attrs.push_str(&format!(" capture_id='{}'", esc(id)));
+        }
         if let Some(mark) = &self.capturing {
             attrs.push_str(&format!(" capturing='{}'", esc(mark)));
         }
@@ -582,6 +588,7 @@ impl Owner {
                 .and_then(SecureBoot::from_word),
             firmware_code: node.attribute("firmware_code").map(str::to_string),
             firmware_sha256: node.attribute("firmware_sha256").map(str::to_string),
+            capture_id: node.attribute("capture_id").map(str::to_string),
             capturing: node.attribute("capturing").map(str::to_string),
         }
     }
@@ -844,6 +851,7 @@ fn define_vm(
     );
     let spec = DomainSpec {
         name: &vm.name,
+        machine: DEFAULT_MACHINE,
         windows: vm.windows,
         vcpus: vm.vcpus,
         memory_mib: vm.memory_mib,
@@ -1234,6 +1242,47 @@ fn make_tpm_volume(
         .transpose()
 }
 
+/// The bus the overlay of a VM from `template` sits on: the captured VM's disk bus, else virtio.
+fn overlay_bus(template: &templates::Resolved) -> DiskBus {
+    template
+        .captured
+        .as_ref()
+        .map_or(DiskBus::Virtio, |c| c.disk_bus.into())
+}
+
+/// The owner element of a new VM made from a template. A template that an agent made gives its `capture_id`; a VM from a
+/// captured UEFI template also carries the firmware record of the code file it will run, because no first start
+/// resolves one for it, and so that a capture of the VM can find it.
+fn template_vm_owner(
+    template: &str,
+    capture_id: Option<&str>,
+    generation: u32,
+    expires: Option<u64>,
+    uefi: bool,
+    secure_boot: SecureBoot,
+    firmware: Option<&templates::FirmwarePlan>,
+) -> Owner {
+    Owner {
+        template: Some(template.to_string()),
+        generation: Some(generation),
+        expires,
+        capture_id: capture_id.map(str::to_string),
+        firmware_code: firmware.map(|f| f.code.clone()),
+        firmware_sha256: firmware.map(|f| f.sha256.clone()),
+        ..Owner::for_new_vm(uefi, secure_boot)
+    }
+}
+
+impl From<record::DiskBus> for DiskBus {
+    fn from(bus: record::DiskBus) -> Self {
+        match bus {
+            record::DiskBus::Virtio => Self::Virtio,
+            record::DiskBus::Sata => Self::Sata,
+            record::DiskBus::Usb => Self::Usb,
+        }
+    }
+}
+
 /// Parameters of a new VM made from a template; `None` takes the template's value, or the default.
 pub struct NewTemplateVm {
     pub name: String,
@@ -1250,6 +1299,9 @@ pub struct NewTemplateVm {
     /// Firmware and Secure Boot mode of a VM from a config template.
     pub firmware: Option<Firmware>,
     pub secure_boot: Option<SecureBoot>,
+    /// The ID that `list_templates` shows for an agent-made template. The create is refused when the template under
+    /// `template` has another ID now.
+    pub capture_id: Option<String>,
 }
 
 /// Lists the templates that pass their checks, with how many VMs this server made from each, and the agent-made ones
@@ -1391,20 +1443,35 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         }
         let template = templates::resolve(conn, m, &vm.template)?;
         let t = &template.spec;
-        let hw = templates::choose(
-            m,
+        templates::check_capture_id(
             &vm.template,
-            t,
-            &template.hardware,
-            &templates::Overrides {
-                vcpus: vm.vcpus,
-                memory_mib: vm.memory_mib,
-                firmware: vm.firmware,
-                secure_boot: vm.secure_boot,
-                tpm: vm.tpm,
-                hibernate: vm.hibernate,
-            },
+            template.capture_id.as_deref(),
+            vm.capture_id.as_deref(),
         )?;
+        let overrides = templates::Overrides {
+            vcpus: vm.vcpus,
+            memory_mib: vm.memory_mib,
+            firmware: vm.firmware,
+            secure_boot: vm.secure_boot,
+            tpm: vm.tpm,
+            hibernate: vm.hibernate,
+        };
+        if let Some(captured) = &template.captured {
+            templates::check_fixed_firmware(&vm.template, &overrides)?;
+            templates::check_libvirt(conn.get_lib_version()?)?;
+            templates::check_machine(&captured.machine)?;
+        }
+        let hw = templates::choose(m, &vm.template, t, &template.hardware, &overrides)?;
+        // The code file of a captured UEFI template is checked before anything is made: no descriptor naming it, or a
+        // file the host lacks, refuses the create, and a changed file only warns.
+        let firmware_plan = match (&template.captured, hw.uefi) {
+            (Some(captured), true) => Some(templates::plan_firmware(
+                &vm.template,
+                captured,
+                &firmware::DESCRIPTOR_DIRS.map(Path::new),
+            )?),
+            _ => None,
+        };
         let capacity = templates::disk_capacity(vm.disk_gib, template.capacity);
         let pool = disk_pool(conn, m)?;
         if hw.uefi {
@@ -1458,8 +1525,23 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
             None => None,
         };
         let nvram = hw.uefi.then(|| vars_path(&overlay_path, &vm.name));
+        // A captured UEFI template gives the explicit loader: libvirt refuses a user variables template under
+        // autoselection (`docs/research/2026-11-24-custom-templates-build-probes.md`, probe 1).
+        let pinned = firmware_plan
+            .as_ref()
+            .zip(nvram.as_ref())
+            .map(|(plan, vars)| PinnedFirmware {
+                loader: plan.code.clone(),
+                secure: hw.secure_boot != SecureBoot::Off,
+                template: plan.vars_template.clone(),
+                vars: vars.clone(),
+            });
         let spec = DomainSpec {
             name: &vm.name,
+            machine: template
+                .captured
+                .as_ref()
+                .map_or(DEFAULT_MACHINE, |c| c.machine.as_str()),
             windows: t.os == GuestOs::Windows,
             vcpus: hw.vcpus,
             memory_mib: hw.memory_mib,
@@ -1468,19 +1550,22 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
             secure_boot: hw.secure_boot,
             hibernate: hw.hibernate,
             display: DisplayKind::Spice,
-            pinned: None,
-            nvram: nvram.as_deref(),
+            pinned: pinned.as_ref(),
+            nvram: nvram.as_deref().filter(|_| pinned.is_none()),
             on_crash: m.on_crash,
-            disks: template_disks(&overlay_path, seed_path.as_deref()),
+            disks: template_disks(&overlay_path, seed_path.as_deref(), overlay_bus(&template)),
             network: network.as_deref(),
             uuid: Some(&uuid),
             mac: None,
-            owner: Owner {
-                template: Some(vm.template.clone()),
-                generation: Some(generation),
+            owner: template_vm_owner(
+                &vm.template,
+                template.capture_id.as_deref(),
+                generation,
                 expires,
-                ..Owner::for_new_vm(hw.uefi, hw.secure_boot)
-            },
+                hw.uefi,
+                hw.secure_boot,
+                firmware_plan.as_ref(),
+            ),
         };
         // `made` deletes the volumes, so the definer holds none.
         define_new_vm(
@@ -1513,6 +1598,15 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         }
         if hw.hibernate {
             message.push_str("; hibernation on");
+        }
+        if let Some(id) = &template.capture_id {
+            message.push_str(&format!("; from capture '{id}'"));
+        }
+        if let Some(warning) = firmware_plan
+            .as_ref()
+            .and_then(templates::FirmwarePlan::warning)
+        {
+            message.push_str(&format!("; WARNING: {warning}"));
         }
         if let Some(n) = &network {
             message.push_str(&format!("; network '{n}'"));
@@ -1646,7 +1740,7 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
             let new_owner = reset_owner(&old_xml, next)?;
             let (xml, old) = replace_disks(
                 &old_xml,
-                &template_disks(&overlay_path, seed_path.as_deref()),
+                &template_disks(&overlay_path, seed_path.as_deref(), overlay_bus(&template)),
             )?;
             let xml = replace_owner(&xml, &new_owner)?;
             Domain::define_xml(conn, &xml)
@@ -1703,9 +1797,18 @@ pub fn reset_start(hv: &Hypervisor, name: &str) -> Result<(Domain, u32)> {
     Ok((dom, flags))
 }
 
-/// The disks of a VM made from a template: its overlay, then the seed disk when the template has a seed.
-fn template_disks<'a>(overlay: &'a str, seed: Option<&'a str>) -> Vec<Disk<'a>> {
-    let mut disks = vec![Disk::Qcow2(overlay)];
+/// The disks of a VM made from a template: its overlay on `bus`, which a captured template records, then the seed disk
+/// when the template has a seed.
+fn template_disks<'a>(overlay: &'a str, seed: Option<&'a str>, bus: DiskBus) -> Vec<Disk<'a>> {
+    let overlay = match bus {
+        DiskBus::Virtio => Disk::Qcow2(overlay),
+        DiskBus::Sata | DiskBus::Usb => Disk::System {
+            path: overlay,
+            format: DiskFormat::Qcow2,
+            bus,
+        },
+    };
+    let mut disks = vec![overlay];
     disks.extend(seed.map(Disk::ReadOnlyRaw));
     disks
 }
@@ -3526,10 +3629,15 @@ pub fn disk_source(
     }
 }
 
+/// The machine type of a VM that no captured template gives one.
+const DEFAULT_MACHINE: &str = "q35";
+
 /// Everything `domain_xml` puts into a new domain.
 #[derive(Clone)]
 struct DomainSpec<'a> {
     name: &'a str,
+    /// The machine type: `q35`, or the versioned `pc-q35-…` a captured template records.
+    machine: &'a str,
     windows: bool,
     vcpus: u32,
     memory_mib: u64,
@@ -3867,14 +3975,15 @@ impl ResolvedDefinition {
 }
 
 impl PinnedFirmware {
-    /// The explicit `<os>` element: no `firmware` attribute and no `<firmware>` features, a read-only flash loader
-    /// and a variables file with its template, all in raw format. `secure` is always written, so that
-    /// `secure_boot_state` can tell Secure Boot off from a loader that says nothing.
-    fn os_xml(&self) -> String {
+    /// The explicit `<os>` element of machine type `machine`: no `firmware` attribute and no `<firmware>` features, a
+    /// read-only flash loader and a variables file with its template, all in raw format. `secure` is always written,
+    /// so that `secure_boot_state` can tell Secure Boot off from a loader that says nothing.
+    fn os_xml(&self, machine: &str) -> String {
         format!(
-            "<os><type arch='x86_64' machine='q35'>hvm</type>\
+            "<os><type arch='x86_64' machine='{}'>hvm</type>\
              <loader readonly='yes' secure='{}' type='pflash' format='raw'>{}</loader>\
              <nvram template='{}' templateFormat='raw' format='raw'>{}</nvram></os>",
+            esc(machine),
             if self.secure { "yes" } else { "no" },
             esc(&self.loader),
             esc(&self.template),
@@ -3908,8 +4017,10 @@ fn define_new_vm(spec: &DomainSpec<'_>, definer: &mut impl VmDefiner) -> Result<
             notes,
         ));
     }
+    // A VM from a captured template is defined in the explicit form at once, with `<pm>`, so it needs no second step.
     if spec.uefi
         && spec.hibernate
+        && spec.pinned.is_none()
         && let Err(e) = pin_firmware(spec, definer)
     {
         definer.undefine();
@@ -4115,10 +4226,11 @@ fn domain_xml(spec: &DomainSpec<'_>) -> String {
         cpu = cpu_xml(spec.vcpus),
         on_crash = spec.on_crash.as_xml(),
         os = match spec.pinned.filter(|_| spec.uefi) {
-            Some(pinned) => pinned.os_xml(),
+            Some(pinned) => pinned.os_xml(spec.machine),
             None => format!(
-                "<os{}><type arch='x86_64' machine='q35'>hvm</type>{}{}</os>",
+                "<os{}><type arch='x86_64' machine='{}'>hvm</type>{}{}</os>",
                 if spec.uefi { " firmware='efi'" } else { "" },
+                esc(spec.machine),
                 autoselection_features(spec),
                 autoselection_nvram(spec),
             ),
@@ -4361,6 +4473,7 @@ mod tests {
     fn spec<'a>(disks: Vec<Disk<'a>>) -> DomainSpec<'a> {
         DomainSpec {
             name: "t",
+            machine: DEFAULT_MACHINE,
             windows: false,
             vcpus: 2,
             memory_mib: 2048,
@@ -4758,7 +4871,7 @@ mod tests {
             ),
         ];
         for (mode, code, vars, secure) in want {
-            let os = pinned(mode).os_xml();
+            let os = pinned(mode).os_xml(DEFAULT_MACHINE);
             let doc = roxmltree::Document::parse(&os).unwrap();
             let os = doc.root_element();
             assert_eq!(os.tag_name().name(), "os", "{mode:?}");
@@ -4881,6 +4994,322 @@ mod tests {
             assert_eq!(boolean, Some(mode == SecureBoot::On), "{mode:?}");
             assert_eq!(word, Some(mode.as_str()), "{mode:?}");
         }
+    }
+
+    /// The firmware a captured template gives a new VM named `t-new`: the recorded code file, the template's
+    /// variables and the VM's own.
+    fn captured_firmware(mode: SecureBoot) -> PinnedFirmware {
+        PinnedFirmware {
+            loader: "/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into(),
+            secure: mode != SecureBoot::Off,
+            template: format!("{POOL}/tpl@t-cap.vars"),
+            vars: format!("{POOL}/t-new.vars"),
+        }
+    }
+
+    fn captured_owner(mode: SecureBoot) -> Owner {
+        Owner {
+            template: Some("t-cap".into()),
+            generation: Some(1),
+            capture_id: Some("cap-7_a".into()),
+            firmware_code: Some("/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into()),
+            firmware_sha256: Some("ab".repeat(32)),
+            ..Owner::for_new_vm(true, mode)
+        }
+    }
+
+    #[test]
+    fn a_vm_from_a_captured_uefi_template_gets_the_explicit_loader_for_each_secure_boot_mode() {
+        for mode in [SecureBoot::Off, SecureBoot::Setup, SecureBoot::On] {
+            let firmware = captured_firmware(mode);
+            let xml = domain_xml(&DomainSpec {
+                machine: "pc-q35-10.2",
+                uefi: true,
+                secure_boot: mode,
+                pinned: Some(&firmware),
+                owner: captured_owner(mode),
+                ..spec(vec![Disk::Qcow2(&format!("{POOL}/t-new-g1.qcow2"))])
+            });
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let root = doc.root_element();
+            let os = child(root, "os").unwrap();
+            // Probe 1: libvirt 12.0.0 refuses autoselection with a user variables template.
+            assert_eq!(os.attribute("firmware"), None, "{mode:?}");
+            assert!(child(os, "firmware").is_none(), "{mode:?}");
+            assert!(firmware_features(&xml).is_empty(), "{mode:?}");
+            assert_eq!(
+                child(os, "type").and_then(|t| t.attribute("machine")),
+                Some("pc-q35-10.2"),
+                "{mode:?}"
+            );
+            let loader = child(os, "loader").unwrap();
+            assert_eq!(loader.text(), Some(firmware.loader.as_str()), "{mode:?}");
+            assert_eq!(loader.attribute("type"), Some("pflash"), "{mode:?}");
+            assert_eq!(loader.attribute("readonly"), Some("yes"), "{mode:?}");
+            assert_eq!(loader.attribute("format"), Some("raw"), "{mode:?}");
+            let secure = (mode != SecureBoot::Off).then_some("yes");
+            assert_eq!(
+                loader.attribute("secure"),
+                secure.or(Some("no")),
+                "{mode:?}"
+            );
+            let nvram = child(os, "nvram").unwrap();
+            assert_eq!(
+                nvram.attribute("template"),
+                Some(format!("{POOL}/tpl@t-cap.vars").as_str()),
+                "{mode:?}"
+            );
+            assert_eq!(nvram.attribute("templateFormat"), Some("raw"), "{mode:?}");
+            assert_eq!(nvram.attribute("format"), Some("raw"), "{mode:?}");
+            assert_eq!(
+                nvram.text(),
+                Some(format!("{POOL}/t-new.vars").as_str()),
+                "{mode:?}"
+            );
+            let smm =
+                child(child(root, "features").unwrap(), "smm").and_then(|n| n.attribute("state"));
+            assert_eq!(smm, secure.map(|_| "on"), "{mode:?}");
+            // The owner element settles on from setup, which the template's file name cannot.
+            let owner = owner_in_domain_xml(&xml).unwrap().unwrap();
+            assert_eq!(
+                secure_boot_state(os, owner.secure_boot),
+                Some(mode),
+                "{mode:?}"
+            );
+            assert_eq!(owner, captured_owner(mode), "{mode:?}");
+            // The loader is the file the owner element records, so a capture of this VM finds its firmware record.
+            assert_eq!(owner.firmware_code.as_deref(), loader.text(), "{mode:?}");
+            assert!(owner.has_firmware_record(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_owner_element_carries_the_capture_id_and_reads_it_back() {
+        let xml = captured_owner(SecureBoot::On).element();
+        assert!(xml.contains(" capture_id='cap-7_a'"), "{xml}");
+        let owner = Owner::from_element(&xml).unwrap();
+        assert_eq!(owner.capture_id.as_deref(), Some("cap-7_a"));
+        assert_eq!(owner, captured_owner(SecureBoot::On));
+        // A quote in a value cannot end the attribute.
+        let odd = Owner {
+            capture_id: Some("a'b".into()),
+            ..Owner::default()
+        };
+        assert_eq!(
+            Owner::from_element(&odd.element())
+                .unwrap()
+                .capture_id
+                .as_deref(),
+            Some("a'b")
+        );
+        // An element from before this change, and one without the attribute, read as no capture.
+        let old = format!("<o xmlns='{OWNER_NS}' template='debian13' generation='3'/>");
+        assert_eq!(Owner::from_element(&old).unwrap().capture_id, None);
+        assert!(!Owner::default().element().contains("capture_id"));
+    }
+
+    #[test]
+    fn a_reset_and_a_first_start_keep_the_capture_id_of_the_owner_element() {
+        let owner = captured_owner(SecureBoot::On);
+        let firmware = captured_firmware(SecureBoot::On);
+        let xml = domain_xml(&DomainSpec {
+            uefi: true,
+            pinned: Some(&firmware),
+            owner: Owner {
+                firmware_code: None,
+                firmware_sha256: None,
+                ..owner.clone()
+            },
+            ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+        });
+        let recorded = with_firmware_record(&xml, "/o/CODE.fd", &"cd".repeat(32)).unwrap();
+        let after = owner_in_domain_xml(&recorded).unwrap().unwrap();
+        assert_eq!(after.capture_id, owner.capture_id);
+        let next = reset_owner(&recorded, 2).unwrap();
+        assert_eq!(next.capture_id, owner.capture_id);
+        assert_eq!(next.generation, Some(2));
+    }
+
+    #[test]
+    fn a_captured_uefi_vm_that_hibernates_is_defined_once_in_the_explicit_form() {
+        // The explicit form already carries `<pm>`, so the redefinition that hibernation needs under
+        // autoselection would only define the same VM again.
+        let firmware = captured_firmware(SecureBoot::Off);
+        let spec = DomainSpec {
+            uefi: true,
+            hibernate: true,
+            secure_boot: SecureBoot::Off,
+            pinned: Some(&firmware),
+            ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+        };
+        let mut libvirt = FakeLibvirt::default();
+        define_new_vm(&spec, &mut libvirt).unwrap();
+        assert_eq!(libvirt.calls, ["define"]);
+        assert_eq!(pm(&libvirt.defined[0]), pm_is("no", "yes"));
+        assert!(!libvirt.defined[0].contains("firmware='efi'"));
+    }
+
+    fn plan() -> templates::FirmwarePlan {
+        templates::FirmwarePlan {
+            code: "/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into(),
+            sha256: "cd".repeat(32),
+            recorded_sha256: "ab".repeat(32),
+            vars_template: format!("{POOL}/tpl@t-cap.vars"),
+        }
+    }
+
+    #[test]
+    fn a_vm_from_a_captured_template_carries_the_capture_id_and_the_firmware_it_will_run() {
+        let owner = template_vm_owner(
+            "t-cap",
+            Some("cap-7"),
+            1,
+            Some(99),
+            true,
+            SecureBoot::Setup,
+            Some(&plan()),
+        );
+        assert_eq!(
+            owner,
+            Owner {
+                template: Some("t-cap".into()),
+                generation: Some(1),
+                expires: Some(99),
+                secure_boot: Some(SecureBoot::Setup),
+                capture_id: Some("cap-7".into()),
+                // The hash of the file as it is now, not the one the record holds: the VM runs this file.
+                firmware_code: Some("/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into()),
+                firmware_sha256: Some("cd".repeat(32)),
+                capturing: None,
+            }
+        );
+        assert!(owner.has_firmware_record());
+    }
+
+    #[test]
+    fn a_vm_from_a_config_or_imported_template_keeps_its_firmware_record_for_the_first_start() {
+        let config = template_vm_owner("debian13", None, 1, None, true, SecureBoot::On, None);
+        assert_eq!(config.capture_id, None);
+        assert!(!config.has_firmware_record());
+        assert_eq!(config.secure_boot, Some(SecureBoot::On));
+        let imported =
+            template_vm_owner("t-imp", Some("imp-2"), 1, None, true, SecureBoot::Off, None);
+        assert_eq!(imported.capture_id.as_deref(), Some("imp-2"));
+        assert!(!imported.has_firmware_record());
+        let bios = template_vm_owner(
+            "t-bios",
+            Some("cap-3"),
+            1,
+            None,
+            false,
+            SecureBoot::On,
+            None,
+        );
+        assert_eq!(
+            (bios.secure_boot, bios.capture_id.as_deref()),
+            (None, Some("cap-3"))
+        );
+        assert!(!bios.has_firmware_record());
+    }
+
+    #[test]
+    fn the_firmware_record_of_a_captured_vm_is_neither_rewritten_nor_taken_again_at_its_first_start()
+     {
+        // Guardrail: the owner element's firmware record belongs to the first start only. A VM from a captured
+        // template has it from the create, so the first start records nothing, and nothing may overwrite it.
+        let firmware = captured_firmware(SecureBoot::On);
+        let owner = template_vm_owner(
+            "t-cap",
+            Some("c"),
+            1,
+            None,
+            true,
+            SecureBoot::On,
+            Some(&plan()),
+        );
+        let xml = domain_xml(&DomainSpec {
+            uefi: true,
+            pinned: Some(&firmware),
+            owner: owner.clone(),
+            ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+        });
+        assert!(!firmware::should_record(
+            true,
+            Some(&owner),
+            &xml,
+            Path::new(POOL),
+            "t",
+            false
+        ));
+        let err = with_firmware_record(&xml, "/o/OTHER.fd", &"ef".repeat(32))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already holds a firmware record"), "{err}");
+        // A VM without an owner element never gains one, from a record or from a reset of its attributes.
+        let unowned = xml.replace(&owner.element(), "");
+        assert!(replace_owner(&unowned, &owner).is_err());
+        assert!(with_firmware_record(&unowned, "/o/C.fd", "ab").is_err());
+    }
+
+    #[test]
+    fn a_template_disk_bus_converts_to_the_bus_of_the_overlay() {
+        assert_eq!(DiskBus::from(record::DiskBus::Virtio), DiskBus::Virtio);
+        assert_eq!(DiskBus::from(record::DiskBus::Sata), DiskBus::Sata);
+        assert_eq!(DiskBus::from(record::DiskBus::Usb), DiskBus::Usb);
+    }
+
+    #[test]
+    fn the_machine_type_is_q35_unless_a_captured_template_records_another() {
+        let xml = |machine| {
+            domain_xml(&DomainSpec {
+                machine,
+                ..spec(vec![Disk::Qcow2("/p/t.qcow2")])
+            })
+        };
+        assert!(xml(DEFAULT_MACHINE).contains("<type arch='x86_64' machine='q35'>hvm</type>"));
+        assert!(xml("pc-q35-9.2").contains("<type arch='x86_64' machine='pc-q35-9.2'>hvm</type>"));
+        // Autoselection names it the same way.
+        let uefi = domain_xml(&DomainSpec {
+            machine: "pc-q35-9.2",
+            ..uefi_with_vars(SecureBoot::On)
+        });
+        assert!(uefi.contains("machine='pc-q35-9.2'"), "{uefi}");
+    }
+
+    #[test]
+    fn the_overlay_of_a_template_vm_sits_on_the_bus_the_template_records() {
+        let xml = |bus| {
+            domain_xml(&DomainSpec {
+                disks: template_disks("/pool/t-g1.qcow2", Some("/pool/t-g1-seed.img"), bus),
+                ..spec(vec![])
+            })
+        };
+        let virtio = xml(DiskBus::Virtio);
+        assert!(virtio.contains(
+            "<source file='/pool/t-g1.qcow2'/><target dev='vda' bus='virtio'/><boot order='1'/>"
+        ));
+        let sata = xml(DiskBus::Sata);
+        assert!(
+            sata.contains(
+                "<source file='/pool/t-g1.qcow2'/><target dev='sda' bus='sata'/><boot order='1'/>"
+            ),
+            "{sata}"
+        );
+        // The seed stays a read-only virtio disk, named after the disks on that bus only.
+        assert!(sata.contains(
+            "<source file='/pool/t-g1-seed.img'/><target dev='vda' bus='virtio'/><readonly/>"
+        ));
+        let usb = xml(DiskBus::Usb);
+        assert!(
+            usb.contains("<target dev='sda' bus='usb' removable='on'/><boot order='1'/>"),
+            "{usb}"
+        );
+        // Without a seed the overlay is the only disk.
+        let alone = domain_xml(&DomainSpec {
+            disks: template_disks("/pool/t-g1.qcow2", None, DiskBus::Sata),
+            ..spec(vec![])
+        });
+        assert_eq!(alone.matches("<disk ").count(), 1, "{alone}");
     }
 
     #[test]
@@ -5955,6 +6384,7 @@ mod tests {
             secure_boot: Some(SecureBoot::Setup),
             firmware_code: Some("/o/it's \"CODE\" <4M>&.fd".into()),
             firmware_sha256: Some("ab".repeat(32)),
+            capture_id: Some("c-1_x".into()),
             capturing: Some(capture_mark().encode()),
         };
         assert_eq!(Owner::from_element(&owner.element()).unwrap(), owner);
@@ -6029,8 +6459,12 @@ mod tests {
 
     #[test]
     fn a_vm_without_a_seed_has_the_overlay_as_its_only_disk() {
-        let with = template_disks("/pool/t-g1.qcow2", Some("/pool/t-g1-seed.img"));
-        let without = template_disks("/pool/t-g1.qcow2", None);
+        let with = template_disks(
+            "/pool/t-g1.qcow2",
+            Some("/pool/t-g1-seed.img"),
+            DiskBus::Virtio,
+        );
+        let without = template_disks("/pool/t-g1.qcow2", None, DiskBus::Virtio);
         let xml = |disks| domain_xml(&spec(disks));
         let found: Vec<_> = parse_disks(&xml(with))
             .unwrap()
@@ -6056,8 +6490,11 @@ mod tests {
     fn a_reset_changes_between_a_seeded_and_a_seedless_vm_and_removes_the_old_disks() {
         let seeded = template_vm_xml();
         // Seed left off by the template: the old seed disk goes with the other old disks.
-        let (new, removed) =
-            replace_disks(&seeded, &template_disks("/pool/t-g2.qcow2", None)).unwrap();
+        let (new, removed) = replace_disks(
+            &seeded,
+            &template_disks("/pool/t-g2.qcow2", None, DiskBus::Virtio),
+        )
+        .unwrap();
         assert_eq!(removed.len(), 3);
         assert!(removed.iter().any(|d| d.source() == "/pool/t-g1-seed.img"));
         let now: Vec<_> = parse_disks(&new)
@@ -6075,7 +6512,11 @@ mod tests {
         // And back: the seedless VM gains a seed disk, and only its overlay is removed.
         let (again, removed) = replace_disks(
             &new,
-            &template_disks("/pool/t-g3.qcow2", Some("/pool/t-g3-seed.img")),
+            &template_disks(
+                "/pool/t-g3.qcow2",
+                Some("/pool/t-g3-seed.img"),
+                DiskBus::Virtio,
+            ),
         )
         .unwrap();
         let removed: Vec<_> = removed.iter().map(|d| d.source()).collect();

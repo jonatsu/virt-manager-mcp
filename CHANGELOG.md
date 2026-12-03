@@ -32,6 +32,20 @@ Notable changes for people who run the server and for the agents that use it, ne
   or more than 8 MiB for the variables, fails the capture, which deletes it. The `bytes` of a running capture stay 0
   until its disk copy ends.
 
+- `create_vm_from_template` makes VMs from a template that `template_create` captured with `vm`. A VM gets the
+  template's firmware and Secure Boot mode, a copy of its UEFI variables, its machine type, the bus of its boot disk,
+  and as defaults its TPM, memory, vCPUs and hibernation. A UEFI VM is defined with an explicit `<loader>` naming the
+  code file the captured VM ran with, and an `<nvram template=…>` that starts the VM's own `<vm>.vars` from the
+  template's variables, because libvirt 12.0.0 refuses a variables template under firmware autoselection. The server
+  uses a code file only when a firmware descriptor in `/usr/share/qemu/firmware` or `/etc/qemu/firmware` names it. The
+  call refuses `firmware` and `secure_boot`, a libvirt older than 10.10, a code file that is missing or that no
+  descriptor names, and a recorded value above a limit. When the code file's SHA-256 differs from the capture's, the
+  reply warns and the VM is made. The reply names the capture ID, and the VM's owner element records it with the code
+  path and hash, so that the VM can be captured in turn.
+
+- `create_vm_from_template` takes an optional `capture_id`, the `id` that `list_templates` shows. The call is refused
+  when the template under that name has another ID, which happens when it was deleted and made again.
+
 - `template_delete` deletes an agent-made template: its disk, its firmware variables and, last, its record. It is shown
   while `manage.agent_templates` and `manage.delete` are on. Any agent may delete any agent-made template, a half-built
   or damaged one included. The call is refused, with nothing deleted, while a volume in any active storage pool backs

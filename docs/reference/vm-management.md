@@ -200,8 +200,11 @@ each value:
 - `tpm` and `hibernate`, either way. A TPM needs libvirt 10.10 or later and the host set-up that `create_vm` with `tpm`
   needs, and the VM's TPM state is deleted with the VM, as for `create_vm`.
 - `firmware` and `secure_boot`, with the values and rules `create_vm` has. `secure_boot` `"off"` or `"setup"` needs
-  UEFI. The template's disk must boot under the firmware you choose.
+  UEFI. The template's disk must boot under the firmware you choose. A template captured from a VM fixes both, as
+  [Make a VM from a captured template](#make-a-vm-from-a-captured-template) says.
 - `disk_gib`, which may grow the disk and never shrinks it below the template's size.
+- `capture_id`, the ID that `list_templates` shows for an agent-made template. The call is refused when the template
+  under that name has another ID now, so a VM is not made from a template that someone deleted and made again.
 
 `manage.agent_templates`, which needs `manage.create`, is the switch for templates that agents make. While it is on,
 the template tools are shown and expiry runs even when the config has no template, and the server reads the records of
@@ -343,6 +346,53 @@ A failed copy deletes the volumes it made and the record, and clears the mark. W
 the record stays so that `template_delete` finds the volume, and the error names both. A record that cannot be written
 as `ready` stays with the volumes as an incomplete template, and the error says how to remove them. A copy that hangs
 inside libvirt holds the capture lock until the server ends, and there is no cancel.
+
+### Make a VM from a captured template
+
+`create_vm_from_template` makes a VM from a template that `template_create` captured with `vm`, and the VM gets what
+the capture recorded: the firmware and its Secure Boot mode, a copy of the template's UEFI variables, the machine
+type, the bus of the boot disk and, as defaults, the TPM, memory, vCPUs and hibernation. A Windows template that
+carries its Secure Boot certificates in its variables keeps them in every VM made from it. The call takes the same
+parameters as for any template, and these rules differ:
+
+- `firmware` and `secure_boot` are refused, because the variables belong to the firmware they were written under. To
+  get another firmware, capture a VM that has it.
+- `tpm`, `hibernate`, `vcpus`, `memory_mib` and `disk_gib` work as above. A recorded value above a limit refuses the
+  call and names the limit. A template with `seed = "none"` gets no seed disk.
+- The machine type and the disk bus come from the record. A machine type that is not `q35` or `pc-q35-` and a version
+  is refused, because the record is not trusted and its value goes into the definition.
+- libvirt must be 10.10 or later, which added the format of the variables template that the VM names.
+
+A UEFI VM from a captured template is defined with an explicit loader and no firmware autoselection, because libvirt
+12.0.0 refuses autoselection together with a variables template of the user's. There is no `firmware` attribute and no
+`<firmware>` feature in its definition, and `describe_vm` shows the form:
+
+```xml
+<loader readonly='yes' secure='yes' type='pflash' format='raw'>CODE</loader>
+<nvram template='POOL/tpl@<name>.vars' templateFormat='raw' format='raw'>POOL/<vm>.vars</nvram>
+```
+
+`CODE` is the firmware code file that the captured VM ran with. `<smm state='on'/>` joins the features whenever the
+loader is `secure='yes'`, which is every Secure Boot mode but `"off"`: the Secure Boot builds of the code file need
+SMM, and the `"off"` loader says `secure='no'`, so that `describe_vm` can tell the mode. libvirt creates
+`<vm>.vars` from the template's variables at the VM's first start, so the VM begins with the template's
+variables, and `<vm>.vars` is deleted with the VM like any other.
+
+The server uses a code file only when a firmware descriptor names it. The descriptors are JSON files in QEMU's
+firmware interop format, in `/usr/share/qemu/firmware` and `/etc/qemu/firmware`, where a file in `/etc` replaces the
+one of the same name in `/usr/share` and an empty one disables it. A descriptor counts when its device is `flash` and
+its `mapping.executable.filename` is the recorded path. A record that names any other path, a file in the pool
+included, is refused without the file being opened, because anyone who can write the pool can forge a record. A code
+file that a descriptor names but the host lacks is refused too, and the error says to install the firmware package or
+capture the template again.
+
+When the code file exists but its SHA-256 differs from the record, for instance after an `ovmf` upgrade, the VM is
+made and the reply carries a warning with both hashes. The VM's owner element records the hash of the file it will run,
+so a capture of that VM later passes its own firmware check.
+
+The reply names the template's capture ID (`from capture 'ID'`), and the VM's owner element carries it as `capture_id`
+besides the firmware code path and hash, so that the VM can be captured in turn. The first start of the VM records no
+firmware, because the element has the record already.
 
 #### One template copy at a time
 
