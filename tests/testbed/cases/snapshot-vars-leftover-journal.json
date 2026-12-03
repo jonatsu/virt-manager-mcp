@@ -1,0 +1,42 @@
+[
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-sv"
+    },
+    "expect": {
+      "contains": [
+        "\"name\": \"s2\"",
+        "belongs to no snapshot, or to a revert that was cut short: t-sv@@revert@s1.vars.",
+        "unfinished revert to snapshot 's1' (journal t-sv@@revert@s1.vars)"
+      ]
+    }
+  },
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-sv",
+      "snapshot": "s3"
+    },
+    "expect": {
+      "error": true,
+      "contains": "VM 't-sv' has an unfinished revert to snapshot 's1' (journal t-sv@@revert@s1.vars)"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-sv"
+    },
+    "expect": {
+      "contains": [
+        "deleted VM 't-sv'",
+        "; deleted the saved state t-sv@@revert@s1.vars, t-sv@s1.vars, t-sv@s2.vars"
+      ],
+      "absent": [
+        "t-svb",
+        "t-sv@gone.vars"
+      ]
+    }
+  }
+]

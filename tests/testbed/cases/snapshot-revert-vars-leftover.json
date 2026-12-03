@@ -1,0 +1,35 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-rv",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 256,
+      "disk_gib": 1
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "left by an earlier VM named 't-rv'",
+        "t-rv@@revert@s9.tpm, t-rv@s9.vars",
+        "nothing was created"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rv",
+      "template": "debian13",
+      "start": false
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "left by an earlier VM named 't-rv'",
+        "t-rv@@revert@s9.tpm, t-rv@s9.vars"
+      ]
+    }
+  }
+]

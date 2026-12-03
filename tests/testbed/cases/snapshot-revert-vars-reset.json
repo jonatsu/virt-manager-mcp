@@ -1,0 +1,54 @@
+[
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "error": true,
+      "contains": "unfinished revert to snapshot 's1'"
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-rv' to template 'debian13-uefi' (generation 2)",
+        "; deleted the saved state t-rv@@revert@s1.vars, t-rv@s2.vars",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "matches": "\"unfinished_reverts\": \\[\\]",
+      "absent": "@@revert@"
+    }
+  },
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-rv"
+    },
+    "expect": {
+      "matches": "^\\[\\]$"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rv",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rv' is shut off"
+    }
+  }
+]

@@ -1,0 +1,12 @@
+[
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-rv",
+      "snapshot": "s2"
+    },
+    "expect": {
+      "contains": "created snapshot 's2' of 't-rv' (shutoff); saved its variables as t-rv@s2.vars"
+    }
+  }
+]

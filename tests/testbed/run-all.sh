@@ -64,8 +64,8 @@ declare -A MEMBERS=(
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
   ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm tpm-refused"
-  ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-hand snapshot-vars-tpm snapshot-vars-tpm-delete"
-  ["snapshot-revert-vars"]="snapshot-revert-vars snapshot-revert-vars-journal snapshot-revert-vars-abandon snapshot-revert-vars-abandon-after snapshot-revert-vars-delete snapshot-revert-tpm snapshot-revert-tpm-delete"
+  ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-leftover-journal snapshot-vars-hand snapshot-vars-tpm snapshot-vars-tpm-delete"
+  ["snapshot-revert-vars"]="snapshot-revert-vars snapshot-revert-vars-journal snapshot-revert-vars-abandon snapshot-revert-vars-abandon-after snapshot-revert-vars-reset-prepare snapshot-revert-vars-reset snapshot-revert-vars-delete snapshot-revert-vars-leftover snapshot-revert-tpm snapshot-revert-tpm-delete"
   ["jobs"]="jobs jobs-reopen"
   ["diag-stats"]="diag-stats diag-stats-read-only diag-stats-after"
   ["transfer-pull"]="transfer-pull transfer-pull-caps"
@@ -852,12 +852,16 @@ unit_snapshot_vars() {
     has_vol "${left}" || record snapshot-vars-delete failed "${left} is not in the pool"
   done
   if ! vsh vol-clone --pool "${POOL}" t-sv.vars t-sv@gone.vars > /dev/null \
-    || ! vsh vol-clone --pool "${POOL}" t-sv.vars 't-sv@@revert@s1.vars' > /dev/null \
     || ! vsh vol-clone --pool "${POOL}" t-sv.vars t-svb@s1.vars > /dev/null; then
     record snapshot-vars-leftover failed "could not clone t-sv.vars into the leftover copies"
     return
   fi
   run_case snapshot-vars-leftover "${config}"
+  if ! vsh vol-clone --pool "${POOL}" t-sv.vars 't-sv@@revert@s1.vars' > /dev/null; then
+    record snapshot-vars-leftover-journal failed "could not clone t-sv.vars into the journal"
+    return
+  fi
+  run_case snapshot-vars-leftover-journal "${config}"
   vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-leftover failed "could not refresh the pool"
   left=$(vols_named '^t-sv')
   [[ ${left} == t-svb@s1.vars ]] \
@@ -948,6 +952,16 @@ unit_snapshot_revert_vars() {
   vols_equal t-rv.vars "${keep}" || record snapshot-revert-vars-abandon failed "t-rv.vars differs from the journal's content after abandon"
   owned_by_qemu t-rv.vars || record snapshot-revert-vars-abandon failed "t-rv.vars is not owned by the QEMU user after abandon"
   run_case snapshot-revert-vars-abandon-after "${config}"
+  run_case snapshot-revert-vars-reset-prepare "${config}"
+  if ! vsh vol-clone --pool "${POOL}" t-rv.vars "${journal}" > /dev/null; then
+    record snapshot-revert-vars-reset failed "could not clone t-rv.vars into the journal"
+    return
+  fi
+  run_case snapshot-revert-vars-reset "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars-reset failed "could not refresh the pool"
+  for left in "${journal}" t-rv@s2.vars; do
+    has_vol "${left}" && record snapshot-revert-vars-reset failed "${left} remains after reset_vm"
+  done
   if ! vsh vol-clone --pool "${POOL}" t-rv.vars "${journal}" > /dev/null; then
     record snapshot-revert-vars-delete failed "could not clone t-rv.vars into the journal"
     return
@@ -956,8 +970,19 @@ unit_snapshot_revert_vars() {
   vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars-delete failed "could not refresh the pool"
   left=$(vols_named '^t-rv')
   [[ ${left} == "${keep}" ]] || record snapshot-revert-vars-delete failed "volumes of t-rv remain besides ${keep}: ${left//$'\n'/ }"
-  vsh vol-delete --pool "${POOL}" "${keep}" > /dev/null || record snapshot-revert-vars-delete failed "could not delete ${keep}"
   vsh dominfo t-rv > /dev/null 2>&1 && record snapshot-revert-vars-delete failed "t-rv is still defined"
+  # A snapshot copy and a journal of the deleted VM, which a new VM of the name must not meet.
+  if ! vsh vol-clone --pool "${POOL}" "${keep}" t-rv@s9.vars > /dev/null \
+    || ! vsh vol-clone --pool "${POOL}" "${keep}" 't-rv@@revert@s9.tpm' > /dev/null; then
+    record snapshot-revert-vars-leftover failed "could not clone ${keep} into the leftovers"
+    return
+  fi
+  run_case snapshot-revert-vars-leftover "${config}"
+  vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-vars-leftover failed "could not refresh the pool"
+  vsh dominfo t-rv > /dev/null 2>&1 && record snapshot-revert-vars-leftover failed "t-rv exists although the create was refused"
+  for left in t-rv@s9.vars 't-rv@@revert@s9.tpm' "${keep}"; do
+    vsh vol-delete --pool "${POOL}" "${left}" > /dev/null || record snapshot-revert-vars-leftover failed "could not delete ${left}"
+  done
 
   # The TPM part needs the TPM gate, and a guest that can install tpm2-tools, which takes the network.
   if ! tpm_gate_passes; then
