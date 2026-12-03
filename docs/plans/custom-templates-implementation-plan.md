@@ -1,9 +1,9 @@
 # Custom templates and images: implementation plan
 
 Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 15 are released
-(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 20 are built and reviewed.
-Unit 21 comes next. Built from [`custom-templates-design.md`](custom-templates-design.md) at `078da8a`,
-which owns behaviour, and from its probes in
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 21 are built and reviewed.
+Release C (unit 9 and units 16 to 21) comes next. Built from
+[`custom-templates-design.md`](custom-templates-design.md) at `078da8a`, which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
 [`fork-roadmap.md`](fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
 record at the end.
@@ -1212,6 +1212,16 @@ Judgement calls and parked questions:
   live-mark refusals, because a delete from a second server waits out the real copy in its rescan. The cases form
   their own group, `template-capture-races`, with a fifth case for a raw disk carrying a whole qcow2 header, which
   the backing-chain check refuses before the magic check. Undo: revert `bfd5f75` and `7c01634`.
+- Unit 21: only the explicit-loader form is built, because probe 1 showed that autoselection refuses a user variables
+  template. The loader is `secure='yes'` with `<smm state='on'/>` for Secure Boot on and setup, and `secure='no'` for
+  off, as probe 8 resolved them. A recorded code file counts only when the first descriptor naming it, in QEMU's
+  order, is raw split flash firmware for x86_64 with a variables template and the Secure Boot features of the
+  template's mode; a recorded hash must be 64 hex digits and a code path at most 4096 bytes. Any `firmware` or
+  `secure_boot` argument is refused for a captured template, even one equal to the record's, and a `capture_id` for a
+  config template is refused. The owner element records the code file at create, and the first start replaces it when
+  libvirt resolved another file or the file changed; this costs a pool rescan before each start of such a VM.
+  `reset_vm` keeps the template's disk bus, and refuses when the template's capture ID is no longer the one the VM was
+  made from. Undo: revert the commits in the row.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1235,7 +1245,7 @@ Judgement calls and parked questions:
 | 18 Capture checks | `edd90dd`; fix `86a999f` | Gate green, 798 tests, then 800 after the fix, also on Rust 1.94; tests written first against a stub; one test per refusal, each naming its cause, and the BIOS and UEFI passing cases give the space estimate; the import's tests pass unchanged after its checks were shared | Sonnet `code-reviewer`: ready; fixed in `86a999f`: a writable disk other than the boot disk is refused, a capture refuses a disk over `max_disk_gib`, the libvirt refusal is worded for BIOS too; three requirements moved to unit 19's plan text (the capture reservation, an unreadable mark, the writable-disk filter) |
 | 19 Capture in the background | `8fb4d89`, `db45fb5`, `6c0cbb9`, `74cacf5`; fixes `9c8ffa0`, `d25394b`, `d423c87`, `5034550`, `e3a2c9a`, `bd1f20d`, `a707f01`, `ad68313`, `a384443`, `a001caf`, `f259338` | Gate green, 843 tests, also on Rust 1.94; `template-capture` (11 files) passes: a 3 GiB Debian disk with its chain of 2.16 GiB copies to 2.49 GiB and is kept, `qemu-img compare` finds the template equal to a flat copy of the VM's disk, the template's `.vars` has the VM's checksum, the base template is unchanged, a VM from the template boots, and the cap and count refusals give their numbers; a qcow2 header naming `/etc/hostname` written into a VM's `.vars` makes libvirt report it as qcow2 with that backing file, and the capture refuses it and leaves nothing; during an 8 GiB copy 26 rescans were refused and 57 downloads worked, a second import or capture is refused at once, and a UEFI VM started meanwhile gets its firmware record | Sonnet `code-reviewer` and security review: ready after changes; fixed: the lock file keyed on a bounded hash, a VM with no writable disk and a chain outside the disk pool refused, the variables file and its copy checked like an image, a copy over its share abandoned, one template copy at a time with the copy checked through a download, a running import named in `template_delete`; a scoped re-review found no defect and led to `a384443` and `a001caf` (UML COW and ploop headers refused); `f259338` sets the copy's share |
 | 20 Capture races, stale marks, raw-disk refusal | `7c01634`, `bfd5f75` | Test-bed only, no Rust changed; `template-capture-races` (9 files) passes: during a 3 GiB capture, `start_vm`, `stop_vm`, `snapshot_create`, `configure_vm`, `set_cdrom`, `attach_disk`, `detach_disk`, `reset_vm` and `delete_vm` are each refused naming the template, with a zero-second `wait_for` answering `timed_out` before each, and the sweep leaves the expired VM for a later sweep, which deletes it; a `.vars` rewritten during the copy fails the capture with "the variables ... changed while they were copied" and leaves no volume, mark or held lock; after `kill -9` of the server the mark stays live while its lock is held, then `start_vm` clears it and `template_delete` removes the `building` template; a raw disk whose guest wrote `QFI\xfb` at its start is refused naming the qcow2 magic; `template-capture` still passes after the script's `run_case` was split | Self-review by the main session: the kill targets only the case's own server, checked by its executable, and the lock holder and the downloaded `.vars` are removed |
-| 21 VMs from a captured template |  |  |  |
+| 21 VMs from a captured template | `2198d72`, `fd62c24`; fixes `8969698`, `4b352ad`, `47aefa7` | Gate green, 872 tests, then 882 after the fixes; tests shown failing against stubs; `template-capture` with `template-captured` and `template-captured-delete` (13 files) passes: two VMs from the captured Secure Boot template read `SecureBoot` 1, carry the marker file and variable, do not share a variable one of them wrote, have the explicit secure loader, `<smm>`, the template's variables as `nvram template` and their own `<vm>.vars`, and owner elements with the capture ID and the captured VM's code file and SHA-256; a stale `capture_id`, `firmware` and `secure_boot` are refused; this host's three OVMF descriptors each suit exactly one Secure Boot mode; the first-start refresh and the reset refusal are covered by unit tests only, because the test bed cannot change `ovmf` or replace a template between create and start | Sonnet `code-reviewer` and security review: ready after changes; fixed: one case-insensitive hash comparison, the record's firmware hash and path bounded and printed escaped, the descriptor matched to the Secure Boot mode, flash split mode, raw format, x86_64 and a variables template, the hash refreshed at first start, `reset_vm` refusing a replaced template, the tool reference row; a scoped re-review: ready |
 | 22 Snapshots keep variables and TPM state |  |  |  |
 | 23 Snapshot revert with a journal |  |  |  |
 | 24 `reset_vm` returns variables and TPM state |  |  |  |
