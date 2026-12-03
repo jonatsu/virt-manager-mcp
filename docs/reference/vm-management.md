@@ -516,22 +516,29 @@ state, which are files. A snapshot of a shut-off VM therefore also copies them i
 
 | Volume | Holds |
 | -- | -- |
-| `<vm>@<snapshot>.vars` | The variables from `<vm>.vars`, for a UEFI VM that has that volume. |
-| `<vm>@<snapshot>.tpm` | The TPM state from `<vm>.tpm`, for a VM that has that volume. |
+| `<vm>@<snapshot>.vars` | The variables from `<vm>.vars`, when the VM's `<nvram>` names that volume's file. |
+| `<vm>@<snapshot>.tpm` | The TPM state from `<vm>.tpm`, when the VM's TPM backend names that volume's file. |
 
-The copies keep the owner of the original, which a TPM state file needs. The reply names each copy it made. A UEFI VM
-without `<vm>.vars` in the pool, such as one made before the server kept variables there, is snapshotted as before, and
-the reply says that no variables were saved. A running VM's snapshot copies nothing, and the server has no pool to copy
-into when `manage.disk_pool` is not set. The server rescans the pool first, so that the variables file libvirt makes at
-the VM's first start is found. While a template import or capture is copying, libvirt refuses the rescan, the snapshot
-fails, and its call tells so; run it again once the copy ends.
+A state is copied only when the VM's definition names exactly `<disk_pool directory>/<vm>.vars` or `<vm>.tpm`, so a
+volume that the VM does not use is never copied. The copies carry the owner, group and mode of the original, which a TPM
+state file needs; the server refuses a source whose owner or group is not a number, or whose mode has a setuid, setgid
+or sticky bit. The reply names each copy it made. A VM that has such state somewhere else, such as variables in
+libvirt's own directory, or whose pool volume is missing, is snapshotted as before, and the reply says which state was
+not saved and why. A running VM's snapshot copies nothing, and the server has no pool to copy into when
+`manage.disk_pool` is not set. The server rescans the pool and checks the copies' names before it takes the snapshot, so
+that the variables file libvirt makes at the VM's first start is found. While a template import or capture is copying,
+libvirt refuses the rescan, and `snapshot_create` fails without a snapshot; run it again once the copy ends. A copy that
+exists already under a snapshot's name, left by a failed delete or a snapshot removed outside the server, refuses the
+call and is named; `snapshot_delete` with that name removes it.
 
 A failed copy deletes the libvirt snapshot and every copy made for it. `snapshot_delete` deletes the snapshot's copies.
-`delete_vm` and the expiry sweep delete the copies of every snapshot of the VM, and every other copy that the pool holds
-for it, including copies whose snapshot is gone. Each copy is found by the name the server builds from the VM and
-snapshot names, never by a name prefix, so another VM's volumes and a template's stay. `snapshot_create` refuses a VM
-named `tpl`, because `tpl@<name>.vars` is the variables of a template named `<name>`. `reset_vm` leaves the
-copies in place.
+For a snapshot that libvirt no longer has, it still deletes the copies of that name and says that the snapshot did not
+exist; with no copies it reports the snapshot as not found. `delete_vm` and the expiry sweep delete the copies of every
+snapshot of the VM, and every other copy that the pool holds for it, including copies whose snapshot is gone. The sweep
+keeps a VM whose copies it could not delete, and retries it. Each copy is found by the name the server builds from the
+VM and snapshot names, never by a name prefix, so another VM's volumes and a template's stay. `snapshot_create` refuses
+a VM named `tpl`, because `tpl@<name>.vars` is the variables of a template named `<name>`. `reset_vm` leaves the copies
+in place.
 
 `snapshot_list` shows the kinds of state each snapshot has in `saved_state` (`variables`, `tpm`), and a second block
 names copies that belong to no snapshot. `describe_vm` shows `snapshots_with_saved_state` and `saved_state_volumes`. A

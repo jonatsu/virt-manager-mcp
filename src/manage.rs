@@ -2001,14 +2001,8 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
         // libvirt deletes the TPM state and UEFI variables its definition names, so files outside the pool are kept.
         let kept = KeptOutside::of(&xml, pool_dir(&pool)?.as_deref())?;
         // The saved state of the snapshots goes before the disks, so that a failure keeps the VM with its boot disk.
-        let saved_state = delete_saved_state(hv, conn, &name, &snapshot_names(dom)?)?;
-        if saved_state.incomplete() {
-            bail!(
-                "could not finish deleting the saved state of the snapshots of '{name}'{}; VM '{name}' is kept so \
-                 the next sweep retries it",
-                saved_state.note()
-            );
-        }
+        let saved_state =
+            delete_saved_state(hv, conn, &name, &snapshot_names(dom)?)?.require_complete(&name)?;
         let outcomes = delete_disks_boot_last(&disks, |d| {
             match pool_volume(conn, &pool, &m.disk_pool, d) {
                 Some(vol) => match vol.delete(0) {
@@ -2609,14 +2603,12 @@ pub fn snapshot_create(
     // without a configured pool there is nowhere to put them.
     let copies = !dom.is_active()? && !hv.config.manage.disk_pool.is_empty();
     let saved = if copies {
-        let uefi = {
-            let xml = inactive_xml(dom)?;
-            let doc = roxmltree::Document::parse(&xml)?;
-            child(doc.root_element(), "os").is_some_and(has_variables_file)
-        };
+        let xml = inactive_xml(dom)?;
         hv.with_conn(|conn| {
             let mut pool = PoolVolumes::open(hv, conn)?;
-            snapshot_state::create(&mut calls, &mut pool, name, snapshot, uefi)
+            // Only the state the definition names as the pool's own volumes is copied.
+            let definition = snapshot_state::definition(&xml, pool.dir()?.as_deref(), name)?;
+            snapshot_state::create(&mut calls, &mut pool, name, snapshot, &definition)
         })?
     } else {
         snapshot_state::create_running(&mut calls, name)?
@@ -2637,12 +2629,8 @@ pub fn snapshot_create(
             volnames::snapshot_tpm_name(name, snapshot)
         ));
     }
-    if saved.no_variables {
-        msg.push_str(&format!(
-            "; no variables were saved, because the VM has no {} volume in the disk pool, so a revert to this \
-             snapshot restores the disk only",
-            volnames::vars_name(name)
-        ));
+    for why in &saved.unsaved {
+        msg.push_str(&format!("; {why}"));
     }
     Ok(msg)
 }
@@ -2866,19 +2854,30 @@ pub fn snapshot_revert(target: &RevertTarget, snapshot: &str) -> Result<()> {
 
 pub fn snapshot_delete(hv: &Hypervisor, name: &str, snapshot: &str) -> Result<String> {
     let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
-    let snap = DomainSnapshot::lookup_by_name(&changing.dom, snapshot, 0)
-        .map_err(|e| anyhow!("snapshot '{snapshot}' not found: {}", e.message()))?;
+    let snap = match DomainSnapshot::lookup_by_name(&changing.dom, snapshot, 0) {
+        Ok(snap) => snap,
+        Err(e) => {
+            let not_found = anyhow!("snapshot '{snapshot}' not found: {}", e.message());
+            // A copy stays when its snapshot went without it: a failed delete, or a snapshot removed outside the
+            // server. Only libvirt's own "no such snapshot" says that; any other failure leaves the copies alone.
+            if e.code() != ErrorNumber::NoDomainSnapshot {
+                return Err(not_found);
+            }
+            return match delete_snapshot_state(hv, name, snapshot) {
+                Ok(removal) => {
+                    snapshot_state::gone_reply(name, snapshot, &removal).ok_or(not_found)
+                }
+                Err(_) => Err(not_found),
+            };
+        }
+    };
     snap.delete(0)
         .map_err(|e| anyhow!("cannot delete snapshot '{snapshot}': {}", e.message()))?;
     let mut msg = format!("deleted snapshot '{snapshot}' of '{name}'");
-    // The saved state goes after the snapshot, so that a failure leaves copies that `delete_vm` still finds, never a
-    // snapshot whose state is gone.
+    // The saved state goes after the snapshot, so that a failure leaves copies that `delete_vm` and a repeated
+    // `snapshot_delete` still find, never a snapshot whose state is gone.
     if !hv.config.manage.disk_pool.is_empty() {
-        let removal = hv.with_conn(|conn| {
-            let mut pool = PoolVolumes::open(hv, conn)?;
-            Ok(snapshot_state::delete_snapshot(&mut pool, name, snapshot))
-        });
-        match removal {
+        match delete_snapshot_state(hv, name, snapshot) {
             Ok(removal) => msg.push_str(&removal.note()),
             Err(e) => msg.push_str(&format!(
                 "; could not reach the disk pool to delete the saved state of the snapshot: {e:#}"
@@ -2886,6 +2885,22 @@ pub fn snapshot_delete(hv: &Hypervisor, name: &str, snapshot: &str) -> Result<St
         }
     }
     Ok(msg)
+}
+
+/// Deletes the copies of snapshot `snapshot` of `vm` from `disk_pool`, by their derived names.
+///
+/// # Errors
+///
+/// Fails when the pool is not set or cannot be opened.
+fn delete_snapshot_state(
+    hv: &Hypervisor,
+    vm: &str,
+    snapshot: &str,
+) -> Result<snapshot_state::Removal> {
+    hv.with_conn(|conn| {
+        let mut pool = PoolVolumes::open(hv, conn)?;
+        Ok(snapshot_state::delete_snapshot(&mut pool, vm, snapshot))
+    })
 }
 
 #[derive(Serialize)]

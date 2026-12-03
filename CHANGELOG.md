@@ -9,12 +9,14 @@ Notable changes for people who run the server and for the agents that use it, ne
 ### Added
 
 - `snapshot_create` of a shut-off VM also saves the VM's UEFI variables and TPM state, as the `disk_pool` volumes
-  `<vm>@<snapshot>.vars` and `<vm>@<snapshot>.tpm`. A failed copy deletes the snapshot and the copies made.
-  `snapshot_delete` deletes the snapshot's copies, and `delete_vm` and the expiry sweep delete the copies of every
-  snapshot and any other copy the pool holds for the VM. `snapshot_list` shows `saved_state` for each snapshot and
-  names copies that belong to no snapshot; `describe_vm` shows `snapshots_with_saved_state` and
-  `saved_state_volumes`. A UEFI VM without `<vm>.vars` in the pool is snapshotted as before, and the reply says that no
-  variables were saved. `snapshot_create` refuses a VM named `tpl`.
+  `<vm>@<snapshot>.vars` and `<vm>@<snapshot>.tpm`, when the definition names those volumes' files. A state that the VM
+  keeps elsewhere, or whose volume is missing, is not saved, and the reply says why. The pool is checked before the
+  snapshot is taken, and a copy left under the snapshot's name refuses the call and is named. A failed copy deletes the
+  snapshot and the copies made. `snapshot_delete` deletes the snapshot's copies, also for a snapshot that libvirt no
+  longer has, and `delete_vm` and the expiry sweep delete the copies of every snapshot and any other copy the pool holds
+  for the VM. `snapshot_list` shows `saved_state` for each snapshot and names copies that belong to no snapshot;
+  `describe_vm` shows `snapshots_with_saved_state` and `saved_state_volumes`. `snapshot_create` refuses a VM named
+  `tpl`.
 
 ## [0.6.1] - 2026-12-03
 
