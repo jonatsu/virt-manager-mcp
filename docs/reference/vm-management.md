@@ -384,6 +384,8 @@ one of the same name in `/usr/share` and an empty one disables it. A descriptor 
 `mapping.executable.filename` is the recorded path and all of these hold:
 
 - its `mapping.device` is `flash`, and its `mapping.mode` is `split` or absent, which QEMU reads as `split`;
+- its `mapping.executable.format` is `raw` or absent, which QEMU reads as `raw`, because the server writes the loader
+  as raw;
 - it has an `nvram-template`, and an `x86_64` entry in `targets`;
 - its `features` suit the template's Secure Boot mode: `secure-boot` and `enrolled-keys` for `"on"`, `secure-boot`
   without `enrolled-keys` for `"setup"`, and no `secure-boot` for `"off"`. On a Debian host these are the descriptors

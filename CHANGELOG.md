@@ -38,8 +38,8 @@ Notable changes for people who run the server and for the agents that use it, ne
   code file the captured VM ran with, and an `<nvram template=…>` that starts the VM's own `<vm>.vars` from the
   template's variables, because libvirt 12.0.0 refuses a variables template under firmware autoselection. The server
   uses a code file only when a firmware descriptor in `/usr/share/qemu/firmware` or `/etc/qemu/firmware` names it as
-  split flash firmware for x86_64 with a variables template, and lists the Secure Boot features of the template's mode
-  (`secure-boot` and `enrolled-keys` for on, `secure-boot` alone for setup, neither for off). The call refuses
+  split raw flash firmware for x86_64 with a variables template, and lists the Secure Boot features of the template's
+  mode (`secure-boot` and `enrolled-keys` for on, `secure-boot` alone for setup, neither for off). The call refuses
   `firmware` and `secure_boot`, a libvirt older than 10.10, a code file that is missing or that no suitable descriptor
   names, and a recorded value above a limit. A record whose firmware hash is not 64 hexadecimal characters, or whose
   code path is not an absolute path of at most 4096 bytes without control characters, is refused when it is read. When

@@ -181,6 +181,8 @@ pub struct Descriptor {
     device: String,
     /// `mapping.mode`, `None` when absent, which QEMU's interop format reads as `split`.
     mode: Option<String>,
+    /// `mapping.executable.format`, `None` when absent, which QEMU's interop format reads as `raw`.
+    format: Option<String>,
     /// Whether `mapping` has an `nvram-template`.
     has_nvram_template: bool,
     /// Whether `targets` has an `x86_64` entry.
@@ -214,6 +216,13 @@ impl Descriptor {
             bail!(
                 "the descriptor {file} has the mapping mode '{}', not split",
                 self.mode.as_deref().unwrap_or_default().escape_debug()
+            );
+        }
+        // The server writes the loader with format='raw', so a code file in another format would not boot.
+        if self.format.as_deref().is_some_and(|f| f != "raw") {
+            bail!(
+                "the descriptor {file} names a '{}' code file, not raw",
+                self.format.as_deref().unwrap_or_default().escape_debug()
             );
         }
         if !self.has_nvram_template {
@@ -296,7 +305,8 @@ fn read_descriptor(path: &Path, file: &str) -> Option<(PathBuf, Descriptor)> {
         .ok()?;
     let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
     let mapping = doc.get("mapping")?;
-    let code = mapping.get("executable")?.get("filename")?.as_str()?;
+    let executable = mapping.get("executable")?;
+    let code = executable.get("filename")?.as_str()?;
     let strings = |value: Option<&serde_json::Value>| -> Vec<String> {
         value
             .and_then(serde_json::Value::as_array)
@@ -324,6 +334,10 @@ fn read_descriptor(path: &Path, file: &str) -> Option<(PathBuf, Descriptor)> {
             mode: mapping
                 .get("mode")
                 .and_then(|m| m.as_str())
+                .map(str::to_string),
+            format: executable
+                .get("format")
+                .and_then(|f| f.as_str())
                 .map(str::to_string),
             has_nvram_template: mapping
                 .get("nvram-template")
@@ -781,6 +795,8 @@ mod tests {
         nvram: bool,
         arches: &'a [&'a str],
         features: &'a [&'a str],
+        /// `mapping.executable.format`, left out when `None`.
+        format: Option<&'a str>,
     }
 
     impl Default for Fixture<'_> {
@@ -791,6 +807,7 @@ mod tests {
                 nvram: true,
                 arches: &["x86_64"],
                 features: &["acpi-s3", "enrolled-keys", "requires-smm", "secure-boot"],
+                format: Some("raw"),
             }
         }
     }
@@ -815,6 +832,10 @@ mod tests {
                 .mode
                 .map(|m| format!("\"mode\": \"{m}\", "))
                 .unwrap_or_default();
+            let format = self
+                .format
+                .map(|f| format!(", \"format\": \"{f}\""))
+                .unwrap_or_default();
             let nvram = if self.nvram {
                 ", \"nvram-template\": {\"filename\": \"/fixture/VARS.fd\", \"format\": \"raw\"}"
             } else {
@@ -822,7 +843,7 @@ mod tests {
             };
             format!(
                 "{{\"description\": \"fixture\", \"interface-types\": [\"uefi\"], \"mapping\": {{\"device\": \"{}\", \
-                 {mode}\"executable\": {{\"filename\": \"{}\", \"format\": \"raw\"}}{nvram}}}, \
+                 {mode}\"executable\": {{\"filename\": \"{}\"{format}}}{nvram}}}, \
                  \"targets\": [{targets}], \"features\": [{}], \"tags\": []}}",
                 self.device,
                 code.display(),
@@ -904,6 +925,7 @@ mod tests {
                 file: "60-fixture.json".into(),
                 device: "flash".into(),
                 mode: None,
+                format: Some("raw".into()),
                 has_nvram_template: true,
                 x86_64: true,
                 features: ["acpi-s3", "enrolled-keys", "requires-smm", "secure-boot"]
@@ -1055,6 +1077,13 @@ mod tests {
                 },
                 "x86_64",
             ),
+            (
+                Fixture {
+                    format: Some("qcow2"),
+                    ..Fixture::default()
+                },
+                "qcow2",
+            ),
         ];
         for (fixture, says) in broken {
             host.describe(&fixture);
@@ -1064,8 +1093,13 @@ mod tests {
             assert!(text.contains(says), "{says}: {text}");
             assert!(text.contains("60-fixture.json"), "{says}: {text}");
         }
-        // Split mode written out, and x86_64 among several targets, pass.
+        // Split mode written out, x86_64 among several targets, and an executable with no format, which QEMU reads
+        // as raw, pass.
         for fixture in [
+            Fixture {
+                format: None,
+                ..Fixture::default()
+            },
             Fixture {
                 mode: Some("split"),
                 ..Fixture::default()
