@@ -58,7 +58,7 @@ declare -A MEMBERS=(
   ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
   ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms"
-  ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-capture-delete"
+  ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-captured template-captured-delete template-capture-delete"
   ["template-capture-races"]="template-capture-magic template-capture-magic-header template-capture-races-prepare template-capture-race template-capture-kill template-capture-kill-held template-capture-kill-after template-capture-live template-capture-races-after"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
@@ -1739,6 +1739,52 @@ check_captured_templates() { # template_sha vars_sha
   check_capture_locks_free "${label}"
 }
 
+# After template-captured.json made t-cd1 and t-cd2 from the captured template t-capture: each VM's persistent definition
+# is the explicit loader form (no firmware attribute and no <firmware> features, a secure pflash loader that is the code
+# file t-cs ran with, and an <nvram> whose template is tpl@t-capture.vars and whose file is the VM's own <vm>.vars in
+# the pool); its owner element carries the template's name, the capture ID that the capture replied with ($2 reads it
+# from vars.json), the code path and its SHA-256; its variables file exists; and the template's variables did not
+# change. $1 is the SHA-256 of tpl@t-capture.vars before the VMs, which is that of t-cs's variables.
+check_captured_vms() { # vars_sha
+  local label=template-captured vm xml code sum id pool
+  pool=$(pool_path)
+  id=$(jq -r '.transfer // empty' "${WORK}/vars.json")
+  [[ -n ${id} ]] || record "${label}" failed "vars.json holds no capture ID"
+  vsh pool-refresh "${POOL}" > /dev/null || record "${label}" failed "could not refresh the pool"
+  for vm in t-cd1 t-cd2; do
+    xml=${WORK}/${vm}.captured.xml
+    vsh dumpxml --inactive "${vm}" > "${xml}" || {
+      record "${label}" failed "could not read the definition of ${vm}"
+      continue
+    }
+    [[ -z $(xmllint --xpath 'string(//os/@firmware)' "${xml}") && $(xmllint --xpath 'count(//os/firmware)' "${xml}") == 0 ]] \
+      || record "${label}" failed "${vm} is defined by autoselection, see ${xml}"
+    code=$(xmllint --xpath 'string(//os/loader)' "${xml}")
+    [[ $(xmllint --xpath 'string(//os/loader/@secure)' "${xml}") == yes && $(xmllint --xpath 'string(//os/loader/@type)' "${xml}") == pflash ]] \
+      || record "${label}" failed "${vm}'s loader is not a secure pflash loader, see ${xml}"
+    [[ $(xmllint --xpath 'string(//os/nvram/@template)' "${xml}") == "${pool}/tpl@t-capture.vars" &&
+    $(xmllint --xpath 'string(//os/nvram/@templateFormat)' "${xml}") == raw &&
+    $(xmllint --xpath 'string(//os/nvram)' "${xml}") == "${pool}/${vm}.vars" ]] \
+      || record "${label}" failed "${vm}'s <nvram> is not the template's variables for ${pool}/${vm}.vars, see ${xml}"
+    [[ $(xmllint --xpath 'string(//features/smm/@state)' "${xml}") == on ]] \
+      || record "${label}" failed "${vm} has a secure loader without <smm state='on'/>"
+    [[ $(owner_attr "${vm}" template) == t-capture && $(owner_attr "${vm}" capture_id) == "${id}" ]] \
+      || record "${label}" failed "${vm}'s owner element does not name template t-capture and capture ID '${id}'"
+    [[ -n ${code} && $(owner_attr "${vm}" firmware_code) == "${code}" ]] \
+      || record "${label}" failed "${vm}'s firmware_code is not the definition's loader '${code}'"
+    sum=$(sha256sum -- "${code}" | cut -d' ' -f1)
+    [[ -n ${sum} && $(owner_attr "${vm}" firmware_sha256) == "${sum}" ]] \
+      || record "${label}" failed "${vm}'s firmware_sha256 is not the SHA-256 of ${code}"
+    has_vol "${vm}.vars" || record "${label}" failed "${vm}.vars is not in the pool"
+    echo "${vm}: loader ${code}, owner capture_id $(owner_attr "${vm}" capture_id)"
+  done
+  sum=$(vol_sha tpl@t-capture.vars) && [[ ${sum} == "$1" ]] \
+    || record "${label}" failed "tpl@t-capture.vars changed while VMs started from it: ${sum:-unreadable}, was $1"
+  echo "checksum: tpl@t-capture.vars ${sum:-unreadable} after the VMs"
+  vsh domstate t-cdx > /dev/null 2>&1 && record "${label}" failed "a refused create left the VM t-cdx"
+  return 0
+}
+
 # While a capture copies, polls for $1 seconds what libvirt answers to a rescan of the pool and to a download of the first
 # bytes of a volume, and writes one line per answer to the log $2. libvirt refuses the rescan while a volume copy runs and
 # must not refuse the download, which the checks of a finished copy rely on.
@@ -1818,8 +1864,9 @@ check_capture_busy() { # base slow
 # (UEFI), which this unit starts once with virsh so that the server's first start did not record its firmware. The
 # refusals run with max_template_gib 1. The main case captures t-cs, which replies with a transfer, and t-cb, which
 # finishes within the call. Between it and the case that boots t-cs again, this unit checks the templates (see
-# check_captured_templates), so nothing writes t-cs in between. The count case runs with max_templates 2. The unit deletes
-# the templates and VMs and checks that the pool lists what it listed before.
+# check_captured_templates), so nothing writes t-cs in between. The count case runs with max_templates 2. After the case
+# that boots t-cs again, template-captured makes two VMs from t-capture, which the unit checks (check_captured_vms) and
+# deletes. The unit deletes the templates and VMs and checks that the pool lists what it listed before.
 unit_template_capture() {
   local base=${WORK}/config-template-capture.toml gib=${WORK}/config-template-capture-gib.toml
   local count=${WORK}/config-template-capture-count.toml slow=${WORK}/config-template-capture-slow.toml
@@ -1904,6 +1951,9 @@ unit_template_capture() {
   check_captured_templates "${template_sha}" "${vars_sha}"
   run_case template-capture-count "${count}"
   run_case template-capture-after "${base}"
+  run_case template-captured "${base}"
+  check_captured_vms "${vars_sha}"
+  run_case template-captured-delete "${base}"
   delete_test_templates template-capture "${base}" t-capture t-capbios
   check_capture_busy "${base}" "${slow}"
   run_case template-capture-delete "${base}"

@@ -1,0 +1,143 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cd1",
+      "template": "t-capture",
+      "capture_id": "${transfer}"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-cd1' from template 't-capture' (2 vCPUs, 768 MiB",
+        "; UEFI",
+        "; from capture '",
+        "guest agent is responding"
+      ],
+      "absent": "WARNING"
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-cd1"
+    },
+    "expect": {
+      "contains": [
+        "\"firmware\": \"uefi\"",
+        "\"secure_boot\": true",
+        "\"secure_boot_mode\": \"on\""
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-cd1",
+      "command": "test -d /sys/firmware/efi && echo uefi-booted; v=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; if [ -e \"$v\" ]; then echo \"sb=$(od -An -tu1 \"$v\" | awk \"{print \\$NF}\")\"; else echo sb=absent; fi; cat /root/marker.txt; cat /sys/firmware/efi/efivars/Capture19-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5; echo; printf '\\007\\000\\000\\000only-in-cd1' > /sys/firmware/efi/efivars/CdOne-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && sync && echo cd1-written"
+    },
+    "expect": {
+      "contains": [
+        "uefi-booted",
+        "sb=1",
+        "capture-marker-19",
+        "capture19",
+        "cd1-written"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cdx",
+      "template": "t-capture",
+      "capture_id": "stale-id"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-capture' is capture '",
+        "now, not 'stale-id'",
+        "list_templates"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cdx",
+      "template": "t-capture",
+      "firmware": "bios"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-capture' was captured from a VM",
+        "fixed",
+        "leave out firmware"
+      ]
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cdx",
+      "template": "t-capture",
+      "secure_boot": "off"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "template 't-capture' was captured from a VM",
+        "leave out secure_boot"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cd1"
+    },
+    "expect": {
+      "contains": "VM 't-cd1' is shut off"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-cd2",
+      "template": "t-capture"
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-cd2' from template 't-capture' (2 vCPUs, 768 MiB",
+        "guest agent is responding"
+      ],
+      "absent": "WARNING"
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-cd2",
+      "command": "v=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; echo \"sb=$(od -An -tu1 \"$v\" | awk \"{print \\$NF}\")\"; cat /root/marker.txt; cat /sys/firmware/efi/efivars/Capture19-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5; echo; if [ -e /sys/firmware/efi/efivars/CdOne-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo cdone-leaked; else echo cdone-absent; fi"
+    },
+    "expect": {
+      "contains": [
+        "sb=1",
+        "capture-marker-19",
+        "capture19",
+        "cdone-absent"
+      ],
+      "absent": "cdone-leaked"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-cd2"
+    },
+    "expect": {
+      "contains": "VM 't-cd2' is shut off"
+    }
+  }
+]

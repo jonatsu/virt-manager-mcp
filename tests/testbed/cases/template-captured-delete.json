@@ -1,0 +1,20 @@
+[
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cd1"
+    },
+    "expect": {
+      "contains": "t-cd1"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cd2"
+    },
+    "expect": {
+      "contains": "t-cd2"
+    }
+  }
+]
