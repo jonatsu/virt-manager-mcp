@@ -799,6 +799,7 @@ fn create_empty(hv: &Hypervisor, vm: &NewVm, paths: &CreatePaths, gib: u64) -> R
     let _guard = lock_for_create(hv)?;
     hv.with_conn(|conn| {
         let pool = check_create_room(hv, conn, vm, paths, 0)?;
+        check_no_leftover_state_in(hv, &pool, &vm.name)?;
         if vm.uefi {
             check_no_leftover_vars(hv, &pool, &vm.name)?;
         }
@@ -1028,6 +1029,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
         let (hv, vm) = (self.hv, self.vm);
         self.tpm_state = hv.with_conn(|conn| {
             let pool = disk_pool(conn, &hv.config.manage)?;
+            check_no_leftover_state_in(hv, &pool, &vm.name)?;
             if vm.uefi {
                 check_no_leftover_vars(hv, &pool, &vm.name)?;
             }
@@ -1069,6 +1071,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
         let (hv, vm) = (self.hv, self.vm);
         hv.with_conn(|conn| {
             let pool = check_create_room(hv, conn, vm, self.paths, 0)?;
+            check_no_leftover_state_in(hv, &pool, &vm.name)?;
             if vm.uefi {
                 check_no_leftover_vars(hv, &pool, &vm.name)?;
             }
@@ -1505,6 +1508,7 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         };
         let capacity = templates::disk_capacity(vm.disk_gib, template.capacity);
         let pool = disk_pool(conn, m)?;
+        check_no_leftover_state_in(hv, &pool, &vm.name)?;
         if hw.uefi {
             check_no_leftover_vars(hv, &pool, &vm.name)?;
         }
@@ -1742,6 +1746,8 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
                 .map_err(|e| anyhow!("cannot remove the saved state of '{name}': {}", e.message()))
                 .context(off)?;
         }
+        // The names are read first: the copies of these snapshots go by their derived names once the disks are replaced.
+        let snapshots = snapshot_names(dom).context(off)?;
         for snap in dom.list_all_snapshots(0).context(off)? {
             snap.delete(sys::VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY)
                 .map_err(|e| anyhow!("cannot remove a snapshot of '{name}': {}", e.message()))
@@ -1821,6 +1827,15 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
                 "; not deleted, because they are not volumes in manage.disk_pool (already deleted, or outside it): {}",
                 outside.join(", ")
             ));
+        }
+        // The snapshots are gone, so the variables and TPM state saved for them are orphans, and a journal of an
+        // unfinished revert would refuse the start that follows and, rolled back, write the old state into the reset VM.
+        // Both go by derived name, as `delete` removes them, and the reply names what stays.
+        match delete_saved_state(hv, conn, name, &snapshots) {
+            Ok(removal) => msg.push_str(&removal.note()),
+            Err(e) => msg.push_str(&format!(
+                "; could not reach the disk pool to delete the saved state of the VM's snapshots and any journal: {e:#}"
+            )),
         }
         Ok(msg)
     })
@@ -2894,9 +2909,19 @@ pub fn snapshot_revert(target: &RevertTarget, snapshot: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the definition `xml` of VM `vm` has any variables or TPM state, wherever it is kept, so that a revert needs
+/// the pool to tell whether the pool holds it. A BIOS VM without a TPM does not.
+fn keeps_state(xml: &str, vm: &str) -> Result<bool> {
+    Ok(snapshot_revert::keeps_state(&snapshot_state::definition(
+        xml, None, vm,
+    )?))
+}
+
 /// Refuses what a revert of the VM of `target` to `snapshot` may not do, before anything changes, for a VM whose state
 /// files the revert writes (one the server created): a journal of an unfinished revert to another snapshot, and a
-/// running VM whose snapshot has saved state. The pool is read, and a pool that cannot be read refuses.
+/// running VM whose snapshot has saved state. The pool is read, and a pool that cannot be read refuses, unless the VM
+/// has no variables and no TPM state, which the pool could not hold. The funnel's check, for every other call, always
+/// refuses on a pool it cannot read.
 ///
 /// # Errors
 ///
@@ -2906,13 +2931,18 @@ pub fn check_revert(hv: &Hypervisor, target: &RevertTarget, snapshot: &str) -> R
         return Ok(());
     }
     let name = target.dom.get_name()?;
-    let volumes = hv
-        .with_conn(|conn| PoolVolumes::open(hv, conn)?.names())
-        .with_context(|| {
-            format!(
+    let volumes = match hv.with_conn(|conn| PoolVolumes::open(hv, conn)?.names()) {
+        Ok(volumes) => volumes,
+        Err(e) if !keeps_state(&inactive_xml(&target.dom)?, &name)? => {
+            tracing::warn!("cannot read the disk pool to look for journals of '{name}': {e:#}");
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(e.context(format!(
                 "cannot read the disk pool to look for the saved state of snapshot '{snapshot}'"
-            )
-        })?;
+            )));
+        }
+    };
     snapshot_revert::check_revert(
         &name,
         snapshot,
@@ -2942,7 +2972,16 @@ pub fn revert_shut_off(
     }
     let xml = inactive_xml(&target.dom)?;
     hv.with_conn(|conn| {
-        let pool = PoolVolumes::open(hv, conn)?;
+        let pool = match PoolVolumes::open(hv, conn) {
+            Ok(pool) => pool,
+            // A VM with no variables and no TPM state needs nothing from the pool.
+            Err(e) if !keeps_state(&xml, name)? => {
+                tracing::warn!("cannot open the disk pool for the revert of '{name}': {e:#}");
+                snapshot_revert(target, snapshot)?;
+                return Ok(String::new());
+            }
+            Err(e) => return Err(e),
+        };
         // Only the state the definition names as the pool's own volumes is written.
         let definition = snapshot_state::definition(&xml, pool.dir()?.as_deref(), name)?;
         let mut io = snapshot_revert::LibvirtRevertIo::new(pool, &target.snap, snapshot);
@@ -3354,6 +3393,12 @@ trait PoolListing {
     ///
     /// Fails when the lookup fails for any reason but the volume's absence.
     fn has_volume(&self, name: &str) -> Result<bool>;
+    /// The name of every volume the pool holds, from its listing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the listing fails.
+    fn volume_names(&self) -> Result<Vec<String>>;
 }
 
 /// A pool found on a connection the caller holds, listed and rescanned through the hypervisor, so that a rescan of a
@@ -3378,6 +3423,17 @@ impl PoolListing for HvPool<'_> {
                 .map(drop)
                 .map_err(|e| (e.code(), e.message().to_string())),
         )
+    }
+
+    fn volume_names(&self) -> Result<Vec<String>> {
+        let volumes = self
+            .pool
+            .list_all_volumes(0)
+            .map_err(|e| anyhow!("cannot list the volumes of the disk pool: {}", e.message()))?;
+        Ok(volumes
+            .iter()
+            .filter_map(|vol| vol.get_name().ok())
+            .collect())
     }
 }
 
@@ -3407,6 +3463,51 @@ fn check_no_leftover(
         return Err(refusal());
     }
     Ok(())
+}
+
+/// The refusal for a create that finds snapshot copies or journals of an earlier VM of the same name in the pool. A
+/// copy would be written into the new VM by a revert to a snapshot of the same name, and a journal would refuse every
+/// call that changes the new VM and, rolled back, write the old VM's state into it.
+fn leftover_state_error(uri: &str, pool: &str, vm: &str, volumes: &[String]) -> anyhow::Error {
+    let removals: Vec<String> = volumes
+        .iter()
+        .map(|volume| format!("virsh -c {uri} vol-delete --pool {pool} {volume}"))
+        .collect();
+    anyhow!(
+        "the disk pool '{pool}' holds {} left by an earlier VM named '{vm}', so a new VM '{vm}' would meet another VM's \
+         saved state; nothing was created. Remove {}: {}",
+        volumes.join(", "),
+        if volumes.len() == 1 { "it" } else { "them" },
+        removals.join("; ")
+    )
+}
+
+/// Refuses a create while the pool holds any snapshot copy or revert journal of a VM named `vm`, that is, any volume
+/// that `volnames::copy_of` reads as one. The rescan comes first, and its failure fails the check, as in
+/// `check_no_leftover`. `refusal` builds the error from the volumes found.
+fn check_no_leftover_state(
+    pool: &impl PoolListing,
+    vm: &str,
+    refusal: impl FnOnce(&[String]) -> anyhow::Error,
+) -> Result<()> {
+    pool.refresh()?;
+    let mut found: Vec<String> = pool
+        .volume_names()?
+        .into_iter()
+        .filter(|volume| volnames::copy_of(vm, volume).is_some())
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    found.sort();
+    Err(refusal(&found))
+}
+
+/// `check_no_leftover_state` for the pool of a create, with the refusal that names the volumes and how to remove them.
+fn check_no_leftover_state_in(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Result<()> {
+    check_no_leftover_state(&HvPool { hv, pool }, vm, |found| {
+        leftover_state_error(&hv.config.uri, &hv.config.manage.disk_pool, vm, found)
+    })
 }
 
 /// Refuses a UEFI create while `<vm>.vars` is in the pool, after `check_no_leftover`'s rescan.
@@ -6086,6 +6187,14 @@ mod tests {
             }
             Ok(self.volumes.contains(&name))
         }
+
+        fn volume_names(&self) -> Result<Vec<String>> {
+            self.calls.borrow_mut().push("volume_names");
+            if let Some(m) = self.lookup_error {
+                return Err(anyhow!("{m}"));
+            }
+            Ok(self.volumes.iter().map(ToString::to_string).collect())
+        }
     }
 
     fn fake_pool(
@@ -6124,6 +6233,10 @@ mod tests {
 
         fn has_volume(&self, _name: &str) -> Result<bool> {
             Ok(self.on_disk && self.scanned.get())
+        }
+
+        fn volume_names(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
     }
 
@@ -6204,6 +6317,58 @@ mod tests {
         let err = check_no_leftover(&pool, "t-lv.vars", refusal).unwrap_err();
         assert_eq!(err.to_string(), "leftover refusal");
         check_no_leftover(&pool, "t-lv.tpm", refusal).unwrap();
+    }
+
+    #[test]
+    fn a_create_refuses_the_snapshot_copies_and_journals_of_an_earlier_vm_of_the_name_and_names_them()
+     {
+        let pool = fake_pool(
+            Ok(()),
+            &[
+                "t-x.qcow2",
+                "t-x@s1.vars",
+                "t-x@@revert@s1.tpm",
+                "t-xy@s1.vars",
+                "t-xy@@revert@s1.vars",
+                "tpl@t-x.vars",
+                "t-x@.vars",
+            ],
+        );
+        let err = check_no_leftover_state(&pool, "t-x", |found| {
+            leftover_state_error("qemu:///system", "agent-vms", "t-x", found)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("t-x@s1.vars") && err.contains("t-x@@revert@s1.tpm"),
+            "{err}"
+        );
+        // Another VM's copies, a template's variables and a name `copy_of` does not read stay out of it.
+        for other in [
+            "t-xy@s1.vars",
+            "t-xy@@revert@s1.vars",
+            "tpl@t-x.vars",
+            "t-x@.vars",
+            "t-x.qcow2",
+        ] {
+            assert!(!err.contains(other), "{other} in {err}");
+        }
+        assert!(
+            err.contains("nothing was created") && err.contains("vol-delete"),
+            "{err}"
+        );
+        // The rescan comes first, and a pool without such volumes passes.
+        assert_eq!(pool.calls.borrow()[..2], ["refresh", "volume_names"]);
+        let clean = fake_pool(Ok(()), &["t-x.qcow2", "t-xy@s1.vars", "tpl@t-x.vars"]);
+        check_no_leftover_state(&clean, "t-x", |_| refusal()).unwrap();
+        // A failed rescan or listing fails the check instead of passing it.
+        let stale = fake_pool(Err("pool is busy"), &[]);
+        let err = check_no_leftover_state(&stale, "t-x", |_| refusal()).unwrap_err();
+        assert!(format!("{err:#}").contains("pool is busy"), "{err:#}");
+        let mut broken = fake_pool(Ok(()), &[]);
+        broken.lookup_error = Some("pool is gone");
+        let err = check_no_leftover_state(&broken, "t-x", |_| refusal()).unwrap_err();
+        assert!(format!("{err:#}").contains("pool is gone"), "{err:#}");
     }
 
     #[test]
@@ -7816,6 +7981,32 @@ mod tests {
     }
 
     #[test]
+    fn stop_goes_on_with_a_journal_present_and_with_a_pool_that_cannot_be_read() {
+        // `stop_vm` checks the mark only. A VM started outside the server while a journal exists must be stoppable,
+        // because the revert, the abandon and `delete_vm` all tell the caller to stop it first.
+        let (with_journal, unreadable, locker) = (
+            FakeVm::with(Some(Owner::default())).with_journal("s1"),
+            FakeVm::with(Some(Owner::default())),
+            FileLock::new("stop-journal"),
+        );
+        *unreadable.journals.borrow_mut() = Err("the pool is not active".into());
+        for vm in [&with_journal, &unreadable] {
+            let guard = lock_checked(
+                &locker,
+                vm,
+                Checks::Mark,
+                StaleMark::Clear,
+                NOW,
+                &CAPTURE_HELD,
+            )
+            .unwrap();
+            assert!(guard.is_some());
+            drop(guard);
+        }
+        locker.remove();
+    }
+
+    #[test]
     fn a_read_only_check_goes_on_with_a_journal_present() {
         let vm = FakeVm::with(Some(Owner::default())).with_journal("s1");
         check_unlocked(&vm, NOW, &CAPTURE_HELD).unwrap();
@@ -8102,9 +8293,11 @@ mod tests {
     }
 
     #[test]
-    fn only_delete_reset_expiry_the_firmware_record_and_the_revert_calls_skip_the_journal_check() {
+    fn only_delete_reset_expiry_stop_the_firmware_record_and_the_revert_calls_skip_the_journal_check()
+     {
         // Every other call that changes a VM refuses while a journal exists. `revert` and `abandon_revert` read the
-        // journal on their own terms, and `record_firmware` runs only inside a start that the check let through.
+        // journal on their own terms, `record_firmware` runs only inside a start that the check let through, and `stop`
+        // writes no state, so a VM that runs with a journal can still be stopped, which delete, revert and abandon ask for.
         let sources = [
             include_str!("manage.rs"),
             include_str!("start.rs"),
@@ -8136,9 +8329,70 @@ mod tests {
                 "expire",
                 "record_firmware",
                 "reset",
-                "revert"
+                "revert",
+                "stop"
             ]
         );
+    }
+
+    #[test]
+    fn reset_reads_the_snapshot_names_before_it_removes_them_and_deletes_their_saved_state_after_the_redefine()
+     {
+        // `reset` removes every snapshot's metadata, so the copies of those snapshots and any journal are orphans, and
+        // the start that follows would meet the journal. They go by derived name, as `delete` removes them, after the
+        // new disks are in the definition, and the reply names what stays. Its orchestration needs libvirt, so this
+        // reads the order from the source; `snapshot_state::delete_all` has its own tests.
+        let (code, _) = include_str!("manage.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the tests module follows the code");
+        let body: Vec<&str> = lines_by_function(code)
+            .into_iter()
+            .filter(|(name, _)| name == "reset")
+            .map(|(_, line)| line)
+            .collect();
+        let at = |needle: &str| {
+            body.iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("reset has no line with {needle}"))
+        };
+        let names = at("snapshot_names(");
+        let removed = at("VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY");
+        let redefined = at("Domain::define_xml");
+        let deleted = at("delete_saved_state(");
+        assert!(
+            names < removed && redefined < deleted,
+            "{names} {removed} {redefined} {deleted}"
+        );
+        assert!(
+            body.iter().any(|line| line.contains(".note()")),
+            "the reply names what stays"
+        );
+    }
+
+    #[test]
+    fn every_create_path_refuses_the_saved_state_of_an_earlier_vm_of_the_name() {
+        // Each path that makes a VM looks for snapshot copies and journals under its name, whether or not the VM has
+        // UEFI variables or a TPM: a revert to a snapshot of the same name would write the old copy into it. The
+        // paths: `create` with a new disk, the image create's preflight and its recheck under the lock, and the
+        // template create. The calls need libvirt, so this reads the source.
+        let (code, _) = include_str!("manage.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the tests module follows the code");
+        let lines = lines_by_function(code);
+        for function in [
+            "create_empty",
+            "preflight",
+            "recheck",
+            "create_from_template",
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|(name, line)| name == function
+                        && line.contains("check_no_leftover_state_in(")),
+                "{function} does not look for saved state"
+            );
+        }
     }
 
     #[test]

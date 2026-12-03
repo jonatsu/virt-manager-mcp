@@ -128,8 +128,10 @@ pub(crate) fn refusal(vm: &str, unfinished: &[Unfinished]) -> String {
         .collect();
     let first = unfinished.first().map_or("", |u| u.snapshot.as_str());
     format!(
-        "VM '{vm}' has {}; snapshot_revert to '{first}' completes it, and snapshot_revert to '{first}' with abandon: \
-         true rolls it back, which also works once the snapshot is gone; delete_vm deletes the journal with the VM",
+        "VM '{vm}' has {}; snapshot_revert to '{first}' checks the journal against the state files and completes the \
+         revert, and snapshot_revert to '{first}' with abandon: true copies the journal back, which also works once the \
+         snapshot is gone. If an earlier revert said that a journal failed its read-back, neither is safe: delete_vm \
+         deletes the journal with the VM",
         each.join(" and ")
     )
 }
@@ -324,7 +326,9 @@ fn write_journal(io: &mut impl StateVolumes, item: &Item) -> Result<()> {
     )))
 }
 
-/// Copies each journal of `kinds` that exists back into its state file and deletes it, in the order of `kinds`.
+/// Copies each journal of `kinds` that exists back into its state file, then deletes the journals in the reverse order of
+/// `kinds`. The journals were written in the order of `kinds`, so a stop during the deletes leaves a prefix of them, as a
+/// stop while writing them does, and a repeated revert reads the state as it reads that one (`needs_journal`).
 ///
 /// # Errors
 ///
@@ -343,11 +347,66 @@ fn restore(
             continue;
         }
         replace(io, &journal, &own_name(vm, kind))?;
-        io.delete(&journal)
-            .with_context(|| format!("cannot delete the journal '{journal}'"))?;
         done.push((kind, journal));
     }
+    for (_, journal) in done.iter().rev() {
+        io.delete(journal)
+            .with_context(|| format!("cannot delete the journal '{journal}'"))?;
+    }
     Ok(done)
+}
+
+/// What a rollback that failed left of the state files `items` name: each that is missing or holds the snapshot's
+/// content, and the journals that stay. A lookup that fails is said so.
+fn left_after_failed_rollback(io: &mut impl StateVolumes, items: &[Item]) -> String {
+    let mut not_back = Vec::new();
+    let mut stay = Vec::new();
+    for item in items {
+        let journal_stays = match io.exists(&item.journal) {
+            Ok(stays) => stays,
+            Err(e) => {
+                not_back.push(format!(
+                    "the journal '{}' could not be looked up ({e:#})",
+                    item.journal
+                ));
+                continue;
+            }
+        };
+        if journal_stays {
+            stay.push(item.journal.as_str());
+        }
+        let own = match io.exists(&item.own) {
+            Ok(true) => None,
+            Ok(false) => Some("is missing".to_string()),
+            Err(e) => Some(format!("could not be looked up ({e:#})")),
+        };
+        let state = match own {
+            Some(state) => Some(state),
+            None if !journal_stays => None,
+            None => match (
+                io.same(&item.own, &item.journal),
+                io.same(&item.own, &item.copy),
+            ) {
+                (Ok(true), _) => None,
+                (_, Ok(true)) => Some("holds the snapshot's content".to_string()),
+                _ => Some("is in a state that could not be told".to_string()),
+            },
+        };
+        if let Some(state) = state {
+            not_back.push(format!("{} {state}", item.own));
+        }
+    }
+    let back = if not_back.is_empty() {
+        "every state file is back".to_string()
+    } else {
+        format!("not back: {}", not_back.join(", "))
+    };
+    let stays = if stay.is_empty() {
+        "no journal stays".to_string()
+    } else {
+        format!("the journals that stay: {}", stay.join(", "))
+    };
+    format!("{back}; {stays}")
 }
 
 /// The error of a step after the journals were written: `cause`, with the journals copied back into the state files,
@@ -370,11 +429,14 @@ fn rolled_back(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Err(e) => anyhow!(
-            "{cause:#}; copying the journal back failed ({e:#}), so the journal stays in the disk pool and refuses \
-             every change to the VM: snapshot_revert to '{snapshot}' completes the revert, and with abandon: true it \
-             tries the copy back again"
-        ),
+        Err(e) => {
+            let left = left_after_failed_rollback(io, &plan.items);
+            anyhow!(
+                "{cause:#}; copying the journal back failed ({e:#}); {left}. The journal that stays refuses every \
+                 change to the VM: snapshot_revert to '{snapshot}' completes the revert, and with abandon: true it \
+                 tries the copy back again"
+            )
+        }
     }
 }
 
@@ -395,9 +457,15 @@ pub(super) fn revert(
         io.revert_disk()?;
         return Ok(Reverted::default());
     }
-    io.refresh()
-        .context("cannot refresh the disk pool to find the VM's state files")?;
-    let names = io.names().context("cannot list the disk pool")?;
+    // A VM that keeps no state in the pool needs neither the rescan, which finds the files libvirt made, nor a listing
+    // that succeeds. It is still checked for journals when the pool can be listed.
+    let names = if uses_pool(definition) {
+        io.refresh()
+            .context("cannot refresh the disk pool to find the VM's state files")?;
+        io.names().context("cannot list the disk pool")?
+    } else {
+        io.names().unwrap_or_default()
+    };
     let others: Vec<Unfinished> = unfinished(vm, &names)
         .into_iter()
         .filter(|u| u.snapshot != snapshot)
@@ -407,6 +475,36 @@ pub(super) fn revert(
     }
     let have: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let plan = plan(vm, snapshot, definition, &have)?;
+
+    // A journal that exists is trusted only when it still matches the state file it protects: the file as it was
+    // (the revert has not replaced it yet) or the snapshot's copy (it has). Anything else may be a journal that failed
+    // its read-back, or a clone that was cut off, and writing it over the state file would lose the state.
+    for item in &plan.items {
+        if !have.contains(item.journal.as_str()) || !have.contains(item.own.as_str()) {
+            continue;
+        }
+        let whole = io
+            .same(&item.own, &item.journal)
+            .and_then(|same| Ok(same || io.same(&item.own, &item.copy)?))
+            .with_context(|| {
+                format!(
+                    "cannot compare the journal '{}' with '{}'; nothing was changed",
+                    item.journal, item.own
+                )
+            })?;
+        if !whole {
+            bail!(
+                "journal '{}' matches neither the {} '{}' nor the snapshot's copy '{}', so it may be damaged and is not \
+                 used; nothing was changed. snapshot_revert to '{snapshot}' with abandon: true writes the journal back \
+                 over '{}', which is right only if the journal is whole, and delete_vm deletes the journal with the VM",
+                item.journal,
+                what(item.kind),
+                item.own,
+                item.copy,
+                item.own
+            );
+        }
+    }
 
     // The journals. A failure here has changed nothing else, so it deletes the journals this call wrote.
     let mut made: Vec<&str> = Vec::new();
@@ -505,10 +603,47 @@ pub(super) fn abandon(
         }
     }
     let restored = restore(io, vm, snapshot, &kinds)?;
+    // A state the VM keeps in the pool and that has no journal is not written back, and the reply says what it holds:
+    // the snapshot's copy when the revert had replaced it already, as when its journal was deleted in the last step.
+    let mut unrestored = Vec::new();
+    for kind in KINDS {
+        let own = own_name(vm, kind);
+        if *source_of(definition, kind) != Source::Pool
+            || restored.iter().any(|(restored, _)| *restored == kind)
+        {
+            continue;
+        }
+        let snapshots = saved_copy_name(vm, snapshot, kind);
+        let holds_copy = match snapshots {
+            Some(copy) if names.contains(&copy) => io.same(&own, &copy).unwrap_or(false),
+            _ => false,
+        };
+        let left = if holds_copy {
+            "left as the snapshot's"
+        } else {
+            "left as it is"
+        };
+        unrestored.push(format!("{}: no journal, {left}", what(kind)));
+    }
     Ok(Reverted {
         restored,
-        unrestored: Vec::new(),
+        unrestored,
     })
+}
+
+/// Whether the definition keeps a state file as one of the VM's pool volumes, which a revert then journals.
+pub(super) fn uses_pool(definition: &Definition) -> bool {
+    KINDS
+        .into_iter()
+        .any(|kind| *source_of(definition, kind) == Source::Pool)
+}
+
+/// Whether the definition, read without the pool's directory, has any variables or TPM state, so that a revert needs
+/// the pool to tell where it is.
+pub(super) fn keeps_state(definition: &Definition) -> bool {
+    KINDS
+        .into_iter()
+        .any(|kind| *source_of(definition, kind) != Source::Absent)
 }
 
 /// The libvirt calls of a revert on a real VM: the disk pool, and the snapshot's disk revert.
@@ -566,6 +701,7 @@ impl RevertIo for LibvirtRevertIo<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::snapshot_state::definition;
     use super::*;
 
     const VARS: Definition = Definition {
@@ -579,6 +715,10 @@ mod tests {
     const TPM_ONLY: Definition = Definition {
         vars: Source::Absent,
         tpm: Source::Pool,
+    };
+    const NEITHER: Definition = Definition {
+        vars: Source::Absent,
+        tpm: Source::Absent,
     };
 
     /// A pool and a disk as maps, recording what changes. It can be killed before any change: from then on every call
@@ -594,6 +734,10 @@ mod tests {
         kill_at: Option<usize>,
         dead: bool,
         refresh_fails: bool,
+        /// Listing the pool fails.
+        names_fail: bool,
+        /// Every copy out of a journal fails, as the copy back of a rollback.
+        copy_from_journal_fails: bool,
         /// The read-back of a journal finds the copy wrong.
         same_fails: bool,
         disk_fails: bool,
@@ -627,6 +771,8 @@ mod tests {
                 kill_at: None,
                 dead: false,
                 refresh_fails: false,
+                names_fail: false,
+                copy_from_journal_fails: false,
                 same_fails: false,
                 disk_fails: false,
                 copy_into_fails: None,
@@ -645,6 +791,8 @@ mod tests {
                 copy_into_fails: None,
                 same_fails: false,
                 refresh_fails: false,
+                names_fail: false,
+                copy_from_journal_fails: false,
                 ..self.clone()
             }
         }
@@ -725,6 +873,10 @@ mod tests {
                 self.alive()?;
                 bail!("libvirt cannot copy into '{target}'");
             }
+            if self.copy_from_journal_fails && source.contains("@@revert@") {
+                self.alive()?;
+                bail!("libvirt cannot copy out of '{source}'");
+            }
             self.change(format!("copy {source} {target}"))?;
             if self.volumes.contains_key(target) {
                 bail!("volume '{target}' exists already");
@@ -750,6 +902,9 @@ mod tests {
 
         fn names(&mut self) -> Result<Vec<String>> {
             self.alive()?;
+            if self.names_fail {
+                bail!("the pool cannot be listed");
+            }
             Ok(World::names(self))
         }
     }
@@ -861,6 +1016,102 @@ mod tests {
         }
     }
 
+    /// What must hold of the pool and the disk after the process died: `after` is the world as the restart finds it.
+    /// `pristine` says nothing changed before the stop.
+    fn after_a_stop(
+        after: &World,
+        kinds: &[StateKind],
+        definition: &Definition,
+        label: &str,
+        pristine: bool,
+    ) {
+        assert_nothing_lost(after, kinds, label);
+
+        // The next call that changes the VM refuses, naming the snapshot, once anything has been written.
+        let found = unfinished("a", &after.names());
+        if pristine {
+            assert!(found.is_empty(), "{label}");
+        } else {
+            assert_eq!(found.len(), 1, "{label}: {found:?}");
+            assert_eq!(found[0].snapshot, "s1");
+            let text = refusal("a", &found);
+            assert!(text.contains("'s1'") && text.contains("abandon"), "{text}");
+        }
+
+        // A repeated revert that stops before each of its own changes loses nothing either, and the one after it
+        // completes: the journals written by the first attempt are never replaced by later state.
+        let repeated = {
+            let mut probe = after.revived();
+            let _ = revert(&mut probe, "a", "s1", definition);
+            probe.log.len()
+        };
+        for second in 0..repeated {
+            let mut again = after.revived();
+            again.kill_at = Some(second);
+            revert(&mut again, "a", "s1", definition).unwrap_err();
+            let label = format!("{label}, then before change {second} of the repeat");
+            assert_nothing_lost(&again.revived(), kinds, &label);
+            let mut third = again.revived();
+            revert(&mut third, "a", "s1", definition)
+                .unwrap_or_else(|e| panic!("{label}: third revert: {e:#}"));
+            complete(&third, kinds);
+        }
+
+        // A repeated revert completes.
+        let mut again = after.revived();
+        revert(&mut again, "a", "s1", definition)
+            .unwrap_or_else(|e| panic!("{label}: repeated revert: {e:#}"));
+        complete(&again, kinds);
+
+        // Abandon puts back what each journal holds, also when the snapshot is gone, and leaves the disk alone.
+        for snapshot_gone in [false, true] {
+            let mut undone = after.revived();
+            if snapshot_gone {
+                for &k in kinds {
+                    undone.volumes.remove(&copy_name("a", "s1", k));
+                }
+            }
+            let result = abandon(&mut undone, "a", "s1", definition);
+            if pristine {
+                result.unwrap_err();
+                continue;
+            }
+            let done = result.unwrap_or_else(|e| panic!("{label}: abandon: {e:#}"));
+            for &k in kinds {
+                let had_journal = after.get(&journal(k)).is_some();
+                let expected = if had_journal {
+                    orig(k)
+                } else {
+                    after.get(&own_name("a", k)).unwrap().to_string()
+                };
+                assert_eq!(
+                    undone.get(&own_name("a", k)),
+                    Some(expected.as_str()),
+                    "{label}"
+                );
+                // The reply names each state that had no journal, so that nothing is taken for restored.
+                let said = done.note().contains(&format!("{}: no journal", what(k)));
+                assert_eq!(said, !had_journal, "{label}: {}", done.note());
+                // It says the file holds the snapshot's content only when it does, and the copy is there to show it.
+                let holds_copy = after.get(&own_name("a", k)) == Some(snap(k).as_str());
+                let says_copy = done
+                    .note()
+                    .contains(&format!("{}: no journal, left as the snapshot's", what(k)));
+                assert_eq!(
+                    says_copy,
+                    !had_journal && holds_copy && !snapshot_gone,
+                    "{label}: {}",
+                    done.note()
+                );
+            }
+            assert!(undone.journals().is_empty(), "{label}");
+            assert_eq!(
+                undone.disk, after.disk,
+                "{label}: abandon does not touch the disk"
+            );
+        }
+    }
+
     /// The step table: the revert stops before each of its changes, and the state is checked each time.
     fn stops_before_each_step(definition: &Definition) {
         let kinds = kinds_of(definition);
@@ -870,81 +1121,51 @@ mod tests {
             world.kill_at = Some(step);
             revert(&mut world, "a", "s1", definition).unwrap_err();
             assert_eq!(world.log.len(), step, "stopped before change {step}");
-            let after = world.revived();
             let label = format!("stopped before change {step} of {total}: {:?}", world.log);
-
-            assert_nothing_lost(&after, &kinds, &label);
-
-            // The next call that changes the VM refuses, naming the snapshot, once anything has been written.
-            let found = unfinished("a", &after.names());
-            if step == 0 {
-                assert!(found.is_empty(), "{label}");
-            } else {
-                assert_eq!(found.len(), 1, "{label}: {found:?}");
-                assert_eq!(found[0].snapshot, "s1");
-                let text = refusal("a", &found);
-                assert!(text.contains("'s1'") && text.contains("abandon"), "{text}");
-            }
-
-            // A repeated revert that stops before each of its own changes loses nothing either, and the one after it
-            // completes: the journals written by the first attempt are never replaced by later state.
-            let repeated = {
-                let mut probe = after.revived();
-                let _ = revert(&mut probe, "a", "s1", definition);
-                probe.log.len()
-            };
-            for second in 0..repeated {
-                let mut again = after.revived();
-                again.kill_at = Some(second);
-                revert(&mut again, "a", "s1", definition).unwrap_err();
-                let label = format!("{label}, then before change {second} of the repeat");
-                assert_nothing_lost(&again.revived(), &kinds, &label);
-                let mut third = again.revived();
-                revert(&mut third, "a", "s1", definition)
-                    .unwrap_or_else(|e| panic!("{label}: third revert: {e:#}"));
-                complete(&third, &kinds);
-            }
-
-            // A repeated revert completes.
-            let mut again = after.revived();
-            revert(&mut again, "a", "s1", definition)
-                .unwrap_or_else(|e| panic!("{label}: repeated revert: {e:#}"));
-            complete(&again, &kinds);
-
-            // Abandon puts back what each journal holds, also when the snapshot is gone, and leaves the disk alone.
-            for snapshot_gone in [false, true] {
-                let mut undone = after.revived();
-                if snapshot_gone {
-                    for &k in &kinds {
-                        undone.volumes.remove(&copy_name("a", "s1", k));
-                    }
-                }
-                let result = abandon(&mut undone, "a", "s1", definition);
-                if step == 0 {
-                    result.unwrap_err();
-                    continue;
-                }
-                result.unwrap_or_else(|e| panic!("{label}: abandon: {e:#}"));
-                for &k in &kinds {
-                    let had_journal = after.get(&journal(k)).is_some();
-                    let expected = if had_journal {
-                        orig(k)
-                    } else {
-                        after.get(&own_name("a", k)).unwrap().to_string()
-                    };
-                    assert_eq!(
-                        undone.get(&own_name("a", k)),
-                        Some(expected.as_str()),
-                        "{label}"
-                    );
-                }
-                assert!(undone.journals().is_empty(), "{label}");
-                assert_eq!(
-                    undone.disk, after.disk,
-                    "{label}: abandon does not touch the disk"
-                );
-            }
+            after_a_stop(&world.revived(), &kinds, definition, &label, step == 0);
         }
+    }
+
+    /// The rollback table: the disk revert fails, so the journals are copied back, and the process stops before each
+    /// change of that rollback.
+    fn stops_during_a_rollback(definition: &Definition) {
+        let kinds = kinds_of(definition);
+        let first = whole_sequence(&kinds)
+            .iter()
+            .position(|c| c == "revert disk")
+            .unwrap()
+            + 1;
+        let mut probe = World::new(&kinds);
+        probe.disk_fails = true;
+        revert(&mut probe, "a", "s1", definition).unwrap_err();
+        let total = probe.log.len();
+        assert!(total > first, "{:?}", probe.log);
+        for step in first..total {
+            let mut world = World::new(&kinds);
+            world.disk_fails = true;
+            world.kill_at = Some(step);
+            revert(&mut world, "a", "s1", definition).unwrap_err();
+            let label = format!(
+                "rollback stopped before change {step} of {total}: {:?}",
+                world.log
+            );
+            after_a_stop(&world.revived(), &kinds, definition, &label, false);
+        }
+    }
+
+    #[test]
+    fn a_rollback_stopped_before_each_change_loses_nothing_for_variables_alone() {
+        stops_during_a_rollback(&VARS);
+    }
+
+    #[test]
+    fn a_rollback_stopped_before_each_change_loses_nothing_for_variables_and_tpm_state() {
+        stops_during_a_rollback(&BOTH);
+    }
+
+    #[test]
+    fn a_rollback_stopped_before_each_change_loses_nothing_for_tpm_state_alone() {
+        stops_during_a_rollback(&TPM_ONLY);
     }
 
     #[test]
@@ -995,11 +1216,170 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_that_matches_neither_the_state_file_nor_the_snapshots_copy_is_refused_and_changes_nothing()
+     {
+        // A bad journal that a failed read-back could not delete, or a clone that a crash cut off.
+        for definition in [&VARS, &BOTH] {
+            let kinds = kinds_of(definition);
+            let mut world = World::new(&kinds);
+            world
+                .volumes
+                .insert(journal(StateKind::Vars), "half a journal".into());
+            let before = world.volumes.clone();
+            let err = format!(
+                "{:#}",
+                revert(&mut world, "a", "s1", definition).unwrap_err()
+            );
+            assert!(err.contains("a@@revert@s1.vars"), "{err}");
+            assert!(
+                err.contains("abandon: true") && err.contains("neither"),
+                "{err}"
+            );
+            assert_eq!(world.volumes, before);
+            assert!(world.log.is_empty(), "{:?}", world.log);
+            assert_eq!(world.disk, "old");
+        }
+        // The same holds for the TPM journal when the variables have none.
+        let mut world = World::new(&kinds_of(&BOTH));
+        world
+            .volumes
+            .insert(journal(StateKind::Tpm), "half a journal".into());
+        let before = world.volumes.clone();
+        let err = format!("{:#}", revert(&mut world, "a", "s1", &BOTH).unwrap_err());
+        assert!(err.contains("a@@revert@s1.tpm"), "{err}");
+        assert_eq!(world.volumes, before);
+        assert!(world.log.is_empty());
+    }
+
+    #[test]
+    fn a_journal_equal_to_the_state_file_or_to_the_copy_that_replaced_it_is_accepted() {
+        // Not yet replaced: the state file equals its journal. Already replaced: it equals the snapshot's copy.
+        let mut world = World::new(&kinds_of(&VARS));
+        world
+            .volumes
+            .insert(journal(StateKind::Vars), orig(StateKind::Vars));
+        revert(&mut world, "a", "s1", &VARS).unwrap();
+        complete(&world, &kinds_of(&VARS));
+        let mut world = World::new(&kinds_of(&VARS));
+        world
+            .volumes
+            .insert(journal(StateKind::Vars), orig(StateKind::Vars));
+        world.volumes.insert("a.vars".into(), snap(StateKind::Vars));
+        revert(&mut world, "a", "s1", &VARS).unwrap();
+        complete(&world, &kinds_of(&VARS));
+        // A state file that is missing, as after a cut between its delete and its clone, has nothing to compare.
+        let mut world = World::new(&kinds_of(&VARS));
+        world
+            .volumes
+            .insert(journal(StateKind::Vars), orig(StateKind::Vars));
+        world.volumes.remove("a.vars");
+        revert(&mut world, "a", "s1", &VARS).unwrap();
+        complete(&world, &kinds_of(&VARS));
+    }
+
+    #[test]
+    fn the_refusal_for_a_journal_does_not_promise_a_repeated_revert_after_a_failed_read_back() {
+        let found = unfinished("a", &["a@@revert@s1.vars".into()]);
+        let text = refusal("a", &found);
+        assert!(
+            text.contains("read-back") && text.contains("delete_vm"),
+            "{text}"
+        );
+        assert!(text.contains("checks the journal"), "{text}");
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_finish_lists_each_state_file_that_is_missing_or_holds_the_snapshots_content()
+     {
+        let mut world = World::new(&kinds_of(&BOTH));
+        world.disk_fails = true;
+        world.copy_from_journal_fails = true;
+        let err = format!("{:#}", revert(&mut world, "a", "s1", &BOTH).unwrap_err());
+        // The variables were deleted and could not be copied back; the TPM state still holds the snapshot's copy.
+        assert!(err.contains("a.vars is missing"), "{err}");
+        assert!(err.contains("a.tpm holds the snapshot's content"), "{err}");
+        assert!(
+            err.contains("a@@revert@s1.vars") && err.contains("a@@revert@s1.tpm"),
+            "{err}"
+        );
+        assert_eq!(world.get("a@@revert@s1.vars"), Some("orig-variables"));
+        assert_eq!(world.get("a@@revert@s1.tpm"), Some("orig-TPM state"));
+    }
+
+    #[test]
+    fn abandon_names_each_state_whose_journal_is_gone() {
+        // The deletes of a whole revert are half done: the variables' journal is gone, the TPM state's stays.
+        let mut world = World::new(&kinds_of(&BOTH));
+        world.disk = "reverted";
+        for k in KINDS {
+            world.volumes.insert(own_name("a", k), snap(k));
+        }
+        world
+            .volumes
+            .insert(journal(StateKind::Tpm), orig(StateKind::Tpm));
+        let done = abandon(&mut world, "a", "s1", &BOTH).unwrap();
+        assert_eq!(world.get("a.tpm"), Some("orig-TPM state"));
+        assert_eq!(world.get("a.vars"), Some("snap-variables"));
+        assert!(
+            done.note()
+                .contains("; variables: no journal, left as the snapshot's"),
+            "{}",
+            done.note()
+        );
+        assert!(
+            !done.note().contains("TPM state: no journal"),
+            "{}",
+            done.note()
+        );
+    }
+
+    #[test]
+    fn a_revert_of_a_vm_with_no_state_in_the_pool_needs_neither_the_rescan_nor_the_listing() {
+        let outside = Definition {
+            vars: Source::Elsewhere("/var/lib/libvirt/qemu/nvram/a_VARS.fd".into()),
+            tpm: Source::Absent,
+        };
+        for definition in [&NEITHER, &outside] {
+            let mut world = World::new(&kinds_of(&BOTH));
+            world.refresh_fails = true;
+            world.names_fail = true;
+            revert(&mut world, "a", "s1", definition).unwrap();
+            assert_eq!(world.log, ["revert disk"]);
+        }
+        // A readable pool is still listed for journals, and one of another snapshot refuses.
+        let mut world = World::new(&[]);
+        world.refresh_fails = true;
+        world.volumes.insert("a@@revert@s2.vars".into(), "j".into());
+        let err = format!("{:#}", revert(&mut world, "a", "s1", &NEITHER).unwrap_err());
+        assert!(err.contains("'s2'"), "{err}");
+        assert!(world.log.is_empty());
+        // The rescan is skipped, so a refused rescan does not matter.
+        let mut world = World::new(&[]);
+        world.refresh_fails = true;
+        revert(&mut world, "a", "s1", &NEITHER).unwrap();
+    }
+
+    #[test]
+    fn only_a_definition_with_a_pool_volume_needs_the_pool_state() {
+        assert!(uses_pool(&VARS) && uses_pool(&BOTH) && uses_pool(&TPM_ONLY));
+        assert!(!uses_pool(&NEITHER));
+        assert!(!uses_pool(&Definition {
+            vars: Source::Elsewhere("x".into()),
+            tpm: Source::Elsewhere("y".into()),
+        }));
+        // Read without a pool directory, a BIOS VM has no state at all, and a UEFI VM has state somewhere.
+        let bios = "<domain><os><type>hvm</type></os><devices/></domain>";
+        let uefi = "<domain><os firmware='efi'><type>hvm</type></os><devices/></domain>";
+        assert!(!keeps_state(&definition(bios, None, "a").unwrap()));
+        assert!(keeps_state(&definition(uefi, None, "a").unwrap()));
+    }
+
+    #[test]
     fn a_journal_that_exists_is_never_overwritten() {
         let mut world = World::new(&kinds_of(&VARS));
         world
             .volumes
-            .insert(journal(StateKind::Vars), "precious".into());
+            .insert(journal(StateKind::Vars), orig(StateKind::Vars));
         revert(&mut world, "a", "s1", &VARS).unwrap();
         assert!(
             !world
@@ -1012,7 +1392,7 @@ mod tests {
         let at_disk = world.at_disk.as_ref().unwrap();
         assert_eq!(
             at_disk.get(&journal(StateKind::Vars)),
-            Some(&"precious".to_string())
+            Some(&orig(StateKind::Vars))
         );
         complete(&world, &kinds_of(&VARS));
     }

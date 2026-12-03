@@ -25,16 +25,27 @@ Notable changes for people who run the server and for the agents that use it, ne
   only, and the reply says which state was not restored. A revert that was cut short leaves the journal: the next
   `snapshot_revert` to the same snapshot completes it, and `snapshot_revert` with the new argument `abandon: true`
   copies the journal back and deletes it, also once the snapshot is deleted. `describe_vm` shows `unfinished_reverts`,
-  and `snapshot_list` names the journal.
+  and `snapshot_list` names the journal. Before a repeated `snapshot_revert` goes on, it compares each journal with the
+  state file it protects and refuses a journal that matches neither the file nor the snapshot's copy. `abandon` names
+  each state that had no journal. A revert of a VM with no variables and no TPM state needs no readable pool.
 
 ### Changed
 
 - While a journal of an unfinished revert exists, every call that changes the VM refuses and names the snapshot,
-  except `delete_vm`, `reset_vm` and the expiry sweep, which delete the journal with the VM. Calls that only read
-  proceed. The refused calls are `start_vm`, `stop_vm`, `configure_vm`, `set_display`, `set_cdrom`, `attach_disk`,
-  `detach_disk`, `attach_nic`, `detach_nic`, `snapshot_create`, `snapshot_delete`, `template_create` of the VM, and a
-  revert to another snapshot. A journal exists only after a revert of a shut-off snapshot with saved state, which
-  needs the saved state that this release adds, so no VM of an earlier release is refused.
+  except `delete_vm`, `reset_vm`, `stop_vm` and the expiry sweep. `delete_vm`, `reset_vm` and the sweep delete the
+  journal with the VM, so that a journal never keeps a VM alive. `stop_vm` stays allowed on purpose: it writes no
+  state, and the revert, the abandon and `delete_vm` all tell the caller to stop a running VM first, so a VM started
+  outside the server while a journal exists must remain stoppable. Calls that only read proceed. The refused calls are
+  `start_vm`, `configure_vm`, `set_display`, `set_cdrom`, `attach_disk`, `detach_disk`, `attach_nic`, `detach_nic`,
+  `snapshot_create`, `snapshot_delete`, `template_create` of the VM, and a revert to another snapshot. A journal exists
+  only after a revert of a shut-off snapshot with saved state, which needs the saved state that this release adds, so
+  no VM of an earlier release is refused.
+- `reset_vm` deletes the variables and TPM state saved with the snapshots it removes, and any journal, by their derived
+  names, after the new disks are in place and before the start, and the reply names what it could not delete. Before,
+  it deleted nothing, so a journal would have refused the start that follows a reset.
+- `create_vm`, also with `disk_image`, and `create_vm_from_template` refuse a name for which the pool still holds
+  a snapshot copy or a journal of an earlier VM of that name, and name the volumes. `snapshot_create` refuses a copy
+  under its own name also when the VM has no state file in the pool.
 - `snapshot_revert` of a running VM to a shut-off snapshot that has saved variables or TPM state is refused, with the
   advice to run `stop_vm` first, because libvirt stops the VM inside the revert and the server cannot copy the files at
   that point. A snapshot without saved state still reverts a running VM. Only a snapshot made by this release has saved

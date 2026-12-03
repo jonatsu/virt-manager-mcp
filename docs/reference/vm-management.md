@@ -481,10 +481,11 @@ expiry as cause `expiry`, and an expiry by `virtmanager-mcp sweep` as `outside`.
 > of a hibernated VM.
 
 `reset_vm` returns a VM made from a template to the template's state: new disks, no snapshots, and the same name, MAC
-address, hardware and expiry. A VM made by `create_vm` cannot be reset. `reset_vm` needs `manage.delete` as well as
-`manage.create`, because a reset destroys disk state. A VM whose owner element names a capture, which a VM made from a
-captured or imported template has, is not reset when its template now has another capture ID or none: the template was
-replaced, so delete the VM and make a new one.
+address, hardware and expiry. It also deletes the variables and TPM state saved with the removed snapshots and any
+journal of an unfinished revert, and the reply names what it could not delete. A VM made by `create_vm` cannot be
+reset. `reset_vm` needs `manage.delete` as well as `manage.create`, because a reset destroys disk state. A VM whose
+owner element names a capture, which a VM made from a captured or imported template has, is not reset when its
+template now has another capture ID or none: the template was replaced, so delete the VM and make a new one.
 
 ## Change a VM
 
@@ -537,8 +538,12 @@ exist; with no copies it reports the snapshot as not found. `delete_vm` and the 
 snapshot of the VM, and every other copy that the pool holds for it, including copies whose snapshot is gone. The sweep
 keeps a VM whose copies it could not delete, and retries it. Each copy is found by the name the server builds from the
 VM and snapshot names, never by a name prefix, so another VM's volumes and a template's stay. `snapshot_create` refuses
-a VM named `tpl`, because `tpl@<name>.vars` is the variables of a template named `<name>`. `reset_vm` leaves the copies
-in place.
+a VM named `tpl`, because `tpl@<name>.vars` is the variables of a template named `<name>`. `reset_vm` removes every
+snapshot of the VM, so it deletes the copies of those snapshots and any journal by the same derived names, after it has
+put the new disks into the definition and before the start, and the reply names anything it could not delete. A create
+that finds such a copy or journal in the pool, left by an earlier VM of the same name, is refused and names the volumes,
+because a revert would write the old copy into the new VM. A snapshot that finds a copy under its own name is refused
+the same way, whether or not the VM has its state file in the pool.
 
 `snapshot_list` shows the kinds of state each snapshot has in `saved_state` (`variables`, `tpm`), and a second block
 names copies that belong to no snapshot or to a revert that was cut short. `describe_vm` shows
@@ -563,17 +568,31 @@ the old tail, so the file is deleted and cloned again), reverts the disk, and de
 or a copy fails, the journal is copied back and deleted, and the error says so.
 
 A revert that was cut short, such as by a killed server, leaves the journal. While it exists, every call that changes
-the VM except `delete_vm`, `reset_vm` and the expiry sweep is refused, and the error names the snapshot. Calls that
-only read, such as `describe_vm` and `snapshot_list`, show the journal and are not refused. Two calls end it:
+the VM except `delete_vm`, `reset_vm`, `stop_vm` and the expiry sweep is refused, and the error names the snapshot.
+`stop_vm` writes no state, and the revert, the abandon and `delete_vm` all ask for a stopped VM, so a VM that runs while
+a journal exists, started outside the server, must stay stoppable. Calls that only read, such as `describe_vm` and
+`snapshot_list`, show the journal and are not refused. Two calls end it:
 
-- `snapshot_revert` to the same snapshot completes the revert from where it stopped.
+- `snapshot_revert` to the same snapshot completes the revert from where it stopped. Before it goes on, it compares
+  each journal with the state file it protects: the file must equal its journal (not replaced yet) or the snapshot's
+  copy (replaced already). A journal that matches neither, such as one that failed its read-back and could not be
+  deleted, or a clone that was cut off, is refused and named, and nothing changes.
 - `snapshot_revert` with `abandon: true` copies the journal's content back into the state files and deletes the journal.
   It needs no snapshot, so it works once the snapshot is deleted, and it leaves the disk as it is: libvirt cannot undo a
-  disk revert that has happened. It needs the VM shut off.
+  disk revert that has happened. It needs the VM shut off. When a state has no journal, because the revert had deleted
+  it already, the reply names that state and says what it holds. A journal that is not whole must not be rolled back
+  with `abandon`: `delete_vm` deletes it.
+
+The copy back of a rollback writes every state file first and deletes the journals after, in the reverse order of
+their writing, so that a stop in the middle leaves the journals of the first states, as a stop in the middle of the
+writing does. A rollback that cannot finish lists each state file that is missing or holds the snapshot's content, and
+the journals that stay.
 
 A journal of one snapshot refuses a revert to another. `delete_vm`, `reset_vm` and the expiry sweep delete the journal
 with the VM's other volumes, so a journal never keeps a VM alive. A journal is a volume in `disk_pool`, and the server
-finds it by the name it derives from the VM and snapshot names, never by a prefix.
+finds it by the name it derives from the VM and snapshot names, never by a prefix. A VM with no variables and no TPM
+state reverts without the pool when the pool cannot be read; every other call that the journal check covers refuses on
+a pool it cannot read, because a journal in it could not be ruled out.
 
 > [!CAUTION]
 > `snapshot_revert` discards the changes made since the snapshot.

@@ -326,19 +326,21 @@ fn prepare(
                 verb(kind)
             )),
             Source::Pool => {
-                if !store.exists(&source)? {
-                    plan.unsaved.push(format!(
-                        "no {noun} {} saved, because the VM has no {source} volume in the disk pool",
-                        verb(kind)
-                    ));
-                    continue;
-                }
+                // A copy under the snapshot's name refuses first, whether or not the state file is there: a revert to
+                // this snapshot would write an earlier VM's copy into the VM.
                 let target = copy_name(vm, snapshot, kind);
                 if store.exists(&target)? {
                     bail!(
                         "volume '{target}' already exists in the disk pool, left by an earlier snapshot '{snapshot}' \
                          of '{vm}'; snapshot_delete with the name '{snapshot}' removes it. Nothing was created"
                     );
+                }
+                if !store.exists(&source)? {
+                    plan.unsaved.push(format!(
+                        "no {noun} {} saved, because the VM has no {source} volume in the disk pool",
+                        verb(kind)
+                    ));
+                    continue;
                 }
                 plan.kinds.push(kind);
             }
@@ -923,6 +925,27 @@ mod tests {
         assert_eq!(store.names_now(), ["a.tpm", "a.vars", "a@s1.tpm"]);
         assert_eq!(store.volumes["a@s1.tpm"], "content of a@s1.tpm");
         assert!(!store.calls.iter().any(|c| c.starts_with("copy")));
+    }
+
+    #[test]
+    fn a_leftover_copy_refuses_before_a_snapshot_is_made_even_when_the_vms_own_file_is_missing() {
+        // A copy of an earlier VM of the name, for a VM that has no `a.vars` or `a.tpm` in the pool: a revert to the
+        // new snapshot of that name would write the old copy into the VM, so the snapshot is refused all the same.
+        for (leftover, definition) in [
+            ("a@s1.vars", &VARS),
+            ("a@s1.tpm", &TPM_ONLY),
+            ("a@s1.tpm", &BOTH),
+        ] {
+            let mut store = Fake::with(&[leftover]);
+            let (snaps, result) = make(&mut store, "a", "s1", definition);
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.contains(leftover) && err.contains("snapshot_delete"),
+                "{err}"
+            );
+            assert!(!snaps.taken && !snaps.removed);
+            assert_eq!(store.names_now(), [leftover]);
+        }
     }
 
     #[test]
