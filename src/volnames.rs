@@ -9,7 +9,6 @@ pub const RESERVED_VM_NAME: &str = "tpl";
 
 /// What a state volume holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 pub enum StateKind {
     /// UEFI variables, `.vars`.
     Vars,
@@ -19,7 +18,6 @@ pub enum StateKind {
 
 /// Which copy of a VM's state a volume is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 pub enum CopyRole {
     /// The state saved with a snapshot.
     Snapshot,
@@ -29,7 +27,6 @@ pub enum CopyRole {
 
 /// A snapshot copy or revert journal, read back from its volume name by `copy_of`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 pub struct StateCopy {
     pub snapshot: String,
     pub kind: StateKind,
@@ -37,7 +34,6 @@ pub struct StateCopy {
 }
 
 /// The name of a VM's snapshot copy or revert journal of `kind`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 fn copy_name(vm: &str, snapshot: &str, kind: StateKind, role: CopyRole) -> String {
     let ext = match kind {
         StateKind::Vars => "vars",
@@ -60,13 +56,11 @@ pub fn tpm_name(vm: &str) -> String {
 }
 
 /// `<vm>@<snapshot>.vars`, the variables saved with a snapshot.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 pub fn snapshot_vars_name(vm: &str, snapshot: &str) -> String {
     copy_name(vm, snapshot, StateKind::Vars, CopyRole::Snapshot)
 }
 
 /// `<vm>@<snapshot>.tpm`, the TPM state saved with a snapshot.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 pub fn snapshot_tpm_name(vm: &str, snapshot: &str) -> String {
     copy_name(vm, snapshot, StateKind::Tpm, CopyRole::Snapshot)
 }
@@ -106,7 +100,6 @@ pub fn template_meta_name(template: &str) -> String {
 /// Reads `volume` as a snapshot copy or revert journal of `vm`, or `None` when it is neither. A match rebuilds the
 /// name from the parsed snapshot, kind and role and compares it with `volume`, so a prefix of `<vm>@` alone never
 /// matches.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: unit 22"))]
 pub fn copy_of(vm: &str, volume: &str) -> Option<StateCopy> {
     let rest = volume.strip_prefix(vm)?;
     // A snapshot name holds no `@`, so the journal prefix cannot also open a snapshot copy.

@@ -37,7 +37,10 @@ use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
 
+use snapshot_state::{PoolVolumes, StateVolumes};
+
 pub(crate) mod import;
+mod snapshot_state;
 mod template_capture;
 mod template_delete;
 
@@ -1997,6 +2000,15 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
         let pool = disk_pool(conn, m)?;
         // libvirt deletes the TPM state and UEFI variables its definition names, so files outside the pool are kept.
         let kept = KeptOutside::of(&xml, pool_dir(&pool)?.as_deref())?;
+        // The saved state of the snapshots goes before the disks, so that a failure keeps the VM with its boot disk.
+        let saved_state = delete_saved_state(hv, conn, &name, &snapshot_names(dom)?)?;
+        if saved_state.incomplete() {
+            bail!(
+                "could not finish deleting the saved state of the snapshots of '{name}'{}; VM '{name}' is kept so \
+                 the next sweep retries it",
+                saved_state.note()
+            );
+        }
         let outcomes = delete_disks_boot_last(&disks, |d| {
             match pool_volume(conn, &pool, &m.disk_pool, d) {
                 Some(vol) => match vol.delete(0) {
@@ -2007,7 +2019,8 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
             }
         });
         // A volume left behind keeps the domain, so the next sweep finds the VM again and retries it.
-        let msg = expiry_report(&name, uuid, &outcomes, &kept)?;
+        let mut msg = expiry_report(&name, uuid, &outcomes, &kept)?;
+        msg.push_str(&saved_state.note());
         match dom.undefine_flags(kept.undefine_flags()) {
             Ok(_) => Ok(Some(msg)),
             Err(e) if gone(&e) => Ok(None),
@@ -2129,6 +2142,9 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
             None => None,
         };
         let outside = KeptOutside::of(&xml, dir.as_deref())?;
+        // The snapshots go with the definition, so their names are read first: each one's saved state is deleted by
+        // its derived name.
+        let snapshots = snapshot_names(dom)?;
         dom.undefine_flags(outside.undefine_flags())
             .map_err(|e| anyhow!("cannot undefine '{name}': {}", e.message()))?;
 
@@ -2138,6 +2154,14 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
             match vol.delete(0) {
                 Ok(()) => msg.push_str(&format!("; deleted disk {path}")),
                 Err(e) => msg.push_str(&format!("; could not delete disk {path}: {}", e.message())),
+            }
+        }
+        if pool.is_some() {
+            match delete_saved_state(hv, conn, name, &snapshots) {
+                Ok(removal) => msg.push_str(&removal.note()),
+                Err(e) => msg.push_str(&format!(
+                    "; could not reach the disk pool to delete the saved state of the VM's snapshots: {e:#}"
+                )),
             }
         }
         if !kept.is_empty() {
@@ -2209,6 +2233,12 @@ pub fn describe(hv: &Hypervisor, name: &str) -> Result<Value> {
             })
             .collect())
     })?;
+    // The variables and TPM state saved with snapshots, and any journal, as the pool lists them. A VM with none, and a
+    // pool that cannot be read, show empty lists.
+    let snapshots = snapshot_names(&dom).unwrap_or_default();
+    let state = pool_names(hv)
+        .map(|volumes| snapshot_state::listing(name, &snapshots, &volumes))
+        .unwrap_or_default();
     // The port exists only while the VM runs, and only the live definition has it.
     let vnc = if dom.is_active()? {
         graphics::vnc_endpoint(&dom.get_xml_desc(0)?)
@@ -2227,6 +2257,8 @@ pub fn describe(hv: &Hypervisor, name: &str) -> Result<Value> {
         "secure_boot": secure_boot,
         "secure_boot_mode": secure_boot_mode,
         "tpm": has("tpm"),
+        "snapshots_with_saved_state": state.saved.keys().collect::<Vec<_>>(),
+        "saved_state_volumes": state.volumes,
         "hibernate": suspends_to_disk(root),
         "displays": graphics::displays(&xml)?,
         "vnc": vnc,
@@ -2559,47 +2591,183 @@ pub fn snapshot_create(
     description: Option<&str>,
 ) -> Result<String> {
     check_name(snapshot, "snapshot name")?;
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    snapshot_state::check_vm(name)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     let xml = format!(
         "<domainsnapshot><name>{}</name><description>{}</description></domainsnapshot>",
         esc(snapshot),
         esc(description.unwrap_or_default())
     );
-    DomainSnapshot::create_xml(dom, &xml, 0).map_err(|e| {
-        let mut msg = format!("cannot create snapshot '{snapshot}': {}", e.message());
-        if e.message().contains("pflash") {
-            msg.push_str(
-                " (a running UEFI VM cannot be snapshotted here; shut it down with stop_vm first)",
-            );
-        }
-        anyhow!(msg)
-    })?;
-    Ok(format!(
+    let mut calls = LibvirtSnapshot {
+        dom,
+        snapshot,
+        xml,
+        taken: None,
+    };
+    // A shut-off VM's variables and TPM state are copied into the pool with the snapshot. A running VM's are not, and
+    // without a configured pool there is nowhere to put them.
+    let copies = !dom.is_active()? && !hv.config.manage.disk_pool.is_empty();
+    let saved = if copies {
+        let uefi = {
+            let xml = inactive_xml(dom)?;
+            let doc = roxmltree::Document::parse(&xml)?;
+            child(doc.root_element(), "os").is_some_and(has_variables_file)
+        };
+        hv.with_conn(|conn| {
+            let mut pool = PoolVolumes::open(hv, conn)?;
+            snapshot_state::create(&mut calls, &mut pool, name, snapshot, uefi)
+        })?
+    } else {
+        snapshot_state::create_running(&mut calls, name)?
+    };
+    let mut msg = format!(
         "created snapshot '{snapshot}' of '{name}' ({})",
         hypervisor::state_name(dom)
-    ))
+    );
+    if saved.vars {
+        msg.push_str(&format!(
+            "; saved its variables as {}",
+            volnames::snapshot_vars_name(name, snapshot)
+        ));
+    }
+    if saved.tpm {
+        msg.push_str(&format!(
+            "; saved its TPM state as {}",
+            volnames::snapshot_tpm_name(name, snapshot)
+        ));
+    }
+    if saved.no_variables {
+        msg.push_str(&format!(
+            "; no variables were saved, because the VM has no {} volume in the disk pool, so a revert to this \
+             snapshot restores the disk only",
+            volnames::vars_name(name)
+        ));
+    }
+    Ok(msg)
 }
 
-pub fn snapshot_list(hv: &Hypervisor, name: &str) -> Result<Vec<Value>> {
+/// The names of the snapshots of `dom`.
+///
+/// # Errors
+///
+/// Fails when libvirt cannot list them.
+fn snapshot_names(dom: &Domain) -> Result<Vec<String>> {
+    let snapshots = dom
+        .list_all_snapshots(0)
+        .map_err(|e| anyhow!("cannot list the snapshots: {}", e.message()))?;
+    Ok(snapshots.iter().filter_map(|s| s.get_name().ok()).collect())
+}
+
+/// Deletes the saved variables and TPM state of every snapshot of `vm`, and every other copy and journal of it, from
+/// `disk_pool`: those of `snapshots` by derived name, and those that `copy_of` reads from the pool's listing.
+///
+/// # Errors
+///
+/// Fails when the pool cannot be opened.
+fn delete_saved_state(
+    hv: &Hypervisor,
+    conn: &Connect,
+    vm: &str,
+    snapshots: &[String],
+) -> Result<snapshot_state::Removal> {
+    let mut pool = PoolVolumes::open(hv, conn)?;
+    Ok(snapshot_state::delete_all(&mut pool, vm, snapshots))
+}
+
+/// The libvirt snapshot that `snapshot_create` makes, and deletes again when a copy of the state fails.
+struct LibvirtSnapshot<'a> {
+    dom: &'a Domain,
+    snapshot: &'a str,
+    xml: String,
+    taken: Option<DomainSnapshot>,
+}
+
+impl snapshot_state::SnapshotCalls for LibvirtSnapshot<'_> {
+    fn take(&mut self) -> Result<()> {
+        let snapshot = self.snapshot;
+        let taken = DomainSnapshot::create_xml(self.dom, &self.xml, 0).map_err(|e| {
+            let mut msg = format!("cannot create snapshot '{snapshot}': {}", e.message());
+            if e.message().contains("pflash") {
+                msg.push_str(
+                    " (a running UEFI VM cannot be snapshotted here; shut it down with stop_vm first)",
+                );
+            }
+            anyhow!(msg)
+        })?;
+        self.taken = Some(taken);
+        Ok(())
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        let taken = self.taken.take().context("the snapshot was not taken")?;
+        taken.delete(0).map_err(|e| anyhow!("{}", e.message()))
+    }
+}
+
+/// The snapshots of a VM, and what the pool holds of their saved state.
+pub struct SnapshotListing {
+    pub snapshots: Vec<Value>,
+    /// Copies of no snapshot that exists, and journals, named for the reply to tell. Empty when there are none.
+    pub leftovers: Vec<String>,
+}
+
+/// The names of every volume in `disk_pool`, or `None` when the pool is not set or cannot be read. A listing that
+/// serves a read-only call fails quietly: the call shows what it can.
+fn pool_names(hv: &Hypervisor) -> Option<Vec<String>> {
+    if hv.config.manage.disk_pool.is_empty() {
+        return None;
+    }
+    hv.with_conn(|conn| PoolVolumes::open(hv, conn)?.names())
+        .map_err(|e| tracing::warn!("cannot list the disk pool: {e:#}"))
+        .ok()
+}
+
+pub fn snapshot_list(hv: &Hypervisor, name: &str) -> Result<SnapshotListing> {
     let dom = hv.manage_domain(name)?;
     let mut out = Vec::new();
-    for snap in dom.list_all_snapshots(0)? {
+    let snapshots = dom.list_all_snapshots(0)?;
+    let mut names = Vec::new();
+    for snap in &snapshots {
+        names.extend(snap.get_name().ok());
+    }
+    let state = pool_names(hv).map(|volumes| snapshot_state::listing(name, &names, &volumes));
+    for snap in snapshots {
         let xml = snap.get_xml_desc(0)?;
         let doc = roxmltree::Document::parse(&xml)?;
         let root = doc.root_element();
         let text = |tag: &str| child(root, tag).and_then(|n| n.text()).map(str::to_string);
-        out.push(json!({
+        let mut entry = json!({
             "name": text("name"),
             "description": text("description"),
             "vm_state": text("state"),
             "created": text("creationTime").and_then(|t| t.parse::<i64>().ok()),
             "parent": child(root, "parent").and_then(|p| child(p, "name")).and_then(|n| n.text()),
             "current": snap.is_current(0).unwrap_or(false),
-        }));
+        });
+        // What the pool holds for this snapshot, when the pool could be read.
+        if let Some(state) = &state {
+            let kinds = text("name")
+                .and_then(|n| state.saved.get(&n))
+                .map(|kinds| kinds.iter().map(|k| state_kind_label(*k)).collect())
+                .unwrap_or_else(Vec::<&str>::new);
+            entry["saved_state"] = json!(kinds);
+        }
+        out.push(entry);
     }
     out.sort_by_key(|v| v["created"].as_i64());
-    Ok(out)
+    Ok(SnapshotListing {
+        snapshots: out,
+        leftovers: state.map(|s| s.leftovers).unwrap_or_default(),
+    })
+}
+
+/// What a kind of saved state is called in the listings.
+fn state_kind_label(kind: volnames::StateKind) -> &'static str {
+    match kind {
+        volnames::StateKind::Vars => "variables",
+        volnames::StateKind::Tpm => "tpm",
+    }
 }
 
 /// A snapshot to revert to, and whether the VM was running when it was taken, so the revert starts the VM.
@@ -2697,12 +2865,27 @@ pub fn snapshot_revert(target: &RevertTarget, snapshot: &str) -> Result<()> {
 }
 
 pub fn snapshot_delete(hv: &Hypervisor, name: &str, snapshot: &str) -> Result<String> {
-    let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
+    let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let snap = DomainSnapshot::lookup_by_name(&changing.dom, snapshot, 0)
         .map_err(|e| anyhow!("snapshot '{snapshot}' not found: {}", e.message()))?;
     snap.delete(0)
         .map_err(|e| anyhow!("cannot delete snapshot '{snapshot}': {}", e.message()))?;
-    Ok(format!("deleted snapshot '{snapshot}' of '{name}'"))
+    let mut msg = format!("deleted snapshot '{snapshot}' of '{name}'");
+    // The saved state goes after the snapshot, so that a failure leaves copies that `delete_vm` still finds, never a
+    // snapshot whose state is gone.
+    if !hv.config.manage.disk_pool.is_empty() {
+        let removal = hv.with_conn(|conn| {
+            let mut pool = PoolVolumes::open(hv, conn)?;
+            Ok(snapshot_state::delete_snapshot(&mut pool, name, snapshot))
+        });
+        match removal {
+            Ok(removal) => msg.push_str(&removal.note()),
+            Err(e) => msg.push_str(&format!(
+                "; could not reach the disk pool to delete the saved state of the snapshot: {e:#}"
+            )),
+        }
+    }
+    Ok(msg)
 }
 
 #[derive(Serialize)]

@@ -509,6 +509,34 @@ Snapshots are libvirt's internal qcow2 snapshots. A running VM's snapshot includ
 libvirt refuses to snapshot a running UEFI VM on hosts whose OVMF firmware has no qcow2 NVRAM variant, such as Arch and
 Ubuntu. Shut the VM down first. BIOS VMs work either way.
 
+### Variables and TPM state
+
+libvirt's snapshot covers the disk and, for a running VM, its memory. It does not cover the UEFI variables or the TPM
+state, which are files. A snapshot of a shut-off VM therefore also copies them into `disk_pool`, in the same call:
+
+| Volume | Holds |
+| -- | -- |
+| `<vm>@<snapshot>.vars` | The variables from `<vm>.vars`, for a UEFI VM that has that volume. |
+| `<vm>@<snapshot>.tpm` | The TPM state from `<vm>.tpm`, for a VM that has that volume. |
+
+The copies keep the owner of the original, which a TPM state file needs. The reply names each copy it made. A UEFI VM
+without `<vm>.vars` in the pool, such as one made before the server kept variables there, is snapshotted as before, and
+the reply says that no variables were saved. A running VM's snapshot copies nothing, and the server has no pool to copy
+into when `manage.disk_pool` is not set. The server rescans the pool first, so that the variables file libvirt makes at
+the VM's first start is found. While a template import or capture is copying, libvirt refuses the rescan, the snapshot
+fails, and its call tells so; run it again once the copy ends.
+
+A failed copy deletes the libvirt snapshot and every copy made for it. `snapshot_delete` deletes the snapshot's copies.
+`delete_vm` and the expiry sweep delete the copies of every snapshot of the VM, and every other copy that the pool holds
+for it, including copies whose snapshot is gone. Each copy is found by the name the server builds from the VM and
+snapshot names, never by a name prefix, so another VM's volumes and a template's stay. `snapshot_create` refuses a VM
+named `tpl`, because `tpl@<name>.vars` is the variables of a template named `<name>`. `reset_vm` leaves the
+copies in place.
+
+`snapshot_list` shows the kinds of state each snapshot has in `saved_state` (`variables`, `tpm`), and a second block
+names copies that belong to no snapshot. `describe_vm` shows `snapshots_with_saved_state` and `saved_state_volumes`. A
+revert restores the disk only, and leaves the VM's variables and TPM state as they are.
+
 > [!CAUTION]
 > `snapshot_revert` discards the changes made since the snapshot.
 
@@ -517,11 +545,11 @@ Ubuntu. Shut the VM down first. BIOS VMs work either way.
 > [!CAUTION]
 > `delete_vm` cannot be undone. It also discards the saved state of a hibernated VM.
 
-`delete_vm` needs the VM to be shut off. It removes the VM with its snapshots, firmware variables and TPM state, and
-deletes the VM's disks that are volumes in `disk_pool`. It never deletes disks elsewhere or ISOs. It also keeps a
-UEFI variables file or TPM state that the VM's definition keeps outside `disk_pool`, such as the variables of a VM
-virt-manager made in libvirt's own directory, and the reply names each kept file. Expiry keeps them the same way.
-The same applies to VMs in `manage_vms`.
+`delete_vm` needs the VM to be shut off. It removes the VM with its snapshots, firmware variables and TPM state, deletes
+the variables and TPM state saved with its snapshots, and deletes the VM's disks that are volumes in `disk_pool`. It
+never deletes disks elsewhere or ISOs. It also keeps a UEFI variables file or TPM state that the VM's definition keeps
+outside `disk_pool`, such as the variables of a VM virt-manager made in libvirt's own directory, and the reply names
+each kept file. Expiry keeps them the same way. The same applies to VMs in `manage_vms`.
 
 ## Limits
 

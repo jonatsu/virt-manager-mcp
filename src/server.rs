@@ -2371,7 +2371,8 @@ impl VirtServer {
             idempotent_hint = true
         ),
         description = "Delete a shut-off VM with managed: true in list_vms, including its snapshots. Its disks, NVRAM and \
-        TPM state in the server's disk pool are deleted. Disks, NVRAM and TPM state outside the pool are left in place \
+        TPM state in the server's disk pool, and the variables and TPM state saved with its snapshots, are deleted. \
+        Disks, NVRAM and TPM state outside the pool are left in place \
         and named in the reply, and ISOs are left in place. Cannot be undone."
     )]
     async fn delete_vm(
@@ -2575,7 +2576,8 @@ impl VirtServer {
             idempotent_hint = false
         ),
         description = "Create a snapshot of a managed VM. For a running VM it includes the memory state, so \
-        reverting resumes exactly where it was."
+        reverting resumes exactly where it was. A shut-off VM's UEFI variables and TPM state are copied to the disk \
+        pool with it, as <vm>@<snapshot>.vars and <vm>@<snapshot>.tpm."
     )]
     async fn snapshot_create(
         &self,
@@ -2594,14 +2596,26 @@ impl VirtServer {
             destructive_hint = false,
             idempotent_hint = true
         ),
-        description = "List the snapshots of a managed VM, oldest first."
+        description = "List the snapshots of a managed VM, oldest first, with the kinds of saved state each has in \
+        the disk pool (saved_state: variables, tpm). A second block names saved state that belongs to no snapshot."
     )]
     async fn snapshot_list(
         &self,
         Parameters(p): Parameters<VmParam>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.blocking(move |s| Ok(vec![json_block(&manage::snapshot_list(&s.hv, &p.vm)?)?]))
-            .await
+        self.blocking(move |s| {
+            let listing = manage::snapshot_list(&s.hv, &p.vm)?;
+            let mut blocks = vec![json_block(&listing.snapshots)?];
+            if !listing.leftovers.is_empty() {
+                blocks.push(ContentBlock::text(format!(
+                    "Saved state in the disk pool that belongs to no snapshot, or to a revert that was cut short: {}. \
+                     delete_vm deletes it with the VM.",
+                    listing.leftovers.join(", ")
+                )));
+            }
+            Ok(blocks)
+        })
+        .await
     }
 
     #[tool(
@@ -2628,7 +2642,8 @@ impl VirtServer {
             destructive_hint = true,
             idempotent_hint = true
         ),
-        description = "Delete a snapshot of a managed VM. The VM itself is not changed."
+        description = "Delete a snapshot of a managed VM, with the variables and TPM state saved for it in the disk \
+        pool. The VM itself is not changed."
     )]
     async fn snapshot_delete(
         &self,

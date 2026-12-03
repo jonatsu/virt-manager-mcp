@@ -123,7 +123,7 @@ tables.
 | `template_delete` | Deletes an agent-made template, finished or not: its disk, its firmware variables and its record. It refuses while any volume backs onto the disk, while the template's import or capture still runs, and for a config template. | Nothing | `manage.agent_templates` and `manage.delete` | No |
 | `create_vm_from_template` | Creates a disposable VM from a template, optionally with a lifetime. It takes the template's memory, vCPUs, TPM and hibernation unless the call overrides them, and may choose firmware and Secure Boot, which a template captured from a VM refuses. It takes an optional `capture_id`, the ID that `list_templates` shows, and refuses a template that has another ID now. | A template | `manage.create`, and a template or `manage.agent_templates` | No |
 | `reset_vm` | Returns a VM made from a template to the template's state. | A template | `manage.create`, `manage.delete`, and a template or `manage.agent_templates` | No |
-| `delete_vm` | Deletes a shut-off VM and its disks in `disk_pool`. | Nothing | `manage.delete` | No |
+| `delete_vm` | Deletes a shut-off VM, its disks in `disk_pool` and the state saved with its snapshots. | Nothing | `manage.delete` | No |
 | `describe_vm` | Shows a VM's configuration. | Nothing | Any `manage` operation | No |
 | `list_isos` | Lists the ISO files that `create_vm` and `set_cdrom` may use. | `iso_dirs` | `manage.create` or `manage.reconfigure`, and `iso_dirs` | No |
 | `configure_vm` | Changes a VM's vCPUs and memory in its persistent configuration. | Nothing | `manage.reconfigure` | No |
@@ -133,10 +133,10 @@ tables.
 | `set_display` | Changes a shut-off VM's display to SPICE, VNC or both. | Nothing | `manage.reconfigure` | No |
 | `attach_nic` | Adds a network interface on an allowed network. | Nothing | `manage.reconfigure` | No |
 | `detach_nic` | Removes a network interface by its MAC address. | Nothing | `manage.reconfigure` | No |
-| `snapshot_create` | Creates a snapshot. | Nothing | `manage.snapshots` | No |
-| `snapshot_list` | Lists a VM's snapshots, oldest first. | Nothing | `manage.snapshots` | No |
+| `snapshot_create` | Creates a snapshot, and saves a shut-off VM's variables and TPM state with it. | Nothing | `manage.snapshots` | No |
+| `snapshot_list` | Lists a VM's snapshots, oldest first, with the state saved for each. | Nothing | `manage.snapshots` | No |
 | `snapshot_revert` | Reverts a VM to a snapshot. | Nothing | `manage.snapshots` | No |
-| `snapshot_delete` | Deletes a snapshot. | Nothing | `manage.snapshots` | No |
+| `snapshot_delete` | Deletes a snapshot and the state saved with it. | Nothing | `manage.snapshots` | No |
 
 ## Details of single tools
 
