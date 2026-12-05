@@ -17,14 +17,11 @@
     "tool": "exec",
     "args": {
       "vm": "t-rvs",
-      "command": "printf '\\007\\000\\000\\000template-marker' > /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && sync && echo mark-written && dd if=/dev/urandom of=/root/random.bin bs=1M count=1024 status=none && sync && echo data-written",
+      "command": "printf '\\007\\000\\000\\000template-marker' > /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && sync && echo mark-written",
       "timeout_secs": 300
     },
     "expect": {
-      "contains": [
-        "mark-written",
-        "data-written"
-      ]
+      "contains": "mark-written"
     }
   }
 ]

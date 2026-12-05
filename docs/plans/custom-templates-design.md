@@ -145,8 +145,14 @@ flowchart LR
    - a name in use, and a capture that would pass `max_templates`, `max_template_gib` or the free space. The space
      estimate is the boot disk's allocated size, its chain included, a quarter more and 64 MiB for qcow2's tables, at
      most the disk's virtual size with that room, plus 8 MiB for the variables of a UEFI VM. A standalone copy of a
-     chain with a compressed element grows; the quarter covers the 15% seen on the test bed. The capture reserves the
-     estimate while it copies, and abandons a copy that takes more.
+     chain with a compressed element grows, by more than a quarter for a fresh VM from a compressed image (0.74 GiB of
+     chain became 1.2 GiB on the test bed), so the estimate is a guess and no bound. The checks count the estimate, and
+     the capture reserves it while it copies. The copy is abandoned only when it passes the smaller of the disk's
+     largest standalone size (its virtual size, a thirty-second more and 64 MiB) and the room left under
+     `max_template_gib` at check time: the cap less the templates in the pool, the running imports' and captures'
+     reservations, and the variables' share. A copy can take more free space than it reserved, by at most the gap
+     between the estimate and the disk's largest size. Counting the largest size everywhere would refuse large sparse
+     disks that fit, and a bigger margin would still be a guess.
 2. The mark is a `capturing` attribute on the VM's owner element, holding the template name, the capture's ID, its start
    time, and the uid and lock path of the process that holds it. A mark is live while that capture lock is held. A
    process with the same uid and lock path that finds the lock free treats the mark as stale, ignores it, and clears it;

@@ -24,8 +24,8 @@ use super::{
     owner_in_domain_xml, set_mark,
 };
 use crate::capture::{
-    self, CaptureLock, Definition, HostProbe, LockProbe, Mark, Plan, Stamps, disk_bus, gather,
-    volume_mtime,
+    self, CaptureLock, CopyLimit, Definition, HostProbe, LockProbe, Mark, Plan, Stamps, disk_bus,
+    gather, volume_mtime,
 };
 use crate::config::{Config, Firmware, GuestOs, Seed};
 use crate::hypervisor::Hypervisor;
@@ -57,8 +57,9 @@ struct Job {
     source_vars: Option<String>,
     /// The boot disk's capacity in bytes.
     capacity: u64,
-    /// The bytes the boot disk's copy may take at most: its share of the plan's space (`capture::disk_space`).
-    disk_limit: u64,
+    /// The size at which the boot disk's copy is abandoned, from the plan (`capture::disk_limit`). It can be above the
+    /// copy's share of the reserved space.
+    disk_limit: CopyLimit,
     /// The bytes the variables' copy may take at most: its share of the plan's space.
     vars_limit: u64,
     /// The modification times of the two source volumes when the VM was marked.
@@ -220,7 +221,13 @@ fn transfer(
         .copy_disk()
         .and_then(|bytes| capture::check_copy_size("the boot disk's copy", bytes, job.disk_limit))
         .and_then(|()| io.copy_vars())
-        .and_then(|bytes| capture::check_copy_size("the variables' copy", bytes, job.vars_limit))
+        .and_then(|bytes| {
+            capture::check_copy_size(
+                "the variables' copy",
+                bytes,
+                CopyLimit::variables(job.vars_limit),
+            )
+        })
         .and_then(|()| io.confirm());
     if let Err(cause) = staged {
         return Err(abandon(io, config, name, cause));
@@ -553,7 +560,7 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
             .uefi
             .then(|| volnames::vars_name(&gathered.facts.vm)),
         capacity: boot.capacity,
-        disk_limit: plan.disk_space,
+        disk_limit: plan.disk_limit,
         vars_limit: plan.vars_space,
         stamps: gathered.stamps.clone(),
         mark: Mark {
@@ -814,7 +821,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::capture::FirmwareRecord;
+    use crate::capture::{CopyBound, FirmwareRecord};
     use crate::config::SecureBoot;
     use crate::transfer::{Owner, Transfers};
 
@@ -928,6 +935,10 @@ mod tests {
             boot_target: "vda".into(),
             space: (3 << 30) + if uefi { 8 << 20 } else { 0 },
             disk_space: 3 << 30,
+            disk_limit: CopyLimit {
+                bytes: 4 << 30,
+                bound: CopyBound::DiskSize,
+            },
             vars_space: if uefi { 8 << 20 } else { 0 },
             firmware: uefi.then(|| FirmwareRecord {
                 code: "/usr/share/OVMF/OVMF_CODE_4M.ms.fd".into(),
@@ -955,7 +966,7 @@ mod tests {
             source_volume: "t-src.qcow2".into(),
             source_vars: uefi.then(|| "t-src.vars".into()),
             capacity: 8 << 30,
-            disk_limit: plan(uefi).disk_space,
+            disk_limit: plan(uefi).disk_limit,
             vars_limit: if uefi { 8 << 20 } else { 0 },
             stamps: Stamps {
                 disk: Some("1.5".into()),
@@ -1019,9 +1030,9 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_takes_more_than_its_share_of_the_space_is_abandoned_like_a_failed_step() {
+    fn a_copy_that_takes_more_than_its_limit_is_abandoned_like_a_failed_step() {
         let (config, job) = (config(), job(true));
-        let limit = job.disk_limit;
+        let limit = job.disk_limit.bytes;
         // The boot disk's copy at its limit passes, one byte over is abandoned before the variables are copied.
         let mut io = Fake {
             disk_bytes: limit,
@@ -1042,7 +1053,9 @@ mod tests {
             ["copy_disk", "delete_volumes", "delete_record", "clear_mark"]
         );
         assert!(
-            err.contains("the boot disk's copy") && err.contains("more than"),
+            err.contains("the boot disk's copy")
+                && err.contains("more than the 4.00 GiB")
+                && err.contains("copy of this disk can take"),
             "{err}"
         );
         // The variables' copy has no margin: its bytes may not pass the bound the plan counted.
@@ -1064,7 +1077,35 @@ mod tests {
                 "clear_mark"
             ]
         );
-        assert!(err.contains("the variables' copy"), "{err}");
+        assert!(
+            err.contains("the variables' copy") && err.contains("a variables file may hold"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_copy_over_the_room_under_the_template_cap_is_abandoned_naming_the_cap() {
+        let (config, mut job) = (config(), job(false));
+        job.disk_limit = CopyLimit {
+            bytes: 2 << 30,
+            bound: CopyBound::TemplateCap(10),
+        };
+        let mut io = Fake {
+            disk_bytes: (2 << 30) + 1,
+            ..Fake::default()
+        };
+        let err = format!(
+            "{:#}",
+            transfer(&mut io, &config, "t-new", &job).unwrap_err()
+        );
+        assert_eq!(
+            io.calls(),
+            ["copy_disk", "delete_volumes", "delete_record", "clear_mark"]
+        );
+        assert!(
+            err.contains("manage.max_template_gib = 10") && !err.contains("quarter"),
+            "{err}"
+        );
     }
 
     #[test]

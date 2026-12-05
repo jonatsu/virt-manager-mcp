@@ -230,6 +230,11 @@ pub(crate) fn check_template_count(m: &Manage, used: &Usage) -> Result<()> {
     Ok(())
 }
 
+/// `manage.max_template_gib` in bytes.
+pub(crate) fn template_cap(m: &Manage) -> u64 {
+    m.max_template_gib.saturating_mul(GIB)
+}
+
 /// Refuses `send` more bytes when the templates on disk, the imports in flight and `send` pass
 /// `manage.max_template_gib`. `holds` says what the new template holds, as one phrase for the message.
 ///
@@ -247,7 +252,7 @@ pub(crate) fn check_template_space(
     send: u64,
     holds: &str,
 ) -> Result<()> {
-    let cap = m.max_template_gib.saturating_mul(GIB);
+    let cap = template_cap(m);
     if used.bytes.saturating_add(in_flight).saturating_add(send) > cap {
         bail!(
             "the agent-made templates occupy {} GiB, imports that are running have reserved {} GiB, and {holds}, \

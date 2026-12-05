@@ -38,6 +38,14 @@ Notable changes for people who run the server and for the agents that use it, ne
   state file it protects and refuses a journal that matches neither the file nor the snapshot's copy. `abandon` names
   each state that had no journal. A revert of a VM with no variables and no TPM state needs no readable pool.
 
+### Fixed
+
+- `template_create` of a VM made recently from a compressed image, such as a fresh VM from the test bed's
+  `debian13-uefi` template, is no longer abandoned. The boot disk's copy is deleted only when it passes the disk's
+  largest standalone size or the room left under `manage.max_template_gib`, and the error names which. The estimate that
+  the checks count and the capture reserves is unchanged, so a copy can take more free space than it reserved, by at
+  most the gap between the estimate and the disk's largest size.
+
 ### Changed
 
 - While a journal of an unfinished revert exists, every call that changes the VM refuses and names the snapshot,

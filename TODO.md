@@ -89,15 +89,3 @@ entry says what it waits on, it waits on a decision to schedule it.
   first start of a UEFI VM already does through `symlink_metadata` in `vars_listed` (`src/manage.rs`). Done when those
   leftover checks fall back to the file system while the pool is busy, a leftover file still refuses the create, and on
   the test bed a UEFI VM is created while a capture copies.
-- **49: A capture soon after a VM was made from a compressed image is abandoned.** A capture counts the boot disk's
-  copy as the chain's allocation, a quarter more and 64 MiB (`capture::disk_space` in `src/capture.rs`), and abandons a
-  copy that takes more. A compressed backing image grows by far more than a quarter when flattened: a fresh VM from the
-  test bed's `debian13-uefi` template (`tpl-debian13.qcow2`, 0.65 GiB allocated of 3 GiB) holds about 0.74 GiB in its
-  chain, its copy took 1.2 GiB against 0.99 GiB counted, and the capture failed with "the boot disk's copy took more
-  than the capture was checked and reserved for". The capture cases pass only because they first write 1 to 1.5 GiB
-  of random data into the guest. The fix keeps the estimate for the start checks and the reservation, and abandons a
-  copy only when it passes the disk's largest flattened size (`disk_copy_limit`) or the room left under
-  `manage.max_template_gib`. Counting the largest size everywhere was declined because it refuses large sparse disks
-  that would fit, and a bigger margin because it is still a guess. A copy can then take more free space than it
-  reserved, by at most the gap between the estimate and that largest size. Done when this rule is built, and on the
-  test bed a VM made from `debian13-uefi` with no data written is captured. Before release D.

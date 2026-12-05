@@ -1010,9 +1010,9 @@ unit_snapshot_revert_vars() {
 }
 
 # reset-vars-tpm: what reset_vm returns besides the disks. The prepare case makes t-rvs from debian13-uefi, has its guest
-# write the EFI variable ResetMark and 1 GiB of random data, which the capture's size check needs. With the TPM gate
-# passing and the network reachable, the tools case first installs tpm2-tools in t-rvs. The capture case captures it as
-# t-rvcap and deletes it. reset-vars.json makes t-rvc from t-rvcap and t-rvd from debian13-uefi, writes the variable
+# write the EFI variable ResetMark and nothing else, so that the capture copies a fresh VM from the compressed image.
+# With the TPM gate passing and the network reachable, the tools case first installs tpm2-tools in t-rvs. The capture
+# case captures it as t-rvcap and deletes it. reset-vars.json makes t-rvc from t-rvcap and t-rvd from debian13-uefi, writes the variable
 # ResetOwn in each and resets them: ResetOwn is gone, ResetMark stays in t-rvc, and both boot with Secure Boot on. The
 # TPM cases make t-rvt from t-rvcap with a TPM and a persistent object, and this unit reads the endorsement key's hash
 # from the log, then the UUID and the content of t-rvt.tpm. The reset case runs while this unit polls libvirt, which

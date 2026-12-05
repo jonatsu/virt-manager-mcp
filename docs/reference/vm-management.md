@@ -317,9 +317,14 @@ The call refuses, with nothing changed, in these cases:
 - the name is in use, `manage.max_templates` or `manage.max_template_gib` would be passed, counting the space of the
   imports and captures that run, or the copy does not fit the pool's free space for an ordinary user. The estimate is
   the boot disk's allocated size with its backing chain, a quarter more and 64 MiB for qcow2's tables, but no more
-  than the disk's virtual size with that room, and 8 MiB more for a UEFI VM's variables. The quarter is there because
-  a chain with a compressed element, such as a compressed cloud image, takes more space as a standalone copy than it
-  does stored. A copy that takes more than its estimate is deleted, and the error names the bytes it took;
+  than the disk's virtual size with that room, and 8 MiB more for a UEFI VM's variables. The estimate is what the
+  checks count and what the capture reserves while it copies. A chain with a compressed element, such as a compressed
+  cloud image, takes more space as a standalone copy than it does stored, and can grow by more than a quarter, so the
+  copy is not held to the estimate. It is deleted only when it takes more than the disk's virtual size, a thirty-second
+  more and 64 MiB, or more than the room left under `manage.max_template_gib` when the capture started (the cap less the
+  templates in the pool, the imports and captures that were running, and the variables). The error names the limit that
+  was passed. A copy can therefore take more free space than the capture reserved, by at most the gap between the
+  estimate and the disk's largest size;
 - libvirt is older than 10.10.
 
 Under the management lock the call takes the capture lock, one of 64 files `~/.cache/virtmanager-mcp/capture-NN.lock`
@@ -328,8 +333,9 @@ reads and checks the facts after a rescan of the pool, reserves the copy's space
 `capturing` attribute on its owner element, and writes the record in state `building`. The copy then runs in the
 background on its own libvirt connection and holds the lock. It copies the boot disk and the variables, and fails the
 capture when the disk's copy takes more than the disk's virtual size, a thirty-second more and 64 MiB for qcow2's own
-tables, or the variables' copy more than 8 MiB. It also confirms that the VM is still shut off and that the modification
-times of its disk and variables are those it read when it marked the VM. Only then does the record say `ready`. The mark
+tables, or more than the room left under `manage.max_template_gib`, or when the variables' copy takes more than 8 MiB.
+It also confirms that the VM is still shut off and that the modification times of its disk and variables are those it
+read when it marked the VM. Only then does the record say `ready`. The mark
 goes, and the lock is let go. The call waits up to `limits.max_wait_secs` and replies with the template, or with a
 transfer ID that `wait_for`'s `transfer_done` reports; the ID is also the template's ID in `list_templates`. A capture
 takes one of `limits.max_transfers`, and a call that finds none free undoes the mark and the record before it refuses.

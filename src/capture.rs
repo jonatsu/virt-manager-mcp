@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::config::Config;
+use crate::config::{Config, Manage};
 use crate::image;
 use crate::manage::Owner;
 use crate::manage::import::{
     PoolFacts, check_name_free, check_pool_free, check_template_count, check_template_name,
-    check_template_space, check_virtual_size, usage_of,
+    check_template_space, check_virtual_size, template_cap, usage_of,
 };
 use crate::tpm;
 
@@ -341,14 +341,15 @@ pub fn disk_copy_limit(allocated: u64, capacity: u64) -> u64 {
 /// The share of the boot disk's copy is the chain's allocation and this fraction of it more.
 const COPY_MARGIN_DIVISOR: u64 = 4;
 
-/// The bytes a capture counts for the boot disk's copy against `manage.max_template_gib` and the free space, reserves
-/// while the copy runs, and lets the copy take before it is abandoned: `allocated`, the chain's allocation, a quarter
-/// more and 64 MiB for qcow2's tables, but never more than `disk_copy_limit`.
+/// The bytes a capture counts for the boot disk's copy against `manage.max_template_gib` and the free space, and
+/// reserves while the copy runs: `allocated`, the chain's allocation, a quarter more and 64 MiB for qcow2's tables, but
+/// never more than `disk_copy_limit`.
 ///
-/// The allocation alone undershoots: a standalone copy writes every cluster that any element of the chain holds in
-/// full, so a chain with a compressed element, such as a compressed cloud image, grows when it is copied. On the test
-/// bed's Debian template the copy of a 3 GiB disk took 2.49 GiB where the chain held 2.16, about 15% more. A copy that
-/// grows by more than a quarter is abandoned, and its error names the bytes it took.
+/// This is an estimate, not a bound. The allocation alone undershoots: a standalone copy writes every cluster that any
+/// element of the chain holds in full, so a chain with a compressed element, such as a compressed cloud image, grows
+/// when it is copied, by more than a quarter for a fresh VM from a compressed image (0.74 GiB of chain became 1.2 GiB
+/// on the test bed). The copy is abandoned only when it passes `disk_limit`, which can be above this estimate by at
+/// most the gap between the estimate and `disk_copy_limit`.
 pub fn disk_space(allocated: u64, capacity: u64) -> u64 {
     allocated
         .saturating_add(allocated / COPY_MARGIN_DIVISOR)
@@ -356,22 +357,93 @@ pub fn disk_space(allocated: u64, capacity: u64) -> u64 {
         .min(disk_copy_limit(allocated, capacity))
 }
 
-/// Refuses a copy that took more than `limit` bytes, the share the capture counted and reserved for it, so that the
-/// caps and the free space hold.
+/// The limit that a copy's size was held to, which a refusal names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyBound {
+    /// The most a standalone copy of the boot disk can take (`disk_copy_limit`).
+    DiskSize,
+    /// The room left under `manage.max_template_gib`, which holds the cap in GiB.
+    TemplateCap(u64),
+    /// The most a UEFI variables file may hold (`MAX_VARS_BYTES`).
+    Variables,
+}
+
+/// The bytes a copy may take before it is abandoned, and the limit that sets them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyLimit {
+    pub bytes: u64,
+    pub bound: CopyBound,
+}
+
+impl CopyLimit {
+    /// The limit of a variables' copy: `bytes`, which is `Plan::vars_space`.
+    pub fn variables(bytes: u64) -> Self {
+        Self {
+            bytes,
+            bound: CopyBound::Variables,
+        }
+    }
+}
+
+/// The bytes the boot disk's copy may take before it is abandoned: the smaller of `disk_copy_limit` and `room`, the
+/// space left under `manage.max_template_gib`. The room is the cap, less the template volumes in the pool (`used`), the
+/// bytes that the imports and captures running have reserved (`in_flight`) and this capture's variables (`vars_space`).
+///
+/// The start checks already hold the estimate (`disk_space`) within the room, so the limit is never below the estimate.
+/// Where the two bounds are equal, the disk's size is the one named.
+pub fn disk_limit(
+    m: &Manage,
+    allocated: u64,
+    capacity: u64,
+    used: u64,
+    in_flight: u64,
+    vars_space: u64,
+) -> CopyLimit {
+    let room = template_cap(m)
+        .saturating_sub(used)
+        .saturating_sub(in_flight)
+        .saturating_sub(vars_space);
+    let largest = disk_copy_limit(allocated, capacity);
+    if room < largest {
+        CopyLimit {
+            bytes: room,
+            bound: CopyBound::TemplateCap(m.max_template_gib),
+        }
+    } else {
+        CopyLimit {
+            bytes: largest,
+            bound: CopyBound::DiskSize,
+        }
+    }
+}
+
+/// Refuses a copy that took more than `limit`, so that the cap and the disk's own size hold.
 ///
 /// # Errors
 ///
-/// Fails when `allocated` passes `limit`, naming both.
-pub fn check_copy_size(what: &str, allocated: u64, limit: u64) -> Result<()> {
-    if allocated > limit {
-        bail!(
-            "{what} took {} GiB, more than the {} GiB the capture was checked and reserved for, so it was not kept; \
-             the chain grew more than a quarter when copied, which a compressed backing image can cause",
-            image::gib_text(allocated),
-            image::gib_text(limit)
-        );
+/// Fails when `allocated` passes `limit.bytes`, naming both and the limit that was passed.
+pub fn check_copy_size(what: &str, allocated: u64, limit: CopyLimit) -> Result<()> {
+    if allocated <= limit.bytes {
+        return Ok(());
     }
-    Ok(())
+    let took = image::gib_text(allocated);
+    let most = image::gib_text(limit.bytes);
+    match limit.bound {
+        CopyBound::DiskSize => bail!(
+            "{what} took {took} GiB, more than the {most} GiB that is the most a copy of this disk can take (its \
+             virtual size, a thirty-second more and 64 MiB for qcow2's tables), so it was not kept"
+        ),
+        CopyBound::TemplateCap(gib) => bail!(
+            "{what} took {took} GiB, more than the {most} GiB left under manage.max_template_gib = {gib} (the cap \
+             less the agent-made templates, the imports and captures that were running, and the variables), so it was \
+             not kept"
+        ),
+        CopyBound::Variables => bail!(
+            "{what} took {allocated} bytes, more than the {} bytes (8 MiB) that a variables file may hold, so it was \
+             not kept",
+            limit.bytes
+        ),
+    }
 }
 
 /// The VM's boot disk, as its definition and its volume describe it.
@@ -439,11 +511,16 @@ pub struct FirmwareRecord {
 pub struct Plan {
     /// The boot disk's target.
     pub boot_target: String,
-    /// The bytes the copy may take at most: `disk_space` and `vars_space`. The caps and the free space were checked
-    /// against it, and the reservation holds it.
+    /// The bytes the capture counts and reserves for its copies: `disk_space` and `vars_space`. The caps and the free
+    /// space were checked against it, and the reservation holds it. The boot disk's copy is abandoned at `disk_limit`,
+    /// which can be above its share, so a copy can take more free space than the capture reserved.
     pub space: u64,
-    /// The share of `space` for the boot disk's copy, which the copy may take before it is abandoned (`disk_space`).
+    /// The estimate of the boot disk's copy, which the start checks count and the reservation holds (`disk_space`).
     pub disk_space: u64,
+    /// The size at which the boot disk's copy is abandoned, during the copy and after it: the smaller of the disk's
+    /// largest standalone copy and the room left under `manage.max_template_gib` at check time (`disk_limit`). It is
+    /// never below `disk_space`.
+    pub disk_limit: CopyLimit,
     /// The share of `space` for the variables' copy: `MAX_VARS_BYTES` for a UEFI VM, 0 for a BIOS VM.
     pub vars_space: u64,
     /// The firmware record of a UEFI VM, from the owner element and never from a fresh match; `None` for BIOS.
@@ -534,10 +611,19 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
     );
     check_template_space(m, &used, facts.template_bytes, space, &holds)?;
     check_pool_free(space, facts.pool.free, &holds)?;
+    let limit = disk_limit(
+        m,
+        boot.allocated,
+        boot.capacity,
+        used.bytes,
+        facts.template_bytes,
+        vars_space,
+    );
     Ok(Plan {
         boot_target: boot.target.clone(),
         space,
         disk_space: disk,
+        disk_limit: limit,
         vars_space,
         firmware,
     })
@@ -1106,6 +1192,10 @@ mod tests {
                 boot_target: "vda".into(),
                 space: 12 * GIB + GIB / 2 + (64 << 20),
                 disk_space: 12 * GIB + GIB / 2 + (64 << 20),
+                disk_limit: CopyLimit {
+                    bytes: disk_copy_limit(10 * GIB, 20 * GIB),
+                    bound: CopyBound::DiskSize,
+                },
                 vars_space: 0,
                 firmware: None,
             }
@@ -1113,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_held_to_its_chain_and_a_quarter_more_within_the_room_any_copy_of_the_disk_needs() {
+    fn the_estimate_is_the_chain_and_a_quarter_more_within_the_room_any_copy_of_the_disk_needs() {
         // A 10 GiB disk can take a thirty-second more, 320 MiB, and 64 MiB beyond that, whatever its chain holds.
         let limit = disk_copy_limit(2 * GIB, 10 * GIB);
         assert_eq!(limit, 10 * GIB + 10 * GIB / 32 + (64 << 20));
@@ -1128,23 +1218,149 @@ mod tests {
         // The share is the chain, a quarter more and 64 MiB of tables.
         let share = disk_space(2 * GIB, 10 * GIB);
         assert_eq!(share, 2 * GIB + GIB / 2 + (64 << 20));
-        // A chain with a compressed element grows when copied: 2.16 GiB of chain became 2.49 GiB on the test bed.
-        let debian = disk_space(GIB * 216 / 100, 3 * GIB);
-        check_copy_size("the copy", GIB * 249 / 100, debian).unwrap();
-        check_copy_size("the copy", share, share).unwrap();
-        let msg = format!(
-            "{:#}",
-            check_copy_size("the copy", share + 1, share).unwrap_err()
-        );
-        assert!(
-            msg.contains("the copy took 2.56 GiB, more than the 2.56 GiB")
-                && msg.contains("compressed backing image"),
-            "{msg}"
-        );
         // A chain near the disk's virtual size is held to what any copy of the disk can take, never more.
         assert_eq!(disk_space(9 * GIB, 10 * GIB), limit);
         assert_eq!(disk_space(0, 0), 64 << 20);
         assert_eq!(disk_space(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    /// The test bed's fresh VM from the compressed `debian13-uefi` template: 0.74 GiB in its chain and a 3 GiB disk.
+    fn debian() -> CaptureFacts {
+        let mut facts = uefi();
+        facts.boot = Some(BootDisk {
+            allocated: GIB * 74 / 100,
+            capacity: 3 * GIB,
+            ..facts.boot.take().unwrap()
+        });
+        facts
+    }
+
+    #[test]
+    fn a_copy_over_the_estimate_and_under_both_limits_is_kept() {
+        let mut config = config();
+        config.manage.max_template_gib = 4;
+        let plan = check(&debian(), &config).unwrap();
+        let estimate = disk_space(GIB * 74 / 100, 3 * GIB);
+        let copy = GIB * 12 / 10;
+        assert!(copy > estimate, "the copy is over the estimate");
+        assert_eq!(plan.disk_space, estimate, "the estimate is unchanged");
+        assert_eq!(plan.disk_limit.bound, CopyBound::DiskSize);
+        assert_eq!(
+            plan.disk_limit.bytes,
+            disk_copy_limit(GIB * 74 / 100, 3 * GIB)
+        );
+        check_copy_size("the boot disk's copy", copy, plan.disk_limit).unwrap();
+        // The estimate still sets what the capture reserves, and the limit is never below it.
+        assert_eq!(plan.space, estimate + MAX_VARS_BYTES);
+        assert!(plan.disk_limit.bytes >= plan.disk_space);
+    }
+
+    #[test]
+    fn the_start_checks_count_the_estimate_and_not_the_limit() {
+        let mut config = config();
+        config.manage.max_template_gib = 1;
+        // The estimate, 0.99 GiB with the variables, fits the cap of 1 GiB.
+        let plan = check(&debian(), &config).unwrap();
+        assert_eq!(
+            plan.space,
+            disk_space(GIB * 74 / 100, 3 * GIB) + MAX_VARS_BYTES
+        );
+        // Half a GiB reserved by a running import leaves the estimate over the cap, and the estimate is what refuses.
+        let facts = CaptureFacts {
+            template_bytes: GIB / 2,
+            ..debian()
+        };
+        let msg = refusal(&facts, &config);
+        assert!(msg.contains("manage.max_template_gib = 1"), "{msg}");
+        // The free space is checked against the estimate too: one byte short of it refuses, and it passes.
+        config.manage.max_template_gib = 100;
+        let mut facts = debian();
+        facts.pool.free = plan.space - 1;
+        assert!(refusal(&facts, &config).contains("free"));
+        facts.pool.free = plan.space;
+        check(&facts, &config).unwrap();
+    }
+
+    #[test]
+    fn a_copy_over_the_room_under_the_template_cap_is_abandoned_naming_the_cap() {
+        let mut config = config();
+        config.manage.max_template_gib = 10;
+        // 6 GiB of templates on disk and 2 GiB reserved by a running import leave 2 GiB, less the variables' 8 MiB.
+        let facts = CaptureFacts {
+            template_bytes: 2 * GIB,
+            pool: PoolFacts {
+                template_volumes: vec![vol("tpl@a.qcow2", 6), vol("tpl@a.meta", 0)],
+                free: 500 * GIB,
+            },
+            ..debian()
+        };
+        let plan = check(&facts, &config).unwrap();
+        let room = 2 * GIB - MAX_VARS_BYTES;
+        assert_eq!(
+            plan.disk_limit,
+            CopyLimit {
+                bytes: room,
+                bound: CopyBound::TemplateCap(10)
+            }
+        );
+        check_copy_size("the boot disk's copy", room, plan.disk_limit).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_copy_size("the boot disk's copy", room + 1, plan.disk_limit).unwrap_err()
+        );
+        assert!(
+            msg.contains("manage.max_template_gib = 10")
+                && msg.contains("the boot disk's copy took 1.99 GiB")
+                && !msg.contains("quarter"),
+            "{msg}"
+        );
+        // Each share the cap gives up lowers the room by exactly that, and a used-up cap leaves none.
+        let room_with = |used: u64, in_flight: u64, vars: u64| {
+            disk_limit(&config.manage, GIB, 20 * GIB, used, in_flight, vars).bytes
+        };
+        assert_eq!(room_with(6 * GIB, 2 * GIB, 8 << 20), 2 * GIB - (8 << 20));
+        assert_eq!(room_with(6 * GIB, 0, 8 << 20), 4 * GIB - (8 << 20));
+        assert_eq!(room_with(6 * GIB, 2 * GIB, 0), 2 * GIB);
+        assert_eq!(room_with(0, 2 * GIB, 8 << 20), 8 * GIB - (8 << 20));
+        assert_eq!(room_with(10 * GIB, 2 * GIB, 8 << 20), 0);
+    }
+
+    #[test]
+    fn a_copy_over_the_disks_largest_size_is_abandoned_naming_the_disk() {
+        let mut config = config();
+        config.manage.max_template_gib = 100;
+        let plan = check(&debian(), &config).unwrap();
+        let largest = 3 * GIB + 3 * GIB / 32 + (64 << 20);
+        assert_eq!(plan.disk_limit.bytes, largest);
+        check_copy_size("the boot disk's copy", largest, plan.disk_limit).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_copy_size("the boot disk's copy", largest + 1, plan.disk_limit).unwrap_err()
+        );
+        assert!(
+            msg.contains("copy of this disk can take") && !msg.contains("max_template_gib"),
+            "{msg}"
+        );
+        // Where the room and the disk's size are equal, the disk's size is named.
+        let at = disk_limit(&config.manage, GIB, 3 * GIB, 100 * GIB - largest, 0, 0);
+        assert_eq!(
+            at,
+            CopyLimit {
+                bytes: largest,
+                bound: CopyBound::DiskSize
+            }
+        );
+    }
+
+    #[test]
+    fn a_variables_copy_over_its_bound_is_abandoned_naming_the_variables() {
+        let limit = CopyLimit::variables(MAX_VARS_BYTES);
+        check_copy_size("the variables' copy", MAX_VARS_BYTES, limit).unwrap();
+        let msg = format!(
+            "{:#}",
+            check_copy_size("the variables' copy", MAX_VARS_BYTES + 1, limit).unwrap_err()
+        );
+        assert!(msg.contains("variables file may hold"), "{msg}");
     }
 
     #[test]
@@ -1156,6 +1372,10 @@ mod tests {
                 boot_target: "vda".into(),
                 space: 12 * GIB + GIB / 2 + (64 << 20) + MAX_VARS_BYTES,
                 disk_space: 12 * GIB + GIB / 2 + (64 << 20),
+                disk_limit: CopyLimit {
+                    bytes: disk_copy_limit(10 * GIB, 20 * GIB),
+                    bound: CopyBound::DiskSize,
+                },
                 vars_space: MAX_VARS_BYTES,
                 firmware: Some(FirmwareRecord {
                     code: "/usr/share/OVMF/OVMF_CODE_4M.fd".into(),
