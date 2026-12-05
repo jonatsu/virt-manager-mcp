@@ -73,12 +73,15 @@ entry says what it waits on, it waits on a decision to schedule it.
   should point at `tests/testbed/guests.md`, which lists the guests kept between runs, rather than the test-bed
   README. Last, the reader test runs again on the fixed text, and a person tries it. Done when each item is done or
   recorded as declined.
-- **47: Two test-bed cases fail now and then.** In one full run, `diag-crash-preserve` read the console before the
+- **47: Three tests fail now and then.** In one full run, `diag-crash-preserve` read the console before the
   `Kernel panic - not syncing` line reached it, and `win-transfer`'s copy into a path held by a file failed with
   `unpacking the archive in the guest failed: exit status 1` instead of the reply that names the file. Both passed on
   the rerun. The first is likely a race between the crash event and the console capture; the second is a reply that
-  depends on timing, which an agent would see too. Done when each cause is found and fixed, or the case waits for the
-  text it needs, and five full runs pass both.
+  depends on timing, which an agent would see too. The unit test
+  `dirpull::tests::an_archive_that_finished_over_the_cap_is_never_sent` failed once in a `cargo test` run during unit
+  23 of the custom templates plan and passed in every run after; its cause is unknown. Done when each cause is found
+  and fixed, or the case waits for the text it needs, five full test-bed runs pass both cases, and the unit test
+  passes in a loop of runs.
 - **48: A template copy blocks UEFI, TPM and `disk_image` creates.** libvirt refuses a pool rescan while a volume copy
   runs, so while an import or a capture copies a template, `create_vm` with a UEFI VM, a TPM or `disk_image` is refused
   at once and names the copy; for a large disk that lasts minutes. Those creates rescan only to learn whether
