@@ -47,11 +47,18 @@ The server's safety comes from operator config that defaults to deny. Do not wea
 - `Config::is_allowed` in `src/config.rs` hides every VM that `allowed_vms` does not list, unless the list holds
   `"*"`. While VM management is on, VMs the server created stay visible too.
 - `is_owned` in `src/manage.rs` reads the owner element in the `OWNER_NS` metadata namespace. Only the create tools
-  set it, inside the new domain's XML. No tool may add it to an existing VM, because an agent could then claim another
-  VM; the server rewrites its attributes (`generation`, `expires`, the firmware record and `capturing`) only on a VM
-  that already has it.
+  set it, inside the new domain's XML, with `template`, `generation`, `expires`, `secure_boot` and `capture_id`. No
+  tool may add it to an existing VM, because an agent could then claim another VM; the server rewrites its attributes
+  only on a VM that already has it: `generation` at a reset, the firmware record at a first start, and `capturing`
+  while a capture copies the VM.
 - `Hypervisor::can_manage` in `src/hypervisor.rs` limits management tools to owned VMs and to `manage_vms`.
-- Deletion removes only volumes in the configured `disk_pool`.
+- Deletion removes only volumes in the configured `disk_pool`: a VM's disks, its `<vm>.vars` and `<vm>.tpm`, and the
+  copies and journals of its snapshots, each found by a name built from the VM and snapshot names, never by a prefix.
+  `template_delete` removes only the volumes built from an agent-made template's name, and only while no volume in any
+  active pool backs onto its disk.
+- No code path writes, boots or attaches a template volume. An agent-made template comes only from a copy of an owned
+  VM's disk or of a file in `host_share_dirs`, and no imported image names a backing file or an external data file. No
+  tool parameter takes a TPM path or a volume name for TPM state: the server makes `<vm>.tpm` itself.
 
 A change to any of these needs a test that shows a refusal still happens.
 
