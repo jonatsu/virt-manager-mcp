@@ -1,10 +1,9 @@
 # Custom templates and images: design
 
-Status: accepted. Its decisions came from an interview, and the test-bed probes in
-[`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md) settled the two that were
-provisional. The text is revised for a plan-critic review, its scoped re-review, an architecture review and the needs
-checks of the two projects that asked for it; none of them changed a decision. Once built, the code wins and this design
-follows it.
+Status: built. Its decisions came from an interview, and the test-bed probes in
+[`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md) and
+[`2026-11-24-custom-templates-build-probes.md`](../research/2026-11-24-custom-templates-build-probes.md) settled the
+ones that were provisional. The code wins on detail, and this design follows it.
 Basis: roadmap outcome 5 in [`fork-roadmap.md`](fork-roadmap.md). It extends
 [`disposable-vms-design.md`](disposable-vms-design.md), whose overlays, seeds, reset, expiry and invariants still hold
 unless this design changes them. The terms image, volume and template are used as the
@@ -35,7 +34,7 @@ Device passthrough was settled in the same interview but is its own roadmap item
 | Deleting templates | `template_delete` removes an agent-made template's disk, variables and record; needs `manage.delete`; refuses while any VM on the host backs onto it (count in the reply, names in the log); config templates are never deleted by a tool; any agent may delete any agent-made template | As recommended | Versioned templates pile up otherwise and the caps would block new captures; sharing matches how VMs work | resolved |
 | Which VMs can be captured | Only VMs the server created (owned), not `manage_vms` | As recommended | Sharing an operator VM's contents with every agent must be an explicit act: import its disk, or capture a copy a create tool made | resolved |
 | What a capture copies | The boot disk as one standalone qcow2, chain merged and internal snapshots dropped; no seed disk, no CD-ROMs; a VM with a second writable disk is refused until it is detached; hardware the template cannot record, such as a host device added by hand, is left out and named in the reply | As recommended | The template must not depend on an older one, nothing the guest relies on is lost silently, and host devices belong to one host and moment | resolved |
-| Capture in the call or in the background | Background: `template_create` returns a transfer ID, the agent waits with `wait_for` `transfer_done`; the template is listed only when complete; a failure deletes the partial volumes; starting the VM being captured is refused | As recommended | A copy of 30 GB or more can outlast an MCP client's call timeout | resolved |
+| Capture in the call or in the background | Background: `template_create` waits up to `limits.max_wait_secs` and replies with the template when the copy ends in that time, otherwise with a transfer ID that `wait_for` `transfer_done` reports; the template is listed only when complete; a failure deletes the partial volumes; starting the VM being captured is refused | As recommended | A copy of 30 GB or more can outlast an MCP client's call timeout | resolved |
 | Host device passthrough | Its own roadmap item, outside this design: operator-named devices in `[manage.devices.<name>]`, either `serial` (a host serial device such as a `/dev/serial/by-id/` path, shown to the guest as a serial port, attach while shut off) or `usb` (vendor, product, optional serial number resolved to the bus address at each attach, hot-pluggable); `list_devices`, `attach_device`, `detach_device` on owned VMs with `manage.reconfigure`; one VM per device across the host; templates never carry devices; tested with a USB-to-serial adapter and a spare USB device; PCI passthrough stays parked | As recommended | A guest driving physical hardware is a new trust boundary, so each device is named by the operator with no wildcards | resolved |
 | Tying a template to its firmware build | Variables stored as `tpl@<name>.vars`; each VM names the captured VM's firmware code file and starts from a copy through `<nvram template=…>`; the code file's path is pinned and its hash recorded; a changed hash warns in the reply and the VM still starts | As recommended | A routine `ovmf` upgrade must not break every template, and the variable store format is stable; the Secure Boot template test catches a breaking firmware change | resolved |
 | Where VM variables live, and snapshots | Each UEFI VM the server creates keeps its variables as `<vm>.vars` in `disk_pool`, named in `<nvram>` and created by libvirt from the chosen firmware descriptor's variables at first start, or from the template's variables for a VM from a captured template; capture copies it to `tpl@<name>.vars`; a snapshot of a shut-off UEFI VM copies it to `<vm>@<snapshot>.vars`, revert copies it back, snapshot and VM deletion delete the copies; UEFI VMs made earlier cannot be captured and their snapshots stay without variables | As recommended | libvirt's own NVRAM path is root-owned and has no API to read or write it, so the server could neither capture nor snapshot variables there | resolved: the first probe held on libvirt 12.0.0 ([probe note](../research/2026-11-24-custom-templates-probes.md)): libvirt accepts the pool path, creates the file at first start, QEMU writes it under the generated AppArmor profile, and libvirt's storage calls copy it |
@@ -66,6 +65,7 @@ never by a `<vm>@` prefix. With that rule no VM can be named so that its volumes
 | `<vm>@<snapshot>.vars` | The variables saved with a snapshot of a shut-off UEFI VM. |
 | `<vm>.tpm` | A VM's own TPM state, owned by the host's swtpm user. |
 | `<vm>@<snapshot>.tpm` | The TPM state saved with a snapshot of a shut-off VM. |
+| `<vm>@@revert@<snapshot>.vars` or `.tpm` | The journal of a revert: the state file's content from before it, kept until the revert is whole. |
 
 Templates from the config keep the volume names the operator gave them. Template names follow the hostname rule, and
 one name space covers config and agent-made templates.
@@ -86,10 +86,15 @@ record, as they can forge any volume. The server therefore never trusts the reco
   removes the volumes its name derives.
 
 A template from the config has no record and keeps working as today. It may now set the same hardware fields, `seed`,
-`hibernate`, and a raw disk. A template is usable when its record says `ready`, or it comes from the config, and every
-volume it needs exists. `list_templates` lists usable templates, with origin, capture ID, hardware, firmware, Secure
-Boot mode, seed choice, space on disk and the number of owned VMs using each, and lists separately, as incomplete, the
-names whose record says `building` or does not parse.
+`hibernate`, and a raw disk. A config template with `user_data` and `seed = "none"` stops the server at start, and that
+includes a Windows template with no `seed`, whose default is `"none"`. A template is usable when its record says
+`ready`, or it comes from the config, and every volume it needs exists. `list_templates` returns an object. Its
+`templates` list has the usable templates, with origin, capture ID, hardware, firmware, Secure Boot mode, seed choice,
+space on disk and the number of owned VMs using each. Its `incomplete` list has the agent-made templates that cannot be
+used, each with the reason: the record says `building`, or does not read, parse or match its checksum, or has another
+length than 64 KiB; the disk volume is missing, or both the qcow2 and the raw volume exist; a captured UEFI template
+lacks its variables; or a config template has the same name. The capture ID is the transfer ID of the `template_create`
+call that made the template, so one ID ties the call, `wait_for`'s `transfer_done` and `list_templates` together.
 
 ### Finding templates
 
@@ -138,7 +143,9 @@ flowchart LR
      from its header at the next rescan, so the capture refuses it unless libvirt reports it as `raw` with no backing
      store, it is at most 8 MiB, and its first 4 KiB, read through a download stream, carry no image or container
      signature (qcow2, VMDK, QED, VHD, VHDX, VDI, UML COW, ploop, LUKS, compressed data);
-   - a VM with no writable disk or a second one, or a boot disk whose backing chain leaves the disk pool;
+   - a VM with no writable disk or a second one, or a boot disk whose backing chain leaves the disk pool or whose
+     virtual size is above `manage.max_disk_gib`, so that every template, captured or imported, fits what the config
+     lets a VM have;
    - a boot disk whose format in the VM's definition differs from the format libvirt reports for its volume, and a raw
      boot disk whose first 4 KiB, read through a download stream, begin with the qcow2 magic. A guest writes its own
      raw disk, and libvirt would probe such a disk as a qcow2 that names a backing file of the guest's choosing;
@@ -175,9 +182,10 @@ flowchart LR
    boot disk and `<vm>.vars`, read from the volume XML, are those it saw when it marked the VM. Anything else fails the
    capture.
 6. When the transfer cannot start, for example because `max_transfers` is reached, the record, the mark and the capture
-   lock are rolled back before the call returns the refusal. Otherwise the call returns a transfer ID at once. The copy
-   runs on its own libvirt connection, so it does not hold the shared connection's lock for minutes. `wait_for` with
-   `transfer_done` ends with the result or the failure. A failure deletes the volumes the capture made and clears the
+   lock are rolled back before the call returns the refusal. Otherwise the call waits up to `limits.max_wait_secs` and
+   replies with the template when the copy has ended, or with a transfer ID. The copy runs on its own libvirt
+   connection, so it does not hold the shared connection's lock for minutes. `wait_for` with `transfer_done` ends with
+   the result or the failure. A failure deletes the volumes the capture made and clears the
    mark. A copy that hangs inside libvirt holds the capture lock until the server process ends; there is no cancel.
 
 A guest that hibernated, rather than shut down, carries its hibernation image in its swap, and a capture copies it, so
@@ -198,7 +206,16 @@ a `transfer_done` condition no longer needs `vm`.
   refused when it names a backing file, sets the external-data-file feature bit or carries a data-file header
   extension, or is encrypted. A raw image that begins with the qcow2 magic is refused, because libvirt would probe it
   as qcow2. Any other format, compressed images such as `.img.zst` included, is refused; the agent decompresses first.
-- The virtual size must fit `max_disk_gib`, and the data size the caps and the free space.
+  An optional `format: "raw"` refuses a file that begins with the qcow2 magic instead of reading it as qcow2. A qcow2
+  file longer than its virtual size plus a thirty-second of it and 64 MiB is refused, because the surplus holds data
+  outside the disk. A hard link in a share to a file outside it is not refused: making one needs write access to the
+  share, the kernel's `protected_hardlinks` limits the targets, and refusing every linked file would reject ordinary
+  ones.
+- The virtual size must fit `max_disk_gib`, and the data size the caps and the free space. The data size is the
+  smaller of the file's length and its allocated blocks. The import reserves it, with the pool's free space, against
+  other copies and counts it in `max_template_gib` while it runs, and its upload stops with an error and deletes the
+  volume at that size, which catches a file that gains data after the check. An import counts toward neither `max_vms`
+  nor `limits.max_disk_image_gib`.
 - The server creates the volume with the declared format and the exact capacity, then uploads in libvirt's sparse mode:
   holes, and runs of zero blocks found while reading, travel as holes through `virStreamSendHole` with
   `VIR_STORAGE_VOL_UPLOAD_SPARSE_STREAM`, a trailing hole included, so the volume is sparse whatever the source was.
@@ -214,15 +231,15 @@ a `transfer_done` condition no longer needs `vm`.
 ### Firmware in a VM's definition
 
 A VM that is not made from a captured template keeps libvirt's firmware autoselection, as today: `firmware='efi'`, the
-mode's features and `<loader type='pflash'/>`, plus an `<nvram>` element naming `<vm>.vars` in the pool. libvirt keeps a
-user-given variables path under autoselection and, at the first start, creates the file from the chosen descriptor's
+mode's features and `<loader type='pflash'/>`, plus an `<nvram>` element naming `<vm>.vars` in the pool. libvirt keeps
+a user-given variables path under autoselection and, at the first start, creates the file from the chosen descriptor's
 variables template, so code and variables always come from one descriptor and nothing pins a firmware path in the VM's
 definition. Before defining the VM, the server checks that no `<vm>.vars` volume exists, so a leftover file fails the
-create loudly instead of being reused; the error names the volume, and the operator removes it with `virsh vol-delete`.
-A VM that has never started has no `<vm>.vars` yet; a snapshot of it copies nothing, and a capture refuses it. The pool
-lists the file only after a refresh, so the server refreshes the pool after a first start before it reads or copies the
-file. libvirt refuses a plain `undefine` of a UEFI VM with an `<nvram>`, so the server passes `--nvram`, or
-`--keep-nvram` where it deletes the volume itself. On this host the features select:
+create loudly instead of being reused; the error names the volume, and the operator removes it with
+`virsh vol-delete`. A VM that has never started has no `<vm>.vars` yet; a snapshot of it copies nothing, and a capture
+refuses it. The pool lists the file only after a refresh, so the server refreshes the pool after a first start before
+it reads or copies the file. libvirt refuses a plain `undefine` of a UEFI VM with an `<nvram>`, so the server passes
+`--nvram`, or `--keep-nvram` where it deletes the volume itself. On this host the features select:
 
 | Mode | Features | Code file | Variables template |
 | -- | -- | -- | -- |
@@ -230,15 +247,24 @@ file. libvirt refuses a plain `undefine` of a UEFI VM with an `<nvram>`, so the 
 | `on` | `secure-boot`, `enrolled-keys` | `OVMF_CODE_4M.ms.fd` | `OVMF_VARS_4M.ms.fd` |
 | `setup` | `secure-boot` without `enrolled-keys` | `OVMF_CODE_4M.secboot.fd` | `OVMF_VARS_4M.fd` |
 
-libvirt's documentation says a user `<nvram template>` overrides the descriptor's template under autoselection, while a
-reading of libvirt 12.0.0's source found that autoselection rejects a template no descriptor names. A VM from a captured
-template therefore gets `<loader readonly='yes' secure='yes|no' type='pflash' format='raw'>` with the recorded code
-file, `<nvram template='…/tpl@<name>.vars' templateFormat='raw' format='raw'>` naming `<vm>.vars`, and
-`<smm state='on'/>` when `secure` is yes; the probe started a VM from this form on libvirt 12.0.0, with the template's
-variables present. Whether autoselection accepts the template was not tried (see the open questions).
-`templateFormat` needs libvirt 10.10.0 or later, so captured templates need it, and the server refuses to capture or
-create from one on an older libvirt. A recorded code file that no longer exists,
-or that no descriptor names, refuses the create.
+libvirt's documentation says a user `<nvram template>` overrides the descriptor's template under autoselection, but
+libvirt 12.0.0 refuses to define a VM that combines autoselection with a template of the user's, for Secure Boot off and
+on ([build probe 1](../research/2026-11-24-custom-templates-build-probes.md)). A VM from a captured template therefore
+gets `<loader readonly='yes' secure='yes|no' type='pflash' format='raw'>` with the recorded code file,
+`<nvram template='…/tpl@<name>.vars' templateFormat='raw' format='raw'>` naming `<vm>.vars`, and `<smm state='on'/>`
+when `secure` is yes, and no `firmware` attribute. `secure` is yes for Secure Boot on and setup, and no for off, which
+is how `describe_vm` tells the modes apart; the probe started a VM from this form with the template's variables
+present. `templateFormat` needs libvirt 10.10.0 or later, so the server refuses to capture or create from a captured
+template on an older libvirt, a BIOS VM's capture included.
+
+The server uses a recorded code file only when the first descriptor that names it, in QEMU's order (a file in
+`/etc/qemu/firmware` replaces one of the same name in `/usr/share/qemu/firmware`, and an empty one disables it), is raw
+split flash firmware for x86_64 with a variables template and the Secure Boot features of the template's mode. A
+recorded hash must be 64 hexadecimal digits and a code path an absolute path of at most 4096 bytes without control
+characters. A code file that no longer exists, or that no suitable descriptor names, refuses the create. At a VM's first
+start the server reads the code file that libvirt resolved and its hash, and replaces the owner element's record when
+either differs from what the create wrote. The server rescans the pool before a start to tell whether it is the first,
+and a VM that cannot qualify costs no rescan.
 
 A UEFI VM with `hibernate` pins its firmware path too, because autoselection refuses a definition with
 `<suspend-to-disk enabled='yes'/>`: no firmware descriptor on the host declares `acpi-s4`. The server defines the VM
@@ -260,19 +286,26 @@ changelog entry says so, and rollback past this change is unsupported for such V
 - memory and vCPUs may be overridden within the limits, the disk grown but not shrunk, and `tpm` and `hibernate` set
   either way;
 - for an imported or config template, `firmware` and `secure_boot` may be chosen per VM; for a captured template they
-  are fixed, because its variables belong to that firmware;
-- the machine type and disk bus come from the record;
+  are fixed, because its variables belong to that firmware, and either argument is refused, even one equal to the
+  record's;
+- the machine type and disk bus come from the record, and `reset_vm` keeps the disk bus;
 - a recorded value above a current limit refuses the call and names the limit, rather than shrinking the VM;
 - a template with `seed = "none"` gets no seed disk.
 
 When the code file's SHA-256 differs from the record, the result warns that the firmware changed since the capture, and
 the VM still starts. The result names the template's capture ID, which the VM's owner element also records, and the call
-takes an optional `capture_id` that refuses the create when the template under that name has since been replaced.
+takes an optional `capture_id` that refuses the create when the template under that name has since been replaced, and
+when the template has no capture ID, as a config template has none. `reset_vm` of a VM that carries a capture ID is
+refused when the template under that name has another capture ID now, or none, because the new template's disk would
+go under the old firmware record and variables.
 
 `create_vm` gains:
 
 - `disk_image`: a file checked and uploaded as for an import, which becomes the VM's own disk in place of a new empty
-  one, and goes with `delete_vm`;
+  one, and goes with `delete_vm`. The upload runs inside the call, so `limits.max_disk_image_gib`, 8 by default, caps
+  its data, and a larger image is refused with advice to import it where `template_create` is shown. Each create that
+  copies reserves its data size against the pool's free space and counts toward `max_vms` while it runs, so a parallel
+  create can be refused;
 - `disk_bus`: `virtio` (the default), `sata` or `usb`, for that disk; a `usb` disk is attached as removable, as a
   flashed stick is;
 - `extra_isos`: up to 4 ISOs from `iso_dirs`, each a read-only SATA CD-ROM after the installer and driver drives,
@@ -288,27 +321,45 @@ combines with `tpm: true`, and keys a guest enrolls stay in its variables, so a 
 
 ### Snapshots
 
-The snapshot tools take the manage lock for their whole sequence. A snapshot of a shut-off UEFI VM takes libvirt's
-snapshot, then copies `<vm>.vars` to `<vm>@<snapshot>.vars`; a failed copy deletes the snapshot again. Snapshot names
-of UEFI VMs follow `check_name`. A shut-off VM that has `<vm>.tpm` also gets `<vm>@<snapshot>.tpm` in the same step,
-because libvirt's own `snapshot-revert` restores only the disk and leaves the TPM state alone.
+The snapshot tools take the manage lock for their whole sequence. A snapshot of a shut-off VM rescans the pool and
+checks every target name, so a leftover copy or a busy pool refuses the call with nothing made. It then takes libvirt's
+snapshot and copies `<vm>.vars` to `<vm>@<snapshot>.vars`; a failed copy deletes the snapshot and the copies again. A
+shut-off VM that has `<vm>.tpm` also gets `<vm>@<snapshot>.tpm` in the same step, because libvirt's own
+`snapshot-revert` restores only the disk and leaves the TPM state alone. A state is copied only when the definition's
+`<nvram>` or TPM source is `<vm>.vars` or `<vm>.tpm` in `disk_pool`. A VM that keeps the state elsewhere is
+snapshotted as before, and the reply says why it saved none; so is a VM when no `disk_pool` is set. A copy keeps its
+source's owner, group and mode, a numeric owner and group with a plain mode, because a TPM copy owned by root would stop
+the VM. Snapshot names of UEFI VMs follow `check_name`.
 
-`snapshot_revert` of a shut-off UEFI VM keeps a journal, `<vm>@@revert@<snapshot>.vars`, a name no snapshot can
-produce and that records the revert's target. It writes the journal in full from the current variables and reads it
-back before any other step, and never overwrites an existing one. It then copies the snapshot's variables in, reverts
-the disk, and deletes the journal. A failed disk revert copies the journal back. The TPM state copy has its own journal,
-`<vm>@@revert@<snapshot>.tpm`, which follows the same rules. A journal found at the start of a call
-that changes the VM means an earlier revert was cut short: the call refuses, naming the snapshot. `snapshot_revert` of
-that snapshot completes the revert from where it stopped, and `snapshot_revert` with `abandon: true` copies the
-journal's variables back and deletes it, which also works when the snapshot is gone. Read-only calls are not refused.
-A snapshot of a UEFI VM that has `<vm>.vars` but no copy for that snapshot, because a crash fell between the two steps
-or the snapshot predates this design, reverts the disk only, and the result says the variables were not restored; the
-same holds for TPM state.
-`describe_vm` and `snapshot_list` show leftover variable copies and journals.
+`snapshot_revert` of a shut-off VM restores the disk, the variables and the TPM state. It first writes the current
+content of each state file in full to a journal, `<vm>@@revert@<snapshot>.vars` or `.tpm`, a name no snapshot can
+produce, and reads each journal back before it deletes the state file. It never overwrites a journal. It then clones
+the snapshot's copy to the state file's name, because libvirt clones onto no existing name, reverts the disk, and
+deletes the journals. When the disk revert fails, the rollback restores every journal before it deletes any, so a stop
+at any point leaves a prefix of journals, in the forward run and in the rollback. A VM that the server does not own,
+or that keeps no state in the pool, reverts its disk only. A running VM whose snapshot has copies is refused with the
+advice to run `stop_vm` first, because libvirt stops the VM inside the revert and the server has no step in which to
+copy the files.
 
-`snapshot_delete` deletes the copies, and `delete_vm`, `reset_vm` and the expiry sweep delete every copy and journal. A
-revert of a shut-off VM restores its TPM state from the copy. A running UEFI VM still cannot be snapshotted, as today:
-libvirt refuses an internal snapshot of a running VM whose `<nvram>` is a raw file, as `<vm>.vars` is.
+A journal found at the start of a call that changes the VM means an earlier revert was cut short: the call refuses,
+naming the snapshot. `delete_vm`, `reset_vm`, the expiry sweep, the revert itself, `abandon`, the firmware record and
+`stop_vm` still run. `stop_vm` writes no state, and a VM started outside the server while a journal exists must stay
+stoppable. `reset_vm`, `delete_vm` and the sweep delete the journal with the VM's other volumes. A repeated
+`snapshot_revert` of that snapshot completes the revert from where it stopped. It reuses a journal only when the state
+file equals the journal or the snapshot's copy, and otherwise refuses and names the journal. `snapshot_revert` with
+`abandon: true` copies the journal's content back and deletes it, which also works when the snapshot is gone, needs the
+VM shut off, and leaves the disk as it is. It writes the journal back without that comparison, and names each state that
+had no journal. Read-only calls are not refused. A snapshot of a UEFI VM that has `<vm>.vars` but no copy for that
+snapshot, because a crash fell between the two steps or the snapshot predates this design, reverts the disk only, and
+the result says the variables were not restored; the same holds for TPM state. `describe_vm` and `snapshot_list` show
+leftover variable copies and journals, and `snapshot_list` shows each snapshot's `saved_state`.
+
+`snapshot_delete` deletes the snapshot's copies, and for a snapshot that libvirt no longer has it still deletes the
+copies of that name. `delete_vm`, `reset_vm` and the expiry sweep delete every copy and journal by their derived names.
+A create refuses a name whose earlier VM left copies or journals, because a revert would write the old copy into the new
+VM. While a template copy keeps the pool busy, a create reads the cached listing, which holds every volume this server
+made. A running UEFI VM still cannot be snapshotted, as today: libvirt refuses an internal snapshot of a running VM
+whose `<nvram>` is a raw file, as `<vm>.vars` is.
 
 ### TPM state
 
@@ -344,13 +395,18 @@ owner <pool dir>/*.tpm rwk,
 
 Without it, a start fails at `swtpm_setup`. libvirt reports that failure with a bare exit status, which a wrong owner
 also causes, so a failed start of a VM with a `<vm>.tpm` volume returns a refusal that names the rule as the first thing
-to check, and the setup guide documents the rule.
+to check. [Host setup for a TPM](../reference/vm-management.md#host-setup-for-a-tpm) documents the rule.
 
-`reset_vm` gives the VM an empty TPM while it is shut off by deleting `<vm>.tpm` and creating it again from freshly
-generated state. The UUID is kept and the VM is never undefined. `keep_tpm: true` skips this, for a guest whose disk
-unlocks through the TPM. `reset_vm` also starts the VM from the template's variables, so Secure Boot keys enrolled since
-the VM was made are gone after it; a test of Lanzaboote or TPM2 unlocking should therefore not use `reset_vm` between
-its steps.
+`reset_vm` gives the VM an empty TPM by replacing `<vm>.tpm` while it is shut off. The server makes the new state
+before it powers the VM off, so a failure there refuses the reset with the VM running and the old file untouched.
+After the new disks are in the definition and the old disks are deleted, it deletes the old volume and creates it
+again from the new state, owned by the swtpm user with mode 0600, as a create does, and not with the old file's
+permissions. A failed replace returns an error that says whether the old file stays or none is left, and the VM is not
+started; a repeated `reset_vm` makes the file, because the state is made whenever the definition names the pool file.
+The UUID is kept and the VM is never undefined. `keep_tpm: true` skips this, for a guest whose disk unlocks through
+the TPM, and is refused before the power-off when the definition names `<vm>.tpm` and the pool has no such volume.
+`reset_vm` also starts the VM from the template's variables, so Secure Boot keys enrolled since the VM was made are
+gone after it; a test of Lanzaboote or TPM2 unlocking should therefore not use `reset_vm` between its steps.
 
 `virsh undefine` without `--keep-tpm` deletes the pool state file, whether or not `--tpm` is given. Wherever the server
 undefines a VM it means to keep, it passes `--keep-tpm`. Deletion removes `<vm>.tpm` through the pool, like other
@@ -378,6 +434,17 @@ the count and the server log names the volumes. An unreadable volume refuses the
 the operator can fix or remove it. A guest that writes a fake qcow2 header into a raw disk can make its volume appear
 to back onto a template, which only blocks that template's deletion. It then deletes the volumes and the record, last.
 Any agent may delete any agent-made template.
+
+A record that does not say `ready` makes the call check for work in progress: it refuses while an import's transfer
+runs, while a `template_create` call that holds the name has not started its transfer yet, or while the capture lock
+is held, and an unparseable record is checked the same way, because a damaged record may belong to a running import.
+Once nothing runs, the call deletes a template whose record says `building` or does not parse, and one with no disk
+volume at all. A name with no record is refused, and the reply names its volumes and the `virsh vol-delete` commands
+that remove them, so that the tool never deletes a volume that a config template might use. Only `disk_pool` is
+rescanned before the scan of backing files; the other pools are read as libvirt lists them, because they belong to
+others. The scan reads every volume of every active pool under the manage lock, one call each. The call checks the
+record's capture ID again before it deletes anything and before it deletes the record, so a name that another import
+claimed in between is left alone.
 
 ### Gating
 
@@ -432,12 +499,15 @@ advertised when the resolver finds any template source: a config template, or `a
 11. The generated TPM state has no EK certificate, so a guest that needs remote attestation, such as Intune enrolment,
     cannot get one.
 12. A VM made before this change keeps its TPM state in libvirt's own location, where `reset_vm` cannot clear it.
+13. When the state file still equals the snapshot's copy and a journal was cut short while it was made, a failed disk
+    revert's rollback writes the partial journal over the file. A repeated `snapshot_revert` repairs the file from the
+    snapshot's copy, but not after `snapshot_delete` removes the copy.
 
 ## Open questions
 
-| Question | Kind | Recommendation |
+| Question | Status | Answer |
 | -- | -- | -- |
-| Does libvirt's firmware autoselection accept a user `<nvram template>` that no descriptor names? The probe tested only the explicit form | Probe | Try it on the test bed; if it does, a VM from a captured template can keep autoselection and pin no firmware path. |
+| Does libvirt's firmware autoselection accept a user `<nvram template>` that no descriptor names? | Answered by [build probe 1](../research/2026-11-24-custom-templates-build-probes.md) | No, not on libvirt 12.0.0: `virsh define` refuses it for Secure Boot off and on. A VM from a captured template pins its firmware path with the explicit loader, as "Firmware in a VM's definition" describes. |
 
 ## Checks
 
