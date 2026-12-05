@@ -150,6 +150,11 @@ Notable changes for people who run the server and for the agents that use it, ne
 - `wait_for` takes no `vm` when `transfer_done` is its only condition: the transfer ID finds the copy. A `vm` that is
   given must still be the copy's VM, by name or UUID.
 
+- Rolling back to 0.4.0 or earlier is unsupported for VMs made from a captured template. Those releases recognise a UEFI
+  VM only by `firmware='efi'` in its definition, and a VM from a captured template has an explicit `<loader>` instead.
+  Their `reset_vm` of such a VM would keep its old variables and not return the template's. A VM created with
+  `hibernate` since 0.5.0 has the same explicit form.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
@@ -258,7 +263,12 @@ Notable changes for people who run the server and for the agents that use it, ne
   disk can already use it. The q35 SATA controller has six ports, so `create_vm` and `set_cdrom` refuse a VM that would
   need a seventh SATA device.
 - `create_vm` takes `hibernate`, so a guest can hibernate; `start_vm` resumes it. A Linux guest with `secure_boot`
-  `"on"` refuses to hibernate, because of kernel lockdown, so use `"off"` or `"setup"` for it.
+  `"on"` refuses to hibernate, because of kernel lockdown, so use `"off"` or `"setup"` for it. A UEFI VM with
+  `hibernate` names its firmware code file in its definition instead of leaving the choice to libvirt, because libvirt's
+  automatic choice refuses suspend to disk.
+- The first start of a UEFI VM that the server created records the firmware code file that libvirt resolved, and its
+  SHA-256, in the VM's owner element as `firmware_code` and `firmware_sha256`. The capture that 0.6.1 adds needs the
+  record, so a VM that started before this release cannot be captured.
 
 ### Changed
 
