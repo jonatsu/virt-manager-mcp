@@ -1748,9 +1748,21 @@ pub fn reset(
         let definition_xml = inactive_xml(dom)?;
         let uefi = reset_flags(&definition_xml)? != 0;
         let tpm_source = snapshot_state::definition(&definition_xml, pool_dir(&pool)?.as_deref(), name)?.tpm;
-        let tpm_plan = reset_tpm::plan(name, &tpm_source, keep_tpm, || {
-            Ok((tpm::swtpm_ids()?, tpm::generate_state()?))
-        })?;
+        let tpm_plan = reset_tpm::plan(
+            name,
+            &tpm_source,
+            keep_tpm,
+            || {
+                let file = volnames::tpm_name(name);
+                volume_listed(
+                    &file,
+                    StorageVol::lookup_by_name(&pool, &file)
+                        .map(drop)
+                        .map_err(|e| (e.code(), e.message().to_string())),
+                )
+            },
+            || Ok((tpm::swtpm_ids()?, tpm::generate_state()?)),
+        )?;
 
         // 2. Power off and drop saved memory and snapshot metadata; the snapshots' data lives in the old overlay.
         before_power_off();
@@ -1871,10 +1883,7 @@ pub fn reset(
             }
         };
         if uefi {
-            msg.push_str(
-                "; its UEFI variables return to the template's at the next start, so Secure Boot keys enrolled since \
-                 the VM was made are gone",
-            );
+            msg.push_str(reset_tpm::variables_note(tpm_failure.is_some()));
         }
         // The snapshots are gone, so the variables and TPM state saved for them are orphans, and a journal of an
         // unfinished revert would refuse the start that follows and, rolled back, write the old state into the reset VM.
@@ -8496,10 +8505,16 @@ mod tests {
         let hook = at("before_power_off();");
         let off = at("dom.destroy()");
         let redefined = at("Domain::define_xml");
-        let old_disks_deleted = at("vol.delete(0)");
+        let old_disks_deleted = at("failed.push(");
         let replaced = at("reset_tpm::replace(");
         let saved_state = at("delete_saved_state(");
         let refused = at("TPM state was not replaced");
+        // The note on the variables depends on whether the replace failed: only a successful reset is followed by a start.
+        let variables = at("variables_note(tpm_failure.is_some())");
+        assert!(
+            replaced < variables && variables < saved_state,
+            "{replaced} {variables} {saved_state}"
+        );
         assert!(planned < hook && hook < off, "{planned} {hook} {off}");
         assert!(
             redefined < old_disks_deleted && old_disks_deleted < replaced && replaced < saved_state,

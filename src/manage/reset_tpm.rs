@@ -31,13 +31,17 @@ pub(super) enum Plan {
 /// Decides what a reset does with the TPM state that the VM's definition keeps in `source`, and generates the new state
 /// with `generate` when it replaces the file.
 ///
+/// `present` tells whether the pool holds the volume `<vm>.tpm`; it is asked only when `keep_tpm` has a pool file to keep.
+///
 /// # Errors
 ///
-/// Fails when `generate` does, naming the cause and that nothing was changed.
+/// Fails when `generate` does, naming the cause and that nothing was changed, and when `keep_tpm` is set for a pool file
+/// that is missing, because a start would fail without it. `present` failing fails the call too.
 pub(super) fn plan(
     vm: &str,
     source: &Source,
     keep_tpm: bool,
+    present: impl FnOnce() -> Result<bool>,
     generate: impl FnOnce() -> Result<(SwtpmIds, Vec<u8>)>,
 ) -> Result<Plan> {
     let file = volnames::tpm_name(vm);
@@ -50,9 +54,20 @@ pub(super) fn plan(
                  clear it"
             )),
         },
-        Source::Pool if keep_tpm => Plan::Leave {
-            note: Some(format!("kept its TPM state {file}")),
-        },
+        Source::Pool if keep_tpm => {
+            if !present()
+                .context("cannot look for the TPM state file of the VM in the disk pool")?
+            {
+                bail!(
+                    "keep_tpm cannot keep the TPM state of '{vm}': its definition names the volume {file}, which is \
+                     not in the disk pool, and the VM cannot start without it. Nothing was changed. reset_vm without \
+                     keep_tpm makes a new one"
+                );
+            }
+            Plan::Leave {
+                note: Some(format!("kept its TPM state {file}")),
+            }
+        }
         Source::Pool => {
             let (ids, state) = generate().context(
                 "cannot make fresh TPM state for the reset; nothing was changed. keep_tpm: true resets the VM and \
@@ -61,6 +76,19 @@ pub(super) fn plan(
             Plan::Replace { ids, state }
         }
     })
+}
+
+/// What the reply of a reset of a UEFI VM says about its variables. `tpm_failed` is set when the reset ends in an error
+/// after the redefine: the VM stays shut off, and only the start of a successful `reset_vm` returns the variables to the
+/// template's, so a plain `start_vm` would keep the old ones.
+pub(super) fn variables_note(tpm_failed: bool) -> &'static str {
+    if tpm_failed {
+        "; its UEFI variables are not reset yet, because this reset ended before the start that returns them to the \
+         template's, so Secure Boot keys enrolled since the VM was made stay until a repeated reset_vm"
+    } else {
+        "; its UEFI variables return to the template's at the next start, so Secure Boot keys enrolled since the VM was \
+         made are gone"
+    }
 }
 
 /// The pool volumes `replace` changes.
@@ -176,10 +204,51 @@ mod tests {
         panic!("no state is generated");
     }
 
+    fn unasked() -> Result<bool> {
+        panic!("the pool is not asked for the file");
+    }
+
+    #[test]
+    fn keep_tpm_for_a_pool_file_that_is_missing_refuses_before_anything_changes_and_says_how_to_recover()
+     {
+        let e = plan("vm", &Source::Pool, true, || Ok(false), never).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("vm.tpm"), "{text}");
+        assert!(text.contains("not in the disk pool"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
+        assert!(text.contains("without keep_tpm makes a new one"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_look_for_the_file_fails_keep_tpm_with_the_cause() {
+        let e = plan("vm", &Source::Pool, true, || bail!("pool busy"), never).unwrap_err();
+        assert!(format!("{e:#}").contains("pool busy"));
+    }
+
+    #[test]
+    fn a_missing_file_does_not_stop_a_reset_that_makes_a_new_one() {
+        assert!(matches!(
+            plan("vm", &Source::Pool, false, unasked, fresh).unwrap(),
+            Plan::Replace { .. }
+        ));
+    }
+
+    #[test]
+    fn the_variables_note_after_an_error_says_a_repeated_reset_does_what_the_success_note_says_the_start_does()
+     {
+        let done = variables_note(false);
+        let cut = variables_note(true);
+        assert!(done.contains("return to the template's at the next start"));
+        assert!(done.contains("are gone"));
+        assert!(!cut.contains("are gone"), "{cut}");
+        assert!(cut.contains("not reset yet"), "{cut}");
+        assert!(cut.contains("repeated reset_vm"), "{cut}");
+    }
+
     #[test]
     fn a_pool_file_is_replaced_with_state_generated_for_the_swtpm_user() {
         assert_eq!(
-            plan("vm", &Source::Pool, false, fresh).unwrap(),
+            plan("vm", &Source::Pool, false, unasked, fresh).unwrap(),
             Plan::Replace {
                 ids: IDS,
                 state: b"fresh".to_vec()
@@ -189,7 +258,10 @@ mod tests {
 
     #[test]
     fn a_failed_generation_refuses_the_reset_with_the_cause_and_says_nothing_was_changed() {
-        let e = plan("vm", &Source::Pool, false, || bail!("swtpm_setup failed")).unwrap_err();
+        let e = plan("vm", &Source::Pool, false, unasked, || {
+            bail!("swtpm_setup failed")
+        })
+        .unwrap_err();
         let text = format!("{e:#}");
         assert!(text.contains("nothing was changed"), "{text}");
         assert!(text.contains("swtpm_setup failed"), "{text}");
@@ -198,7 +270,8 @@ mod tests {
 
     #[test]
     fn keep_tpm_generates_nothing_and_leaves_the_file() {
-        let Plan::Leave { note } = plan("vm", &Source::Pool, true, never).unwrap() else {
+        let Plan::Leave { note } = plan("vm", &Source::Pool, true, || Ok(true), never).unwrap()
+        else {
             panic!("the file is kept");
         };
         assert!(note.unwrap().contains("vm.tpm"));
@@ -208,7 +281,7 @@ mod tests {
     fn a_vm_without_a_tpm_generates_nothing_and_says_nothing() {
         for keep in [false, true] {
             assert_eq!(
-                plan("vm", &Source::Absent, keep, never).unwrap(),
+                plan("vm", &Source::Absent, keep, unasked, never).unwrap(),
                 Plan::Leave { note: None }
             );
         }
@@ -217,7 +290,7 @@ mod tests {
     #[test]
     fn state_in_libvirts_own_location_is_left_and_the_reply_says_a_reset_cannot_clear_it() {
         let place = Source::Elsewhere("libvirt's own TPM state location".to_string());
-        let Plan::Leave { note } = plan("vm", &place, false, never).unwrap() else {
+        let Plan::Leave { note } = plan("vm", &place, false, unasked, never).unwrap() else {
             panic!("the state is left");
         };
         let note = note.expect("a note");
@@ -225,7 +298,7 @@ mod tests {
         assert!(note.contains("a reset cannot clear it"), "{note}");
         // The caller asked to keep it, so there is nothing to explain.
         assert_eq!(
-            plan("vm", &place, true, never).unwrap(),
+            plan("vm", &place, true, unasked, never).unwrap(),
             Plan::Leave { note: None }
         );
     }

@@ -497,9 +497,12 @@ A reset also returns what a VM keeps outside its disks:
   untouched. After the disks are replaced it deletes the old volume and creates it again, owned by the swtpm user with
   mode 0600. The UUID stays, and the VM is never undefined. The new state has a new endorsement key, and a TPM object
   made earlier is gone, so a disk that unlocks through the TPM no longer unlocks.
-- `keep_tpm: true` keeps the TPM state, for a guest whose disk is bound to it.
+- `keep_tpm: true` keeps the TPM state, for a guest whose disk is bound to it. When the definition names `<vm>.tpm` and
+  the pool has no such volume, the call is refused before anything changes, because the VM could not start; a reset
+  without `keep_tpm` makes the file.
 - When the replace fails, `reset_vm` returns an error that says whether the old file stays or the VM has no TPM state
-  file, and leaves the VM shut off with its new disks. A repeated `reset_vm` makes the file, also when it is missing.
+  file, and leaves the VM shut off with its new disks and without the start that returns a UEFI VM's variables to the
+  template's. A repeated `reset_vm` makes the file, also when it is missing, and returns the variables.
 - A VM whose TPM state sits in libvirt's own location, as for a VM made before the server kept it in the pool, keeps
   it: a reset cannot clear it, and the reply says so.
 
