@@ -14,6 +14,12 @@ directories are not configured, and read-only mode hides all four.
 
 List the host directories that an agent may push files from in `host_share_dirs`. A push reads only from there.
 
+Two tools that copy a host file into the libvirt pool instead of a guest read from these directories too:
+`create_vm` with `disk_image`, and `template_create` with `image`. They resolve the path as `copy_to_vm` does, symlinks
+included, and refuse a file that lies in a storage pool's directory. [Boot from a disk
+image](vm-management.md#boot-from-a-disk-image) and [Import an image as a
+template](vm-management.md#import-an-image-as-a-template) give their other rules.
+
 To allow pushes only from the project you are working in, set `share_project_dir = true` instead. Claude Code starts
 the server in the session's project directory, and that directory becomes the only share. The server ignores the
 setting when that directory is `/`, your home directory or a parent of it. In HTTP mode there is one shared server, so

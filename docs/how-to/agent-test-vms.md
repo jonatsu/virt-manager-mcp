@@ -173,8 +173,33 @@ volume in the pool you created above, such as `/var/lib/libvirt/images/agent-vms
 it with the `virsh vol-*` commands above. [Create a template by hand](create-a-template-by-hand.md) builds a template
 and registers it.
 
+## Let agents make templates
+
+Agents can also make templates themselves, for an image they built or a VM they prepared. Add these keys to the
+`[manage]` table of the config, which already has `create = true`:
+
+```toml
+[manage]
+agent_templates = true # needs create = true
+max_templates = 4      # most templates the pool holds, finished or not
+max_template_gib = 100 # most GiB they occupy together, counted as allocated on disk
+```
+
+With the switch on, `template_create` imports a raw or qcow2 image from `host_share_dirs`, or captures a shut-off VM
+that the server created. `template_delete` removes a template again, and it needs `delete = true` too, which the config
+above sets. The template tools are shown even when the config has no template of its own. An import or a capture that
+would pass either cap is refused with the numbers, and so is one that does not fit the pool's free space. An image must
+lie in a directory in `host_share_dirs`, so importing one needs that setting too, as [File
+transfer](../reference/file-transfer.md#push-directories) describes.
+
+Every agent that reaches the server shares these templates, and any agent can delete any of them.
+[VM management](../reference/vm-management.md#what-sharing-templates-risks) describes the risk and the checks that
+limit it. A VM with a TPM, whether made from a template or not, needs the
+[host setup for a TPM](../reference/vm-management.md#host-setup-for-a-tpm).
+
 ## Know what agents can reach
 
-Agents reach only the VMs this server created, the volumes in `disk_pool`, and the ISOs in `iso_dirs`. Guests on
+Agents reach only the VMs this server created, the volumes in `disk_pool`, the ISOs in `iso_dirs`, and the files in
+`host_share_dirs`, which they can import as images. Guests on
 libvirt's `default` network get NAT addresses that the host can reach directly, so `vm_addresses` gives an address for
 SSH from the host.

@@ -8,10 +8,13 @@ to the guest, where cloud-init reads it. cloud-init is the tool that Linux cloud
 [Terms](../concepts.md#terms) defines template, image and volume.
 
 `scripts/make-template.sh` builds a template from the official Debian 13 cloud image. It installs the QEMU guest agent
-and cleans the image's cloud-init state and machine ID. The script covers Debian 13 only. Templates for other systems,
-and templates that agents make from VMs, are an open item in the [roadmap](../plans/fork-roadmap.md), outcome 5. You can
-still register a volume you built another way. [What a template volume must hold](#what-a-template-volume-must-hold)
-says what it needs.
+and cleans the image's cloud-init state and machine ID. The script covers Debian 13 only. You can register a volume you
+built another way. [What a template volume must hold](#what-a-template-volume-must-hold) says what it needs.
+
+This guide covers templates that you register in the config. With `manage.agent_templates` on, agents can also make
+templates themselves, from an image on the host or from a VM they created. [Let agents make
+templates](agent-test-vms.md#let-agents-make-templates) turns that on, and
+[VM management](../reference/vm-management.md#import-an-image-as-a-template) describes the calls.
 
 This guide builds the volume, states what a volume must hold, registers it, checks it and shows how to replace it.
 
@@ -143,9 +146,10 @@ description = "Debian 13 with qemu-guest-agent"
 # memory_mib = 2048                                  # optional hardware: also vcpus, tpm and hibernate
 ```
 
-`create = true` and `disk_pool` are required: the template tools appear only while `manage.create` is on and at least
-one template is configured, and `manage.create` needs `manage.disk_pool`. `reset_vm`, which
-returns a VM to its template's state, also needs `manage.delete`, which `delete = true` sets.
+`create = true` and `disk_pool` are required: the template tools appear only while `manage.create` is on and a template
+exists, either one in the config or `manage.agent_templates` for templates that agents make, and `manage.create` needs
+`manage.disk_pool`. `reset_vm`, which returns a VM to its template's state, also needs `manage.delete`, which
+`delete = true` sets.
 
 The Debian cloud image boots under both BIOS and UEFI, and its boot loader is signed for Secure Boot. One volume can
 therefore serve one template per boot mode:
@@ -176,7 +180,7 @@ A template table takes these keys:
 | `user_data` | The path of a cloud-config file that goes into the seed of every new VM. Its first line must be `#cloud-config`, and it must not exceed 1 MiB. | Only the `#cloud-config` line |
 | `memory_mib` | The memory of a new VM in MiB, at least 256. | 1024, or `max_memory_mib` if lower |
 | `vcpus` | The vCPUs of a new VM. | 2, or `max_vcpus` if lower |
-| `tpm` | Gives a new VM an emulated TPM 2.0. Windows 11 needs one. | `false` |
+| `tpm` | Gives a new VM an emulated TPM 2.0. Windows 11 needs one. The host needs the [TPM setup](../reference/vm-management.md#host-setup-for-a-tpm). | `false` |
 | `hibernate` | Lets a new VM hibernate, as `hibernate` does for `create_vm`. | `false` |
 
 The template name is the table name. It uses lowercase letters, digits and hyphens, starts with a letter, does not end

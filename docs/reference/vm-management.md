@@ -31,7 +31,7 @@ VMs](../how-to/agent-test-vms.md) sets up a server whose agents see only such VM
 ## Create a VM
 
 `create_vm` takes a name, `os` (`linux` or `windows`), vCPUs, memory, either a disk size or a disk image,
-`firmware`, an optional TPM 2.0, an install ISO and a network. It also takes a second driver ISO, such as
+`firmware`, an optional [TPM 2.0](#tpm), an install ISO and a network. It also takes a second driver ISO, such as
 `virtio-win.iso` for Windows, and up to four `extra_isos`, such as an answer-file ISO. The VM is created shut off.
 
 Every VM gets a q35 machine with the host's CPU model, its vCPUs as the cores of one socket, and these devices:
@@ -106,7 +106,9 @@ QEMU virtual machines. Secure Boot refuses an installer that is not signed. `sec
 - `"off"` boots an unsigned installer.
 - `"setup"` has Secure Boot firmware with no keys enrolled, so the guest can enrol its own.
 
-`true` and `false` still mean `"on"` and `"off"`. `"off"` and `"setup"` need `firmware: "uefi"`.
+`true` and `false` still mean `"on"` and `"off"`. `"off"` and `"setup"` need `firmware: "uefi"`. `describe_vm` and
+`list_templates` report the mode as `secure_boot_mode`. Their `secure_boot` field is true only for `"on"`, so a VM in
+setup mode reads `secure_boot: false` with `secure_boot_mode: "setup"`.
 
 A UEFI VM keeps its firmware variables, such as boot entries and Secure Boot keys, as `<name>.vars` in `disk_pool`.
 libvirt creates the file at the VM's first start, so it is absent until then. The server rescans the pool after each
@@ -115,6 +117,65 @@ start.
 A `<name>.vars` that already exists in the pool, a leftover of an earlier VM, makes `create_vm` and
 `create_vm_from_template` refuse the name. libvirt would give the new VM the old variables. The error names the command
 that removes the file: `virsh vol-delete --pool <disk_pool> <name>.vars`.
+
+### Boot one image under each firmware mode
+
+An image you built boots under any mode that its boot loader supports. Make one VM per mode with `create_vm` and
+`disk_image`, or import the image once with [`template_create`](#import-an-image-as-a-template) and make each VM with
+`create_vm_from_template`, which takes the same `firmware` and `secure_boot` arguments. Give each VM its own name. The
+modes differ in two arguments:
+
+| Mode | `firmware` | `secure_boot` | What the guest sees |
+| -- | -- | -- | -- |
+| BIOS | `"bios"` | Leave it out. | A legacy BIOS. |
+| UEFI without Secure Boot | `"uefi"` | `"off"` | UEFI that runs any boot loader. |
+| UEFI with Secure Boot | `"uefi"` | `"on"`, the default | Microsoft's keys enrolled, so a boot loader that is not signed is refused. |
+| UEFI in setup mode | `"uefi"` | `"setup"` | Secure Boot firmware with no keys enrolled, so the guest can enrol its own. |
+
+Add `tpm: true` to give the VM an emulated TPM 2.0 in any UEFI mode, setup mode included. A TPM needs the
+[host setup](#host-setup-for-a-tpm) below. The image has to boot under the firmware you choose. A guest in setup mode
+reads the EFI variable `SetupMode` as 1 and `SecureBoot` as 0, and `sbctl status` reports setup mode. The server does
+not look inside the image. `exec` and the file tools work only if the image runs the QEMU guest agent. Without it, use
+the console and screen tools, which [Tools](tools.md#how-the-server-reaches-the-guest) lists.
+
+### TPM
+
+`tpm: true` gives a VM an emulated TPM 2.0 (a `tpm-crb` device backed by `swtpm`), which Windows 11 needs. The TPM state
+is the volume `<name>.tpm` in `disk_pool`. It stays across reboots and shutdowns, and `delete_vm` deletes it with the
+VM. A snapshot of a shut-off VM saves a copy of it, as [Snapshots](#variables-and-tpm-state) says. A template holds no
+TPM state, so each VM made from one starts with new state, and a disk that is bound to a TPM, such as a BitLocker
+volume, does not unlock in it. `reset_vm` gives a VM new TPM state unless you pass `keep_tpm`.
+
+The server makes the state with `swtpm_setup`, which has no endorsement-key certificate. Windows 11 setup, BitLocker,
+`sbctl` and measured boot work without one. Remote attestation, such as Intune enrolment, does not. A VM made before
+the server kept TPM state in the pool keeps it in libvirt's own location, where a reset cannot clear it.
+
+A leftover `<name>.tpm` from an earlier VM makes the create refuse the name and name the `virsh vol-delete` command
+that removes it.
+
+#### Host setup for a TPM
+
+A host needs three things before a VM with a TPM can start:
+
+- libvirt 10.10 or later, which can name a TPM state file in the domain XML.
+
+- The `swtpm-tools` package. It provides `swtpm_setup`, which the server runs as its own user, and the `swtpm` user,
+  whose uid and gid the server reads with `getent` and gives to the state volume. The volume has mode 0600.
+
+- An AppArmor rule for swtpm. libvirt starts swtpm as the `swtpm` user, and swtpm's stock profile lets it write only
+  under `/var/lib/libvirt/swtpm/` and `/var/lib/swtpm/`. Add this line to `/etc/apparmor.d/local/usr.bin.swtpm`, with
+  your `disk_pool` directory in place of `<disk_pool directory>`:
+
+  ```text
+  owner <disk_pool directory>/*.tpm rwk,
+  ```
+
+  Then reload the swtpm profile as root: `apparmor_parser -r /etc/apparmor.d/usr.bin.swtpm`. The profile includes the
+  local file, so the reload picks up the line.
+
+Without the rule, `start_vm` fails and the refusal names the file and the line, because libvirt reports the failure of
+`swtpm_setup` as a bare exit status. A state volume that the `swtpm` user does not own fails the same way. `create_vm`
+makes the VM and its state whether or not the rule exists, so the failure shows at the first start.
 
 ### When a guest crashes
 
@@ -174,8 +235,9 @@ for a VM that has to hibernate. The server does not refuse the combination, beca
 
 ## Disposable VMs from templates
 
-A template is a qcow2 or raw volume in `disk_pool` that you register under a name, as [Terms](../concepts.md#terms)
-defines. [Create a template by hand](../how-to/create-a-template-by-hand.md) builds and registers one, and
+A template is a qcow2 or raw volume in `disk_pool`, registered under a name, as [Terms](../concepts.md#terms) defines.
+You register one in the config, or, with `manage.agent_templates` on, an agent registers one by importing an image or
+capturing a VM. [Create a template by hand](../how-to/create-a-template-by-hand.md) builds and registers one, and
 [`config.example.toml`](../../config.example.toml) lists the `[manage.templates.<name>]` keys.
 
 > [!CAUTION]
@@ -188,7 +250,9 @@ defines. [Create a template by hand](../how-to/create-a-template-by-hand.md) bui
 `reset_vm` raises. cloud-init reads the seed disk for the VM's identity, and the VM's name is also its hostname. The
 overlay is qcow2 even when the template is raw. A template with `seed = "none"`, which is the default for a Windows
 template, gets no seed disk: its VMs have the overlay as their only disk, keep the template's hostname and identity,
-and `reset_vm` makes no seed disk either. By default the call starts the VM and waits for the guest agent.
+and `reset_vm` makes no seed disk either. `seed = "nocloud"` on a Windows template gives it a seed disk, which only
+cloudbase-init reads, and whether that works is not verified. By default the call starts the VM and waits
+for the guest agent.
 
 A VM takes the hardware its template records, which `list_templates` shows: memory, vCPUs, a TPM and hibernation.
 Where the template records nothing, it gets 1024 MiB and 2 vCPUs, or the limit if that is lower. The call may override
@@ -261,7 +325,9 @@ The server reads the record before it deletes or finishes it, and leaves one tha
 the error names, because the name has passed to that import. A record that cannot be written as `ready`, because it
 does not read back after two more tries, stays with the volume as an incomplete template, and the error names both and
 how to remove them. The template has no firmware variables of its own: each VM made from it starts from the firmware's
-stock variables, and may choose firmware and Secure Boot. Its disk must boot on a virtio disk, as every template's does.
+stock variables, and may choose firmware and Secure Boot. Secure Boot certificate and revocation updates live in the
+variables, so the stock ones may refuse an updated Windows boot manager. A captured template keeps the updates of the
+VM it came from. The disk of every template must boot on a virtio disk.
 
 `list_templates` returns an object with two lists. `templates` has each usable template's name, description, origin
 (`config`, `captured` or `imported`), ID, OS, firmware, Secure Boot mode, seed choice, TPM, hibernation, memory,
@@ -464,6 +530,16 @@ volume that cannot be deleted stops the call and leaves the record, so `list_tem
 
 The check sees only volumes that libvirt lists in its pools, so a disk outside every pool that backs onto a template is
 invisible to it. It does not see an import that runs in another server process either.
+
+### What sharing templates risks
+
+Every agent that reaches the server sees every agent-made template, and any agent can delete one. A template that is
+broken or has been tampered with spreads to every VM made from it. What those VMs print and what their guest agents
+reply then reaches the context of every agent that uses them. Another agent can also delete a template and reuse its
+name for different contents, which `capture_id` on `create_vm_from_template` catches. The record's checksum detects a
+damaged record but proves nothing about who wrote it, because anyone who can write the pool can forge a volume.
+`max_template_gib` can exceed the pool's free space. The free-space check covers that, but other users of the file
+system can still fill the pool during a copy.
 
 ### Lifetime and expiry
 
