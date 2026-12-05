@@ -517,7 +517,7 @@ pub struct Plan {
     pub space: u64,
     /// The estimate of the boot disk's copy, which the start checks count and the reservation holds (`disk_space`).
     pub disk_space: u64,
-    /// The size at which the boot disk's copy is abandoned, during the copy and after it: the smaller of the disk's
+    /// The size at which the boot disk's copy is abandoned, checked once the copy has finished: the smaller of the disk's
     /// largest standalone copy and the room left under `manage.max_template_gib` at check time (`disk_limit`). It is
     /// never below `disk_space`.
     pub disk_limit: CopyLimit,

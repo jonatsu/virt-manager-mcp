@@ -320,11 +320,12 @@ The call refuses, with nothing changed, in these cases:
   than the disk's virtual size with that room, and 8 MiB more for a UEFI VM's variables. The estimate is what the
   checks count and what the capture reserves while it copies. A chain with a compressed element, such as a compressed
   cloud image, takes more space as a standalone copy than it does stored, and can grow by more than a quarter, so the
-  copy is not held to the estimate. It is deleted only when it takes more than the disk's virtual size, a thirty-second
-  more and 64 MiB, or more than the room left under `manage.max_template_gib` when the capture started (the cap less the
-  templates in the pool, the imports and captures that were running, and the variables). The error names the limit that
-  was passed. A copy can therefore take more free space than the capture reserved, by at most the gap between the
-  estimate and the disk's largest size;
+  copy is not held to the estimate. Its size is checked once it has finished, and it is deleted only when it takes
+  more than the disk's virtual size, a thirty-second more and 64 MiB, or more than the room left under
+  `manage.max_template_gib` when the capture started (the cap less the templates in the pool, the imports and captures
+  that were running, and the variables). The error names the limit that was passed. A copy can therefore take more
+  free space than the capture reserved, by at most the gap between the estimate and the disk's largest size. For a
+  large disk that holds little, that gap can be most of the pool's free space, which the pool's other volumes share;
 - libvirt is older than 10.10.
 
 Under the management lock the call takes the capture lock, one of 64 files `~/.cache/virtmanager-mcp/capture-NN.lock`

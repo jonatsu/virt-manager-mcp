@@ -1204,7 +1204,9 @@ Judgement calls and parked questions:
   allocation alone undershot a copy of a compressed chain by 15%. Reserving the virtual size instead was rejected,
   because a tight pool would refuse captures that fit, and a 32 GiB disk that copies to 2.5 GiB would hold 32. The
   design changed to match in the lock, the variables checks, the space estimate and the copy's check. Undo: revert
-  the fix commits in the row.
+  the fix commits in the row. Fix 49 (`453b44b`) later kept that estimate for the checks and the reservation only,
+  because a fresh VM from a compressed image grew by far more than a quarter; the copy is abandoned at the disk's
+  largest size or the room under `manage.max_template_gib`.
 - Unit 20: a `virsh start` cannot land inside a capture's copy, because the copy holds qemu's write lock on the disk
   and the start fails with `Failed to get "write" lock`. The race step still runs that start and requires the lock's
   refusal; the change the capture must catch is a rewrite of the VM's `.vars` during the copy, which libvirt allows,
