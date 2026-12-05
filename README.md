@@ -33,6 +33,7 @@ It is not for you if:
 | See what is happening | `list_vms`, `vm_addresses`, `vm_events`, `vm_stats` | nothing |
 | Start and stop VMs | `start_vm`, `stop_vm` | the VM in `power_vms` |
 | Create, change, snapshot and delete VMs | `create_vm`, `create_vm_from_template`, `configure_vm`, `snapshot_create`, `delete_vm` | `[manage]` switched on in the config |
+| Keep an imported image or a prepared VM as a template | `template_create`, `template_delete` | `manage.agent_templates` switched on in the config |
 
 The [tools reference](docs/reference/tools.md) lists every tool.
 
@@ -64,7 +65,9 @@ deleted VM 't-demo'; deleted disk /var/lib/libvirt/images/agent-vms/t-demo-g1.qc
 The disk `t-demo-g1.qcow2` is the VM's overlay: a thin qcow2 disk on the template that holds only this VM's changes. The
 `g1` is the disk generation, a number that `reset_vm` raises when it gives the VM new disks. `t-demo-g1-seed.img` is
 the seed disk, a small read-only disk that carries the VM's hostname to cloud-init, the tool that Linux cloud images
-run at first boot. [Terms](docs/concepts.md#terms) defines template, image and volume.
+run at first boot. A template is a disk volume that the server makes VMs from. You register one in the config, or an
+agent registers one by capturing a VM or importing an image. [Terms](docs/concepts.md#terms) defines template, image
+and volume.
 
 ## Before you start
 
