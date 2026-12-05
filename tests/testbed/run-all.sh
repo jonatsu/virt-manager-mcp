@@ -1068,8 +1068,9 @@ unit_reset_vars_tpm() {
   delete_test_templates reset-vars "${base}" t-rvcap
 }
 
-# The TPM half of reset-vars-tpm, under config $1.
-reset_vars_tpm() { # config
+# The cases of the TPM half of reset-vars-tpm, under config $1. They return early when a step they need failed; the
+# caller cleans up.
+reset_vars_tpm_cases() { # config
   local base=$1 log=${WORK}/logs uuid before after ek ek2 samples=0
   run_case reset-vars-tpm "${base}"
   ek=$(sed -n 's/^ek=\([0-9a-f]\{64\}\)$/\1/p' "${log}/reset-vars-tpm.out" | head -n 1)
@@ -1111,10 +1112,23 @@ reset_vars_tpm() { # config
   vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-tpm-keep failed "could not refresh the pool"
   [[ $(vsh domuuid t-rvt) == "${uuid}" ]] || record reset-vars-tpm-keep failed "t-rvt has another UUID after the reset"
   owned_by_swtpm t-rvt.tpm || record reset-vars-tpm-keep failed "t-rvt.tpm is not owned by the swtpm user with mode 0600 after keep_tpm"
+}
+
+# The TPM half of reset-vars-tpm, under config $1: the cases, then one cleanup that every way out of them takes. It
+# removes vars.json, and stops and deletes t-rvt when it exists, so that no volume of the VM remains.
+reset_vars_tpm() { # config
+  local left
+  reset_vars_tpm_cases "$1"
   rm -f -- "${WORK:?}/vars.json"
-  run_case reset-vars-tpm-delete "${base}"
+  if vsh dominfo t-rvt > /dev/null 2>&1; then
+    run_case reset-vars-tpm-delete "$1"
+  else
+    record reset-vars-tpm-delete skipped "t-rvt does not exist"
+  fi
   vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-tpm-delete failed "could not refresh the pool"
-  has_vol t-rvt.tpm && record reset-vars-tpm-delete failed "t-rvt.tpm remains after delete_vm"
+  vsh dominfo t-rvt > /dev/null 2>&1 && record reset-vars-tpm-delete failed "t-rvt is still defined"
+  left=$(vols_named '^t-rvt')
+  [[ -z ${left} ]] || record reset-vars-tpm-delete failed "volumes of t-rvt remain: ${left//$'\n'/ }"
 }
 
 unit_templates_expiry() {

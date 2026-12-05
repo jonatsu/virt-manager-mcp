@@ -1,5 +1,15 @@
 [
   {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rvt",
+      "force": true
+    },
+    "expect": {
+      "contains": "shut off"
+    }
+  },
+  {
     "tool": "delete_vm",
     "args": {
       "vm": "t-rvt"
