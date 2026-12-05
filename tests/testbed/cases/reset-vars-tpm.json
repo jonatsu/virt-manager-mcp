@@ -1,0 +1,33 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rvt",
+      "template": "t-rvcap",
+      "memory_mib": 768,
+      "tpm": true
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rvt' from template 't-rvcap'",
+        "; UEFI",
+        "; TPM",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvt",
+      "command": "test -c /dev/tpmrm0 && echo tpm-present; tpm2_createprimary -C o -c /tmp/obj.ctx > /dev/null && tpm2_evictcontrol -C o -c /tmp/obj.ctx 0x81010021 > /dev/null && echo made-0x81010021 && tpm2_createek -c /tmp/ek.ctx -G rsa -u /tmp/ek.pub > /dev/null && echo \"ek=$(sha256sum /tmp/ek.pub | cut -d\" \" -f1)\""
+    },
+    "expect": {
+      "contains": [
+        "tpm-present",
+        "made-0x81010021",
+        "ek="
+      ]
+    }
+  }
+]

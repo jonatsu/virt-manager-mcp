@@ -39,7 +39,7 @@ readonly UNITS=(
   smoke guest-agent-and-snapshots lifecycle-guardrails write-file-mode exec-args transfer-file transfer-push
   transfer-pull transfer-background addresses console-reopen console-stall
   start-vm-waits-for-agent console-closed-on-power-off console-after-start screenshot-region screen-settled
-  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm snapshot-vars snapshot-revert-vars templates-expiry
+  screen-no-models templates-create cpu-topology templates-hardware templates-seed-raw templates-reset templates-reset-uefi firmware-secure-boot extra-isos display display-password hibernate uefi-vars uefi-vars-outside tpm snapshot-vars snapshot-revert-vars reset-vars-tpm templates-expiry
   templates-expiry-command
   templates-outside-disk manage-lock memory-cap console-log console-generation console-refusals job-wait jobs wait-for owrt-boot owrt-wait owrt-pacing mouse-refusals
   diag-start-capture diag-crash-preserve diag-crash-destroy diag-attribution diag-wait-event diag-stats diag-identity
@@ -66,6 +66,7 @@ declare -A MEMBERS=(
   ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm tpm-refused"
   ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-leftover-journal snapshot-vars-hand snapshot-vars-tpm snapshot-vars-tpm-delete"
   ["snapshot-revert-vars"]="snapshot-revert-vars snapshot-revert-vars-journal snapshot-revert-vars-abandon snapshot-revert-vars-abandon-after snapshot-revert-vars-reset-prepare snapshot-revert-vars-reset snapshot-revert-vars-delete snapshot-revert-vars-leftover snapshot-revert-tpm snapshot-revert-tpm-delete"
+  ["reset-vars-tpm"]="reset-vars-prepare reset-vars-tools reset-vars-capture reset-vars reset-vars-tpm reset-vars-tpm-reset reset-vars-tpm-keep reset-vars-tpm-delete reset-vars-delete"
   ["jobs"]="jobs jobs-reopen"
   ["diag-stats"]="diag-stats diag-stats-read-only diag-stats-after"
   ["transfer-pull"]="transfer-pull transfer-pull-caps"
@@ -1006,6 +1007,114 @@ unit_snapshot_revert_vars() {
   vsh pool-refresh "${POOL}" > /dev/null || record snapshot-revert-tpm-delete failed "could not refresh the pool"
   left=$(vols_named '^t-rt')
   [[ -z ${left} ]] || record snapshot-revert-tpm-delete failed "volumes of t-rt remain: ${left//$'\n'/ }"
+}
+
+# reset-vars-tpm: what reset_vm returns besides the disks. The prepare case makes t-rvs from debian13-uefi, has its guest
+# write the EFI variable ResetMark and 1 GiB of random data, which the capture's size check needs. With the TPM gate
+# passing and the network reachable, the tools case first installs tpm2-tools in t-rvs. The capture case captures it as
+# t-rvcap and deletes it. reset-vars.json makes t-rvc from t-rvcap and t-rvd from debian13-uefi, writes the variable
+# ResetOwn in each and resets them: ResetOwn is gone, ResetMark stays in t-rvc, and both boot with Secure Boot on. The
+# TPM cases make t-rvt from t-rvcap with a TPM and a persistent object, and this unit reads the endorsement key's hash
+# from the log, then the UUID and the content of t-rvt.tpm. The reset case runs while this unit polls libvirt, which
+# must list t-rvt with its UUID throughout; afterwards the object is gone, the key differs, the UUID is the same and
+# t-rvt.tpm is another file owned by the swtpm user. The keep case resets with keep_tpm and finds the object and the
+# key. The cases run under config-templates.toml with agent_templates on and max_vms = 8.
+unit_reset_vars_tpm() {
+  local base=${WORK}/config-reset-vars-tpm.toml avail free
+  avail=$(avail_mib)
+  if ((avail < 2048)); then
+    record reset-vars failed "needs 2048 MiB of available memory; the host has ${avail} MiB"
+    return
+  fi
+  free=$(df --output=avail -BG -- "$(pool_path)" | tail -n 1 | tr -dc '0-9')
+  if ((free < 10)); then
+    record reset-vars failed "needs 10 GiB free in $(pool_path); it has ${free} GiB"
+    return
+  fi
+  has_vol tpl@t-rvcap.meta && {
+    record reset-vars failed "the template t-rvcap exists already"
+    return
+  }
+  if ! sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 8/' \
+    "${TESTBED}/config-templates.toml" > "${base}" \
+    || ! grep -qxF 'agent_templates = true' "${base}" || ! grep -qxF 'max_vms = 8' "${base}"; then
+    record reset-vars failed "could not write ${base}"
+    return
+  fi
+  local tpm_reason=
+  if ! tpm_gate_passes; then
+    tpm_reason="the TPM gate fails on this host"
+  elif ! curl -fsI --max-time 10 http://deb.debian.org/debian/ > /dev/null 2>&1; then
+    tpm_reason="the host cannot reach deb.debian.org, so the guest cannot install tpm2-tools"
+  fi
+  run_case reset-vars-prepare "${base}"
+  [[ -n ${tpm_reason} ]] || run_case reset-vars-tools "${base}"
+  run_case reset-vars-capture "${base}"
+  vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-capture failed "could not refresh the pool"
+  if has_vol tpl@t-rvcap.meta; then
+    run_case reset-vars "${base}"
+    if [[ -n ${tpm_reason} ]]; then
+      local name
+      for name in reset-vars-tpm reset-vars-tpm-reset reset-vars-tpm-keep reset-vars-tpm-delete; do
+        record "${name}" skipped "${tpm_reason}"
+      done
+    else
+      reset_vars_tpm "${base}"
+    fi
+  else
+    record reset-vars failed "the capture made no template t-rvcap"
+  fi
+  run_case reset-vars-delete "${base}"
+  delete_test_templates reset-vars "${base}" t-rvcap
+}
+
+# The TPM half of reset-vars-tpm, under config $1.
+reset_vars_tpm() { # config
+  local base=$1 log=${WORK}/logs uuid before after ek ek2 samples=0
+  run_case reset-vars-tpm "${base}"
+  ek=$(sed -n 's/^ek=\([0-9a-f]\{64\}\)$/\1/p' "${log}/reset-vars-tpm.out" | head -n 1)
+  uuid=$(vsh domuuid t-rvt 2> /dev/null)
+  if [[ -z ${ek} || -z ${uuid} ]]; then
+    record reset-vars-tpm failed "no endorsement key hash in the log, or no UUID for t-rvt"
+    return
+  fi
+  jq -n --arg ek "${ek}" '{ek: $ek}' > "${WORK}/vars.json" || {
+    record reset-vars-tpm failed "could not write vars.json"
+    return
+  }
+  vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-tpm failed "could not refresh the pool"
+  owned_by_swtpm t-rvt.tpm || record reset-vars-tpm failed "t-rvt.tpm is not owned by the swtpm user with mode 0600"
+  before=$(vol_sha t-rvt.tpm)
+  start_case reset-vars-tpm-reset "${base}" || return
+  while kill -0 "${CASE_PID}" 2> /dev/null; do
+    vsh list --all --name | grep -qxF t-rvt || record reset-vars-tpm-reset failed "t-rvt was not listed during the reset"
+    [[ $(vsh domuuid t-rvt 2> /dev/null) == "${uuid}" ]] \
+      || record reset-vars-tpm-reset failed "t-rvt had another UUID or none during the reset"
+    ((samples++))
+    sleep 0.2
+  done
+  finish_case reset-vars-tpm-reset
+  echo "t-rvt was listed with its UUID in ${samples} samples during the reset"
+  ((samples >= 5)) || record reset-vars-tpm-reset failed "only ${samples} samples of the list were taken during the reset"
+  [[ $(vsh domuuid t-rvt) == "${uuid}" ]] || record reset-vars-tpm-reset failed "t-rvt has another UUID after the reset"
+  vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-tpm-reset failed "could not refresh the pool"
+  owned_by_swtpm t-rvt.tpm || record reset-vars-tpm-reset failed "t-rvt.tpm is not owned by the swtpm user with mode 0600 after the reset"
+  after=$(vol_sha t-rvt.tpm)
+  [[ ${before} != "${after}" ]] || record reset-vars-tpm-reset failed "t-rvt.tpm holds the same state after the reset"
+  ek2=$(sed -n 's/^ek=\([0-9a-f]\{64\}\)$/\1/p' "${log}/reset-vars-tpm-reset.out" | head -n 1)
+  if [[ -z ${ek2} ]]; then
+    record reset-vars-tpm-keep failed "no endorsement key hash in the log of the reset case"
+    return
+  fi
+  jq -n --arg ek "${ek}" --arg ek2 "${ek2}" '{ek: $ek, ek2: $ek2}' > "${WORK}/vars.json"
+  run_case reset-vars-tpm-keep "${base}"
+  vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-tpm-keep failed "could not refresh the pool"
+  [[ $(vsh domuuid t-rvt) == "${uuid}" ]] || record reset-vars-tpm-keep failed "t-rvt has another UUID after the reset"
+  owned_by_swtpm t-rvt.tpm || record reset-vars-tpm-keep failed "t-rvt.tpm is not owned by the swtpm user with mode 0600 after keep_tpm"
+  rm -f -- "${WORK:?}/vars.json"
+  run_case reset-vars-tpm-delete "${base}"
+  vsh pool-refresh "${POOL}" > /dev/null || record reset-vars-tpm-delete failed "could not refresh the pool"
+  has_vol t-rvt.tpm && record reset-vars-tpm-delete failed "t-rvt.tpm remains after delete_vm"
 }
 
 unit_templates_expiry() {
@@ -2443,6 +2552,7 @@ run_unit() {
     tpm) unit_tpm ;;
     snapshot-vars) unit_snapshot_vars ;;
     snapshot-revert-vars) unit_snapshot_revert_vars ;;
+    reset-vars-tpm) unit_reset_vars_tpm ;;
     templates-expiry) unit_templates_expiry ;;
     templates-expiry-command) unit_templates_expiry_command ;;
     templates-outside-disk) unit_templates_outside_disk ;;

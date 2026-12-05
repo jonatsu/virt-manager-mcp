@@ -1,0 +1,55 @@
+[
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvt",
+      "command": "tpm2_createprimary -C o -c /tmp/obj.ctx > /dev/null && tpm2_evictcontrol -C o -c /tmp/obj.ctx 0x81010022 > /dev/null && echo made-0x81010022"
+    },
+    "expect": {
+      "contains": "made-0x81010022"
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-rvt",
+      "keep_tpm": true
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-rvt' to template 't-rvcap' (generation 3)",
+        "kept its TPM state t-rvt.tpm",
+        "guest agent is responding"
+      ],
+      "absent": "its TPM state is fresh"
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvt",
+      "command": "test -c /dev/tpmrm0 && echo tpm-present; if tpm2_getcap handles-persistent | grep -q 0x81010022; then echo obj-0x81010022-present; else echo obj-0x81010022-gone; fi; tpm2_createek -c /tmp/ek.ctx -G rsa -u /tmp/ek.pub > /dev/null && echo \"ek=$(sha256sum /tmp/ek.pub | cut -d\" \" -f1)\"; h=$(sha256sum /tmp/ek.pub | cut -d\" \" -f1); if [ \"$h\" = \"${ek2}\" ]; then echo ek-same; else echo ek-differs; fi"
+    },
+    "expect": {
+      "contains": [
+        "tpm-present",
+        "obj-0x81010022-present",
+        "ek-same"
+      ],
+      "absent": [
+        "ek-differs",
+        "obj-0x81010022-gone"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rvt",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rvt' is shut off"
+    }
+  }
+]

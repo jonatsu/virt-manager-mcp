@@ -1,0 +1,32 @@
+[
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rvs"
+    },
+    "expect": {
+      "contains": "VM 't-rvs' is shut off"
+    }
+  },
+  {
+    "tool": "template_create",
+    "args": {
+      "vm": "t-rvs",
+      "name": "t-rvcap"
+    },
+    "expect": {
+      "contains": [
+        "t-rvcap"
+      ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-rvs"
+    },
+    "expect": {
+      "contains": "t-rvs"
+    }
+  }
+]

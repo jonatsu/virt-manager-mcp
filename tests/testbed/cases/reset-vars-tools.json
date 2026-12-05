@@ -1,0 +1,16 @@
+[
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvs",
+      "command": "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tpm2-tools > /dev/null && sync && echo tools-installed",
+      "timeout_secs": 300
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "tools-installed"
+      ]
+    }
+  }
+]

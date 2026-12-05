@@ -1,0 +1,145 @@
+[
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rvc",
+      "template": "t-rvcap",
+      "memory_mib": 768
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rvc' from template 't-rvcap'",
+        "; UEFI",
+        "; from capture '",
+        "guest agent is responding"
+      ],
+      "absent": "WARNING"
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvc",
+      "command": "v=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; echo \"sb=$(od -An -tu1 \"$v\" | awk \"{print \\$NF}\")\"; if [ -e /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo \"mark=$(cat /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5)\"; else echo mark-absent; fi; printf '\\007\\000\\000\\000made-after-creation' > /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && sync && echo own-written; if [ -e /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo \"own=$(cat /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5)\"; else echo own-absent; fi"
+    },
+    "expect": {
+      "contains": [
+        "sb=1",
+        "mark=template-marker",
+        "own-written",
+        "own=made-after-creation"
+      ]
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-rvc"
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-rvc' to template 't-rvcap' (generation 2)",
+        "its UEFI variables return to the template's at the next start",
+        "Secure Boot keys enrolled since the VM was made are gone",
+        "guest agent is responding"
+      ],
+      "absent": "TPM state"
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvc",
+      "command": "test -d /sys/firmware/efi && echo uefi; v=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; echo \"sb=$(od -An -tu1 \"$v\" | awk \"{print \\$NF}\")\"; if [ -e /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo \"mark=$(cat /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5)\"; else echo mark-absent; fi; if [ -e /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo \"own=$(cat /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5)\"; else echo own-absent; fi"
+    },
+    "expect": {
+      "contains": [
+        "uefi",
+        "sb=1",
+        "mark=template-marker",
+        "own-absent"
+      ],
+      "absent": "own=made"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rvc",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rvc' is shut off"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-rvd",
+      "template": "debian13-uefi",
+      "memory_mib": 768
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-rvd' from template 'debian13-uefi'",
+        "; UEFI",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvd",
+      "command": "v=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; echo \"sb=$(od -An -tu1 \"$v\" | awk \"{print \\$NF}\")\"; printf '\\007\\000\\000\\000made-after-creation' > /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 && sync && echo own-written"
+    },
+    "expect": {
+      "contains": [
+        "sb=1",
+        "own-written"
+      ]
+    }
+  },
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-rvd"
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-rvd' to template 'debian13-uefi' (generation 2)",
+        "Secure Boot keys enrolled since the VM was made are gone",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvd",
+      "command": "test -d /sys/firmware/efi && echo uefi; v=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; echo \"sb=$(od -An -tu1 \"$v\" | awk \"{print \\$NF}\")\"; if [ -e /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo \"mark=$(cat /sys/firmware/efi/efivars/ResetMark-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5)\"; else echo mark-absent; fi; if [ -e /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 ]; then echo \"own=$(cat /sys/firmware/efi/efivars/ResetOwn-4f9d1a2e-6c3b-4a57-9e0d-5b8c7a1f2d33 | tail -c +5)\"; else echo own-absent; fi"
+    },
+    "expect": {
+      "contains": [
+        "uefi",
+        "sb=1",
+        "mark-absent",
+        "own-absent"
+      ],
+      "absent": [
+        "own=made",
+        "mark=template"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-rvd",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-rvd' is shut off"
+    }
+  }
+]

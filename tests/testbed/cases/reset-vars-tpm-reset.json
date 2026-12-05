@@ -1,0 +1,35 @@
+[
+  {
+    "tool": "reset_vm",
+    "args": {
+      "vm": "t-rvt"
+    },
+    "expect": {
+      "contains": [
+        "reset VM 't-rvt' to template 't-rvcap' (generation 2)",
+        "; its TPM state is fresh, so keys and objects the guest made in the TPM are gone",
+        "Secure Boot keys enrolled since the VM was made are gone",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-rvt",
+      "command": "test -c /dev/tpmrm0 && echo tpm-present; if tpm2_getcap handles-persistent | grep -q 0x81010021; then echo obj-0x81010021-present; else echo obj-0x81010021-gone; fi; tpm2_createek -c /tmp/ek.ctx -G rsa -u /tmp/ek.pub > /dev/null && echo \"ek=$(sha256sum /tmp/ek.pub | cut -d\" \" -f1)\"; h=$(sha256sum /tmp/ek.pub | cut -d\" \" -f1); if [ \"$h\" = \"${ek}\" ]; then echo ek-same; else echo ek-differs; fi"
+    },
+    "expect": {
+      "contains": [
+        "tpm-present",
+        "obj-0x81010021-gone",
+        "ek=",
+        "ek-differs"
+      ],
+      "absent": [
+        "ek-same",
+        "obj-0x81010021-present"
+      ]
+    }
+  }
+]
