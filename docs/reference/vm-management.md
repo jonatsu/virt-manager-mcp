@@ -487,6 +487,22 @@ reset. `reset_vm` needs `manage.delete` as well as `manage.create`, because a re
 owner element names a capture, which a VM made from a captured or imported template has, is not reset when its
 template now has another capture ID or none: the template was replaced, so delete the VM and make a new one.
 
+A reset also returns what a VM keeps outside its disks:
+
+- A UEFI VM starts from its template's variables, so Secure Boot keys that the guest enrolled since the VM was made are
+  gone, and a variable the guest wrote is gone. The reply says so. A test of Lanzaboote or TPM2 unlocking that relies on
+  enrolled keys therefore does not use `reset_vm` between its steps.
+- A VM whose TPM state is the `<vm>.tpm` volume in `disk_pool` gets new TPM state: the server makes it with
+  `swtpm_setup` before it powers the VM off, so a failure refuses the reset with the VM running and the old file
+  untouched. After the disks are replaced it deletes the old volume and creates it again, owned by the swtpm user with
+  mode 0600. The UUID stays, and the VM is never undefined. The new state has a new endorsement key, and a TPM object
+  made earlier is gone, so a disk that unlocks through the TPM no longer unlocks.
+- `keep_tpm: true` keeps the TPM state, for a guest whose disk is bound to it.
+- When the replace fails, `reset_vm` returns an error that says whether the old file stays or the VM has no TPM state
+  file, and leaves the VM shut off with its new disks. A repeated `reset_vm` makes the file, also when it is missing.
+- A VM whose TPM state sits in libvirt's own location, as for a VM made before the server kept it in the pool, keeps
+  it: a reset cannot clear it, and the reply says so.
+
 ## Change a VM
 
 `configure_vm` changes vCPUs and memory in the persistent configuration. A running VM picks the change up at its next

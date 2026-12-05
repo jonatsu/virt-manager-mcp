@@ -776,6 +776,10 @@ pub struct CreateFromTemplateParams {
 #[serde(deny_unknown_fields)]
 pub struct ResetVmParams {
     pub vm: String,
+    /// Keep the VM's TPM state (default false: the TPM starts empty, so a disk that unlocks through the TPM no
+    /// longer unlocks). Only a VM whose TPM state is a `<vm>.tpm` volume in the disk pool is affected; a reset
+    /// cannot clear TPM state that libvirt keeps in its own location.
+    pub keep_tpm: Option<bool>,
     /// After starting, wait up to this many seconds for the guest agent to respond (default 60, max 300).
     pub wait_for_agent_secs: Option<u64>,
 }
@@ -2329,8 +2333,11 @@ impl VirtServer {
         ),
         description = "Return a VM made by create_vm_from_template to its template's state: it is powered off, its \
         disks, snapshots and attached disks are replaced by fresh ones from the template, and it starts again with \
-        the same name, MAC address, hardware and expiry. Everything written to its disks is lost. VMs made by \
-        create_vm cannot be reset."
+        the same name, MAC address, hardware and expiry. Everything written to its disks is lost. A UEFI VM \
+        starts from the template's firmware variables, so Secure Boot keys enrolled since the VM was made are gone. \
+        A VM with a TPM gets fresh TPM state, so a disk that unlocks through the TPM no longer unlocks, unless \
+        keep_tpm is true; TPM state that libvirt keeps in its own location, as for a VM made before the server \
+        stored it in the disk pool, cannot be cleared. VMs made by create_vm cannot be reset."
     )]
     async fn reset_vm(
         &self,
@@ -2343,7 +2350,7 @@ impl VirtServer {
             // The hook runs under the connection lock, so it only records the expectation: closing the console takes
             // the console lock, which an open holds while it takes the connection lock.
             let mut expected = None;
-            let reset = manage::reset(&s.hv, &p.vm, || {
+            let reset = manage::reset(&s.hv, &p.vm, p.keep_tpm.unwrap_or(false), || {
                 expected = Some(s.events.expect(
                     &uuid,
                     Cause::Tool("reset_vm"),
@@ -3892,7 +3899,8 @@ mod tests {
     #[test]
     fn no_tool_parameter_takes_a_tpm_path_or_a_volume_name_for_tpm_state() {
         // The server builds the TPM state's path, in the pool next to the disk volume. The only TPM parameter is
-        // the boolean `tpm` of create_vm and, optional, of create_vm_from_template and template_create, and no parameter of any tool names a `.tpm` file.
+        // the boolean `tpm` of create_vm and, optional, of create_vm_from_template and template_create, and the
+        // optional boolean `keep_tpm` of reset_vm. No parameter of any tool names a `.tpm` file.
         let tools = VirtServer::tool_router().list_all();
         let mut tpm_parameters = Vec::new();
         for tool in &tools {
@@ -3934,6 +3942,11 @@ mod tests {
                 (
                     "create_vm_from_template".into(),
                     "tpm".into(),
+                    json!(["boolean", "null"])
+                ),
+                (
+                    "reset_vm".into(),
+                    "keep_tpm".into(),
                     json!(["boolean", "null"])
                 ),
                 (

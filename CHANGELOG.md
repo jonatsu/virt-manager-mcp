@@ -8,6 +8,14 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Added
 
+- `reset_vm` gives a VM whose TPM state is the `<vm>.tpm` volume in `disk_pool` new TPM state, with the same UUID, and
+  takes the new argument `keep_tpm` to keep the state instead. The server makes the state with `swtpm_setup` before it
+  powers the VM off, so a failure refuses the reset with the VM running and the old file untouched. After the disks are
+  replaced it deletes the volume and creates it again; a failure there is an error that says whether the old file stays
+  or is gone, and a repeated `reset_vm` makes it. A VM whose TPM state sits in libvirt's own location keeps it, and the
+  reply says a reset cannot clear it. The reply and the tool description say that Secure Boot keys enrolled since the VM
+  was made are gone after a reset of a UEFI VM, and that the TPM state is new unless `keep_tpm` is set.
+
 - `snapshot_create` of a shut-off VM also saves the VM's UEFI variables and TPM state, as the `disk_pool` volumes
   `<vm>@<snapshot>.vars` and `<vm>@<snapshot>.tpm`, when the definition names those volumes' files. A state that the VM
   keeps elsewhere, or whose volume is missing, is not saved, and the reply says why. The pool is checked before the

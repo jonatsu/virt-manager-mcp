@@ -40,6 +40,7 @@ use crate::volnames;
 use snapshot_state::{PoolVolumes, StateVolumes};
 
 pub(crate) mod import;
+mod reset_tpm;
 mod snapshot_revert;
 mod snapshot_state;
 mod template_capture;
@@ -1674,7 +1675,17 @@ fn reset_owner(persistent_xml: &str, next: u32) -> Result<Owner> {
 /// expiry. The new disks exist before the old ones are deleted, so a failure leaves the VM with one complete set.
 /// The VM is left shut off; `start_after_reset` starts it. `before_power_off` runs once every check has passed,
 /// just before the VM is forced off, so a refused reset leaves the caller's state, such as its console, alone.
-pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Result<String> {
+///
+/// A VM whose definition keeps `<vm>.tpm` in the disk pool gets fresh TPM state, unless `keep_tpm`. The state is
+/// generated among the checks, so a failure refuses the reset with the VM running, and the file is replaced after the
+/// disks, so every failure before that leaves the old file. A failure of the replace itself is an error that says
+/// what the VM has and that a repeated reset recovers.
+pub fn reset(
+    hv: &Hypervisor,
+    name: &str,
+    keep_tpm: bool,
+    before_power_off: impl FnOnce(),
+) -> Result<String> {
     let m = &hv.config.manage;
     let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
     let dom = &*changing.dom;
@@ -1733,6 +1744,13 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
             )?),
             Seed::None => None,
         };
+        // The new TPM state is made here, while the VM still runs and its file is untouched.
+        let definition_xml = inactive_xml(dom)?;
+        let uefi = reset_flags(&definition_xml)? != 0;
+        let tpm_source = snapshot_state::definition(&definition_xml, pool_dir(&pool)?.as_deref(), name)?.tpm;
+        let tpm_plan = reset_tpm::plan(name, &tpm_source, keep_tpm, || {
+            Ok((tpm::swtpm_ids()?, tpm::generate_state()?))
+        })?;
 
         // 2. Power off and drop saved memory and snapshot metadata; the snapshots' data lives in the old overlay.
         before_power_off();
@@ -1829,6 +1847,35 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
                 outside.join(", ")
             ));
         }
+        // 6. The TPM state, after the disks: a failure of any earlier step leaves the old file, and a failure here
+        // leaves the VM with the template's disks, which hold nothing bound to the old state.
+        let tpm_failure = match tpm_plan {
+            reset_tpm::Plan::Replace { ids, state } => {
+                let mut store = reset_tpm::PoolTpm {
+                    conn,
+                    pool: &pool,
+                };
+                match reset_tpm::replace(&mut store, name, &state, ids) {
+                    Ok(()) => {
+                        msg.push_str("; its TPM state is fresh, so keys and objects the guest made in the TPM are gone");
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            reset_tpm::Plan::Leave { note } => {
+                if let Some(note) = note {
+                    msg.push_str(&format!("; {note}"));
+                }
+                None
+            }
+        };
+        if uefi {
+            msg.push_str(
+                "; its UEFI variables return to the template's at the next start, so Secure Boot keys enrolled since \
+                 the VM was made are gone",
+            );
+        }
         // The snapshots are gone, so the variables and TPM state saved for them are orphans, and a journal of an
         // unfinished revert would refuse the start that follows and, rolled back, write the old state into the reset VM.
         // Both go by derived name, as `delete` removes them, and the reply names what stays.
@@ -1837,6 +1884,13 @@ pub fn reset(hv: &Hypervisor, name: &str, before_power_off: impl FnOnce()) -> Re
             Err(e) => msg.push_str(&format!(
                 "; could not reach the disk pool to delete the saved state of the VM's snapshots and any journal: {e:#}"
             )),
+        }
+        if let Some(e) = tpm_failure {
+            // An error, not a note: the caller starts the VM after a successful reset, and this one cannot start.
+            bail!(
+                "{msg}; but its TPM state was not replaced and the VM was left shut off: {e:#}. Use reset_vm again, \
+                 which makes the TPM state"
+            );
         }
         Ok(msg)
     })
@@ -8417,6 +8471,41 @@ mod tests {
             body.iter().any(|line| line.contains(".note()")),
             "the reply names what stays"
         );
+    }
+
+    #[test]
+    fn reset_makes_the_new_tpm_state_before_the_power_off_and_replaces_the_file_after_the_disks() {
+        // A failed `swtpm_setup` must refuse the reset with the VM running and the old file untouched, so the state is
+        // made among the checks. The file is replaced after the old disks are deleted, so a failure before that leaves
+        // it, and a failure of the replace is an error, which the caller does not follow with a start. The
+        // orchestration needs libvirt, so this reads the order from the source; `reset_tpm` has its own tests.
+        let (code, _) = include_str!("manage.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the tests module follows the code");
+        let body: Vec<&str> = lines_by_function(code)
+            .into_iter()
+            .filter(|(name, _)| name == "reset")
+            .map(|(_, line)| line)
+            .collect();
+        let at = |needle: &str| {
+            body.iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("reset has no line with {needle}"))
+        };
+        let planned = at("reset_tpm::plan(");
+        let hook = at("before_power_off();");
+        let off = at("dom.destroy()");
+        let redefined = at("Domain::define_xml");
+        let old_disks_deleted = at("vol.delete(0)");
+        let replaced = at("reset_tpm::replace(");
+        let saved_state = at("delete_saved_state(");
+        let refused = at("TPM state was not replaced");
+        assert!(planned < hook && hook < off, "{planned} {hook} {off}");
+        assert!(
+            redefined < old_disks_deleted && old_disks_deleted < replaced && replaced < saved_state,
+            "{redefined} {old_disks_deleted} {replaced} {saved_state}"
+        );
+        assert!(saved_state < refused, "the error follows every step");
     }
 
     #[test]
