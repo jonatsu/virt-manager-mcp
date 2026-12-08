@@ -17,7 +17,8 @@ Notable changes for people who run the server and for the agents that use it, ne
   was made are gone after a reset of a UEFI VM, and that the TPM state is new unless `keep_tpm` is set. `keep_tpm` is
   refused before the power-off when the VM's `<vm>.tpm` volume is missing from the pool.
 
-- `snapshot_create` of a shut-off VM also saves the VM's UEFI variables and TPM state, as the `disk_pool` volumes
+- `snapshot_create` of a shut-off VM that the server created also saves the VM's UEFI variables and TPM state, as the
+  `disk_pool` volumes
   `<vm>@<snapshot>.vars` and `<vm>@<snapshot>.tpm`, when the definition names those volumes' files. A state that the VM
   keeps elsewhere, or whose volume is missing, is not saved, and the reply says why. The pool is checked before the
   snapshot is taken, and a copy left under the snapshot's name refuses the call and is named. A failed copy deletes the
@@ -55,6 +56,35 @@ Notable changes for people who run the server and for the agents that use it, ne
   largest standalone size or the room left under `manage.max_template_gib`, and the error names which. The estimate that
   the checks count and the capture reserves is unchanged, so a copy can take more free space than it reserved, by at
   most the gap between the estimate and the disk's largest size.
+- A display password is no longer dropped when the server defines a VM again. libvirt leaves `passwd` and
+  `passwdValidTo` out of `<graphics>` unless it is asked for the security info, and the capture mark, `reset_vm`, the
+  firmware record at a first start and a vCPU change read the definition without it. Every definition that the server
+  writes back is now read with it, and no log line, error or reply carries any of it.
+- `delete_vm` and the expiry sweep keep a UEFI variables file or TPM state that the VM's definition names anywhere but
+  as the VM's own `<vm>.vars` or `<vm>.tpm` directly in `disk_pool`. Before, they kept only files outside the pool, so
+  a `manage_vms` VM whose definition named another VM's file, or a template's variables, in the pool could make
+  libvirt delete it. The reply now says that the file stays because it is not the VM's own file in `disk_pool`, and no
+  longer says that it lies outside the pool.
+- `snapshot_create` of a shut-off VM refuses to copy a variables or TPM state file that libvirt reports as anything
+  but raw, that has a backing store, that is larger than 8 MiB (variables) or 1 MiB (TPM state), or that starts like
+  an image or container, and leaves no copy. A guest with Secure Boot off can write the header of a qcow2 image that
+  names a backing file into its variables, and the copy would have followed it. The journal and the restore of
+  `snapshot_revert` check their sources the same way, and a revert or an abandon checks a source before it deletes
+  the state file that the copy replaces, so a journal that fails the check leaves the file as it is. A volume with no
+  capacity or no readable first bytes is refused as empty.
+- `snapshot_create` copies variables and TPM state only for a VM that the server created, because `snapshot_revert`
+  restores them only for such a VM, and the copy ran without the management lock for any other. For a shut-off VM that
+  the server did not create and that has variables or TPM state, the reply says that none was saved.
+- The refusal for an upload that sends more data than the check found says that the file holds more data than its
+  allocated size shows, as on btrfs or ZFS with compression, where a compressible image allocates less space than it
+  holds, and advises copying the image to a file system without compression. The upload still stops.
+- `create_vm` and `set_cdrom` refuse an ISO that lies directly in the directory of a libvirt storage pool and name the
+  pool. Such a file is one of the pool's volumes, so an `iso_dirs` entry that is or holds a pool's directory let an
+  agent attach another VM's disk or a template's disk as a CD-ROM. An ISO in a subdirectory of a pool's directory is
+  still accepted, and no config stops the server from starting.
+- A SIGINT, SIGTERM or SIGHUP that arrives while the server starts is no longer able to end it with a libvirt stream
+  open. The handlers are registered before the server reads the template records through libvirt streams, and a signal
+  that comes during the rest of the start stops the server through its shutdown as soon as it serves.
 
 ### Changed
 

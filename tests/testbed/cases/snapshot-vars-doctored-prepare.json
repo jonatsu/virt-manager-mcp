@@ -1,0 +1,37 @@
+[
+  {
+    "tool": "create_vm",
+    "args": {
+      "name": "t-sd",
+      "os": "linux",
+      "vcpus": 1,
+      "memory_mib": 256,
+      "disk_gib": 1,
+      "firmware": "uefi",
+      "secure_boot": false
+    },
+    "expect": {
+      "contains": "created VM 't-sd' (1 vCPUs, 256 MiB, 1 GiB disk agent-vms/t-sd.qcow2, UEFI without Secure Boot"
+    }
+  },
+  {
+    "tool": "start_vm",
+    "args": {
+      "vm": "t-sd",
+      "wait_for_agent_secs": 0
+    },
+    "expect": {
+      "contains": "VM 't-sd': started"
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-sd",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-sd' is shut off"
+    }
+  }
+]

@@ -7,7 +7,7 @@
     "expect": {
       "contains": [
         "deleted VM 't-nv'",
-        "; left UEFI variables outside manage.disk_pool in place: /var/lib/libvirt/qemu/nvram/t-nv_VARS.fd"
+        "; left UEFI variables in place, because they are not this VM's own file in manage.disk_pool: /var/lib/libvirt/qemu/nvram/t-nv_VARS.fd"
       ]
     }
   }

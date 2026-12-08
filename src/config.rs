@@ -625,6 +625,28 @@ pub fn refuse_overlaps(pull_dirs: &[PathBuf], others: &[(&str, &[PathBuf])]) -> 
     Ok(())
 }
 
+/// Refuses the ISO file `iso`, a canonical path that `Config::iso_file` accepted, when it lies directly in the directory
+/// of any storage pool in `pools`, given as (pool name, directory). A directory pool lists only the files directly in
+/// its directory as volumes, so such a file is one of the pool's volumes, and attaching it as a CD-ROM would give an
+/// agent another VM's disk or a template's volume. A file in a subdirectory of a pool's directory is no volume of the
+/// pool, so it passes: the documented place for ISOs is such a subdirectory.
+///
+/// # Errors
+///
+/// Fails when the file's parent directory is the directory of a pool, naming the pool.
+pub fn refuse_iso_in_pool(iso: &Path, pools: &[(String, PathBuf)]) -> Result<()> {
+    let Some(parent) = iso.parent() else {
+        return Ok(());
+    };
+    if let Some((name, _)) = pools.iter().find(|(_, dir)| dir == parent) {
+        bail!(
+            "{} is a volume of storage pool '{name}', not an ISO; put ISOs in a directory of their own in manage.iso_dirs",
+            iso.display()
+        );
+    }
+    Ok(())
+}
+
 /// Checks that `dir` is an absolute directory holding both OCR models, and returns it resolved.
 fn ocr_models_dir(dir: &Path) -> Result<PathBuf> {
     const KEY: &str = "display.ocr_models";
@@ -808,6 +830,90 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("host_pull_dirs"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_iso_directly_in_a_pool_directory_is_refused_and_one_in_a_subdirectory_is_not() {
+        // The refusal: a file directly in a pool's directory is one of the pool's volumes, a template's or another VM's
+        // disk among them, and `set_cdrom` or `create_vm` could attach it as a CD-ROM.
+        let pools = [
+            (
+                "default".to_string(),
+                PathBuf::from("/var/lib/libvirt/images"),
+            ),
+            (
+                "agent-vms".to_string(),
+                PathBuf::from("/srv/libvirt/agent-vms"),
+            ),
+        ];
+        for iso in [
+            "/var/lib/libvirt/images/debian.iso",
+            "/srv/libvirt/agent-vms/tpl@t-x.qcow2",
+        ] {
+            let err = refuse_iso_in_pool(Path::new(iso), &pools)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(iso) && err.contains("storage pool"),
+                "{iso}: {err}"
+            );
+        }
+        let err = refuse_iso_in_pool(Path::new("/srv/libvirt/agent-vms/a.iso"), &pools)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'agent-vms'"), "{err}");
+        // A subdirectory of a pool's directory holds no volume of the pool, and it is where the how-to puts the ISOs,
+        // under the default pool's directory. A directory beside a pool, and one that only looks like it, pass too.
+        for iso in [
+            "/var/lib/libvirt/images/vm-isos/debian.iso",
+            "/var/lib/libvirt/images/vm-isos/sub/debian.iso",
+            "/var/lib/libvirt/images-isos/debian.iso",
+            "/srv/libvirt/isos/debian.iso",
+        ] {
+            refuse_iso_in_pool(Path::new(iso), &pools).unwrap();
+        }
+        // No pools, no refusal.
+        refuse_iso_in_pool(Path::new("/var/lib/libvirt/images/debian.iso"), &[]).unwrap();
+    }
+
+    #[test]
+    fn an_iso_directory_that_is_or_holds_a_pool_directory_still_starts() {
+        // `iso_dirs = ["/var/lib/libvirt/images"]` beside the default pool is a valid config: the check is per file.
+        let root =
+            std::env::temp_dir().join(format!("virtmanager-mcp-iso-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("images/vm-isos")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let images = root.join("images");
+        for dir in [&images, &root] {
+            let mut config = Config {
+                manage: Manage {
+                    iso_dirs: vec![dir.clone()],
+                    ..Manage::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+        std::fs::write(images.join("vm-isos/a.iso"), "x").unwrap();
+        std::fs::write(images.join("b.iso"), "x").unwrap();
+        let config = Config {
+            manage: Manage {
+                iso_dirs: vec![images.clone()],
+                ..Manage::default()
+            },
+            ..Config::default()
+        };
+        let pools = [("default".to_string(), images.clone())];
+        let inside = config
+            .iso_file(images.join("vm-isos/a.iso").to_str().unwrap())
+            .unwrap();
+        refuse_iso_in_pool(&inside, &pools).unwrap();
+        let direct = config
+            .iso_file(images.join("b.iso").to_str().unwrap())
+            .unwrap();
+        assert!(refuse_iso_in_pool(&direct, &pools).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

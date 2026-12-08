@@ -73,17 +73,29 @@ fn nvram_is_pool_vars(inactive_xml: &str, pool_dir: &Path, vm: &str) -> bool {
         .and_then(|os| os.children().find(|n| n.has_tag_name("nvram")))
         .and_then(|n| n.text())
         .map(str::trim);
-    nvram.is_some_and(|p| Path::new(p) == pool_dir.join(volnames::vars_name(vm)))
+    nvram.is_some_and(|p| is_pool_vars(p, pool_dir, vm))
 }
 
-/// The UEFI variables file the definition's `<nvram>` names when it lies outside `pool_dir`, which a delete must keep
-/// because deletion removes only what is in `manage.disk_pool`. `None` for a VM without `<nvram>`, or with its file
-/// directly in `pool_dir`. An `<nvram>` that names no file, such as one backed by a network source, counts as outside.
+/// Whether `path` is exactly `<vm>.vars` in `pool_dir`, which the server made for the VM: not another VM's file or a
+/// template's in the same directory, and not a path that only looks like it.
+fn is_pool_vars(path: &str, pool_dir: &Path, vm: &str) -> bool {
+    Path::new(path) == pool_dir.join(volnames::vars_name(vm))
+}
+
+/// The UEFI variables file the definition's `<nvram>` names when it is anything but the VM's own file `<vm>.vars`
+/// directly in `pool_dir`, which a delete must keep because deletion removes only what the server made for the VM in
+/// `manage.disk_pool`. A file in the pool that the definition names by hand, such as another VM's variables or a
+/// template's, is kept too. `None` for a VM without `<nvram>`, or with its own file. An `<nvram>` that names no file,
+/// such as one backed by a network source, counts as outside.
 ///
 /// # Errors
 ///
 /// Fails when the definition is not XML.
-pub fn nvram_outside_pool(inactive_xml: &str, pool_dir: Option<&Path>) -> Result<Option<String>> {
+pub fn nvram_outside_pool(
+    inactive_xml: &str,
+    pool_dir: Option<&Path>,
+    vm: &str,
+) -> Result<Option<String>> {
     let doc = roxmltree::Document::parse(inactive_xml)
         .context("reading the <nvram> of the definition")?;
     let Some(nvram) = doc
@@ -102,7 +114,7 @@ pub fn nvram_outside_pool(inactive_xml: &str, pool_dir: Option<&Path>) -> Result
         .map(str::trim)
         .filter(|p| !p.is_empty());
     match path {
-        Some(p) if pool_dir.is_some_and(|dir| Path::new(p).parent() == Some(dir)) => Ok(None),
+        Some(p) if pool_dir.is_some_and(|dir| is_pool_vars(p, dir, vm)) => Ok(None),
         Some(p) => Ok(Some(p.to_owned())),
         None => Ok(Some(
             "(a variables store the definition names by no file path)".to_owned(),
@@ -444,14 +456,16 @@ mod tests {
         Owner::default()
     }
 
+    /// What `nvram_outside_pool` names for the VM `t-x`.
+    fn kept(xml: &str, pool: Option<&Path>) -> Result<Option<String>> {
+        nvram_outside_pool(xml, pool, "t-x")
+    }
+
     #[test]
     fn a_variables_file_in_the_pool_or_no_nvram_needs_no_keeping() {
         let pool = Some(Path::new(POOL));
-        assert_eq!(nvram_outside_pool(&uefi_definition(), pool).unwrap(), None);
-        assert_eq!(
-            nvram_outside_pool(&definition("<type>hvm</type>"), pool).unwrap(),
-            None
-        );
+        assert_eq!(kept(&uefi_definition(), pool).unwrap(), None);
+        assert_eq!(kept(&definition("<type>hvm</type>"), pool).unwrap(), None);
     }
 
     #[test]
@@ -459,30 +473,50 @@ mod tests {
         let pool = Some(Path::new(POOL));
         let libvirt = "/var/lib/libvirt/qemu/nvram/v_VARS.fd";
         let elsewhere = definition(&format!("<nvram>{libvirt}</nvram>"));
-        assert_eq!(
-            nvram_outside_pool(&elsewhere, pool).unwrap().as_deref(),
-            Some(libvirt)
-        );
+        assert_eq!(kept(&elsewhere, pool).unwrap().as_deref(), Some(libvirt));
         // A file in a subdirectory of the pool directory is not in the pool.
         let nested = definition(&format!("<nvram>{POOL}/sub/t-x.vars</nvram>"));
-        assert!(nvram_outside_pool(&nested, pool).unwrap().is_some());
+        assert!(kept(&nested, pool).unwrap().is_some());
         // Without a pool directory, every file is outside it.
-        assert!(
-            nvram_outside_pool(&uefi_definition(), None)
-                .unwrap()
-                .is_some()
-        );
+        assert!(kept(&uefi_definition(), None).unwrap().is_some());
         // The newer form names the file in a <source> child.
         let source = definition("<nvram type='file'><source file='/srv/v.fd'/></nvram>");
-        assert_eq!(
-            nvram_outside_pool(&source, pool).unwrap().as_deref(),
-            Some("/srv/v.fd")
-        );
+        assert_eq!(kept(&source, pool).unwrap().as_deref(), Some("/srv/v.fd"));
         // A store named by no file path is kept too.
         let network =
             definition("<nvram type='network'><source protocol='iscsi' name='x'/></nvram>");
-        assert!(nvram_outside_pool(&network, pool).unwrap().is_some());
-        assert!(nvram_outside_pool("not xml", pool).is_err());
+        assert!(kept(&network, pool).unwrap().is_some());
+        assert!(kept("not xml", pool).is_err());
+    }
+
+    #[test]
+    fn a_pool_file_that_is_not_the_vms_own_variables_is_named_for_keeping() {
+        // The refusal case: the definition of `t-x` names another VM's variables, a template's, or a name that only
+        // looks like its own, in the pool directory, and libvirt would delete it on undefine unless the caller keeps it.
+        let pool = Some(Path::new(POOL));
+        for name in [
+            "other.vars",
+            "tpl@x.vars",
+            "t-x.vars.bak",
+            "t-xx.vars",
+            "t-x",
+        ] {
+            let path = format!("{POOL}/{name}");
+            let text = definition(&format!("<nvram>{path}</nvram>"));
+            assert_eq!(
+                kept(&text, pool).unwrap().as_deref(),
+                Some(path.as_str()),
+                "{path}"
+            );
+            let source = definition(&format!(
+                "<nvram type='file'><source file='{path}'/></nvram>"
+            ));
+            assert_eq!(
+                kept(&source, pool).unwrap().as_deref(),
+                Some(path.as_str()),
+                "{path}"
+            );
+        }
     }
 
     #[test]

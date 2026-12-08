@@ -1,0 +1,37 @@
+[
+  {
+    "tool": "snapshot_create",
+    "args": {
+      "vm": "t-sd",
+      "snapshot": "s1"
+    },
+    "expect": {
+      "error": true,
+      "contains": [
+        "cannot save the state of snapshot 's1' of 't-sd'",
+        "t-sd.vars",
+        "not raw",
+        "qcow2",
+        "the snapshot was deleted again"
+      ]
+    }
+  },
+  {
+    "tool": "snapshot_list",
+    "args": {
+      "vm": "t-sd"
+    },
+    "expect": {
+      "matches": "^\\[\\]$"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-sd"
+    },
+    "expect": {
+      "contains": "deleted VM 't-sd'"
+    }
+  }
+]

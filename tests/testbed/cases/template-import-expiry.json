@@ -1,0 +1,86 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tixp",
+      "image": "${share}/tiny.qcow2",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "contains": "imported template 't-tixp'"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tixv",
+      "template": "t-tixp",
+      "lifetime_minutes": 1,
+      "start": false
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-tixv' from template 't-tixp'",
+        "in 1 minutes"
+      ]
+    }
+  },
+  {
+    "tool": "list_vms",
+    "args": {},
+    "expect": {
+      "contains": "\"name\": \"t-tixv\""
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "__sleep__",
+    "args": {
+      "secs": 130
+    }
+  },
+  {
+    "tool": "__time__"
+  },
+  {
+    "tool": "list_vms",
+    "args": {},
+    "expect": {
+      "contains": "\"name\": \"t-listed\"",
+      "absent": "\"name\": \"t-tixv\""
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-tixp\"",
+        "\"vms_using_it\": 0"
+      ]
+    }
+  },
+  {
+    "tool": "template_delete",
+    "args": {
+      "name": "t-tixp"
+    },
+    "expect": {
+      "contains": [
+        "deleted template 't-tixp'",
+        "tpl@t-tixp.qcow2",
+        "tpl@t-tixp.meta"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "absent": "t-tixp"
+    }
+  }
+]

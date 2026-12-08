@@ -23,8 +23,9 @@ use crate::volnames;
 /// How many bytes of a raw boot disk `gather` reads to look for the qcow2 magic.
 const HEAD_LEN: u64 = 4096;
 
-/// How many bytes of a UEFI variables file `gather` reads to look for an image or container signature.
-const VARS_HEAD_LEN: u64 = 4096;
+/// How many bytes of a UEFI variables file `gather` reads to look for an image or container signature, and a copy of a
+/// state file reads of its source for the same look.
+pub const VARS_HEAD_LEN: u64 = 4096;
 
 /// The longest backing chain `gather` follows, so that a loop in the volumes ends in a refusal.
 const MAX_CHAIN: usize = 32;

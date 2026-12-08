@@ -61,8 +61,10 @@ const UNDEFINE_FLAGS: u32 = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
     | sys::VIR_DOMAIN_UNDEFINE_NVRAM
     | sys::VIR_DOMAIN_UNDEFINE_TPM;
 
-/// The host files a VM's definition names outside `manage.disk_pool` that libvirt would delete on undefine: TPM state
-/// and the UEFI variables file. A delete keeps them, because deletion removes only what lies in the pool.
+/// The host files a VM's definition names that libvirt would delete on undefine and that are not the VM's own `<vm>.tpm`
+/// and `<vm>.vars` in `manage.disk_pool`: TPM state and the UEFI variables file. A delete keeps them, because deletion
+/// removes only what the server made for the VM in the pool, and a path in the pool that the definition names by hand,
+/// such as another VM's file or a template's, is not that.
 #[derive(Debug, Default)]
 struct KeptOutside {
     /// TPM state paths, as `tpm::state_outside_pool` lists them.
@@ -72,11 +74,11 @@ struct KeptOutside {
 }
 
 impl KeptOutside {
-    /// What `inactive_xml` names outside `pool_dir`.
-    fn of(inactive_xml: &str, pool_dir: Option<&Path>) -> Result<Self> {
+    /// What `inactive_xml`, the definition of VM `vm`, names besides the VM's own files in `pool_dir`.
+    fn of(inactive_xml: &str, pool_dir: Option<&Path>, vm: &str) -> Result<Self> {
         Ok(Self {
-            tpm: tpm::state_outside_pool(inactive_xml, pool_dir)?,
-            nvram: firmware::nvram_outside_pool(inactive_xml, pool_dir)?,
+            tpm: tpm::state_outside_pool(inactive_xml, pool_dir, vm)?,
+            nvram: firmware::nvram_outside_pool(inactive_xml, pool_dir, vm)?,
         })
     }
 
@@ -92,18 +94,19 @@ impl KeptOutside {
         flags
     }
 
-    /// The report text naming the kept files, empty when there are none.
+    /// The report text naming the kept files, empty when there are none. A kept file may lie in the pool, as another
+    /// VM's or a template's, so the text says why it stays and not where it is.
     fn note(&self) -> String {
         let mut note = String::new();
         if !self.tpm.is_empty() {
             note.push_str(&format!(
-                "; left TPM state outside manage.disk_pool in place: {}",
+                "; left TPM state in place, because it is not this VM's own file in manage.disk_pool: {}",
                 self.tpm.join(", ")
             ));
         }
         if let Some(nvram) = &self.nvram {
             note.push_str(&format!(
-                "; left UEFI variables outside manage.disk_pool in place: {nvram}"
+                "; left UEFI variables in place, because they are not this VM's own file in manage.disk_pool: {nvram}"
             ));
         }
         note
@@ -434,7 +437,7 @@ impl CaptureSubject for LibvirtVm<'_> {
 
 /// Redefines `dom` from its persistent definition with the capture mark set to `mark`, or removed with `None`.
 fn redefine_with_capturing(hv: &Hypervisor, dom: &Domain, mark: Option<&Mark>) -> Result<()> {
-    let xml = with_capturing(&inactive_xml(dom)?, mark)?;
+    let xml = with_capturing(&definition_xml(dom)?, mark)?;
     hv.with_conn(|conn| {
         Domain::define_xml(conn, &xml).map_err(|e| {
             anyhow!(
@@ -552,7 +555,7 @@ pub fn is_owned(dom: &Domain) -> bool {
 /// carry the template's name and the disk generation, and an expiry when they have a lifetime; a UEFI VM the server
 /// started first carries the firmware record; and a VM that a capture is copying carries the capture mark. Only the server
 /// writes them: the create tools when they define a domain, and, on a VM that already carries the element, a reset
-/// (`generation`, `expires`), the first start (the firmware record) and a capture (`capturing`).
+/// (`generation` only), the first start (the firmware record) and a capture (`capturing`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Owner {
     pub template: Option<String>,
@@ -710,6 +713,18 @@ struct CreatePaths {
     network: Option<String>,
 }
 
+/// Resolves the ISO `path` inside `manage.iso_dirs` (`Config::iso_file`), and refuses a file that lies directly in the
+/// directory of any storage pool, because that file is one of the pool's volumes, a template's disk or another VM's
+/// among them. Every ISO a tool attaches comes through here, and a pool list that libvirt cannot give refuses the ISO.
+fn iso_file(hv: &Hypervisor, path: &str) -> Result<PathBuf> {
+    let real = hv.config.iso_file(path)?;
+    let pools = hv
+        .pool_targets()
+        .context("listing libvirt storage pools to check that the ISO is no pool volume")?;
+    crate::config::refuse_iso_in_pool(&real, &pools)?;
+    Ok(real)
+}
+
 pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
     let m = &hv.config.manage;
     check_vm_name(&vm.name, "VM name")?;
@@ -727,20 +742,16 @@ pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
         vm.extra_isos.len(),
     )?;
     let paths = CreatePaths {
-        iso: vm
-            .iso
-            .as_deref()
-            .map(|p| hv.config.iso_file(p))
-            .transpose()?,
+        iso: vm.iso.as_deref().map(|p| iso_file(hv, p)).transpose()?,
         driver_iso: vm
             .driver_iso
             .as_deref()
-            .map(|p| hv.config.iso_file(p))
+            .map(|p| iso_file(hv, p))
             .transpose()?,
         extra_isos: vm
             .extra_isos
             .iter()
-            .map(|p| hv.config.iso_file(p))
+            .map(|p| iso_file(hv, p))
             .collect::<Result<Vec<_>>>()?,
         network: match vm.network.take() {
             Some(n) => Some(n),
@@ -1760,9 +1771,9 @@ pub fn reset(
             Seed::None => None,
         };
         // The new TPM state is made here, while the VM still runs and its file is untouched.
-        let definition_xml = inactive_xml(dom)?;
-        let uefi = reset_flags(&definition_xml)? != 0;
-        let tpm_source = snapshot_state::definition(&definition_xml, pool_dir(&pool)?.as_deref(), name)?.tpm;
+        let definition = definition_xml(dom)?;
+        let uefi = reset_flags(&definition)? != 0;
+        let tpm_source = snapshot_state::definition(&definition, pool_dir(&pool)?.as_deref(), name)?.tpm;
         let tpm_plan = reset_tpm::plan(
             name,
             &tpm_source,
@@ -1823,7 +1834,7 @@ pub fn reset(
 
         // 4. The same domain with the new disks and owner attributes.
         let redefined = (|| -> Result<Vec<DiskInfo>> {
-            let old_xml = inactive_xml(dom)?;
+            let old_xml = definition_xml(dom)?;
             let overlay_path = overlay.get_path()?;
             let seed_path = seed_vol.as_ref().map(StorageVol::get_path).transpose()?;
             let new_owner = reset_owner(&old_xml, next)?;
@@ -2120,7 +2131,7 @@ pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
             .collect();
         let pool = disk_pool(conn, m)?;
         // libvirt deletes the TPM state and UEFI variables its definition names, so files outside the pool are kept.
-        let kept = KeptOutside::of(&xml, pool_dir(&pool)?.as_deref())?;
+        let kept = KeptOutside::of(&xml, pool_dir(&pool)?.as_deref(), &name)?;
         // The saved state of the snapshots goes before the disks, so that a failure keeps the VM with its boot disk.
         let saved_state =
             delete_saved_state(hv, conn, &name, &snapshot_names(dom)?)?.require_complete(&name)?;
@@ -2256,7 +2267,7 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
             Some(p) => pool_dir(p)?,
             None => None,
         };
-        let outside = KeptOutside::of(&xml, dir.as_deref())?;
+        let outside = KeptOutside::of(&xml, dir.as_deref(), name)?;
         // The snapshots go with the definition, so their names are read first: each one's saved state is deleted by
         // its derived name.
         let snapshots = snapshot_names(dom)?;
@@ -2400,15 +2411,14 @@ pub fn set_resources(
     }
     let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
-    let xml = inactive_xml(dom)?;
+    // The definition keeps a display password through a rewrite, and so serves the checks and the rewrite only.
+    let xml = definition_xml(dom)?;
     let doc = roxmltree::Document::parse(&xml)?;
     let cfg = sys::VIR_DOMAIN_AFFECT_CONFIG;
     let mut done = Vec::new();
     if let Some(n) = vcpus {
         check_vcpus(m, n)?;
-        // The secure definition keeps a display password through the rewrite, as set_display reads it.
-        let secure = dom.get_xml_desc(SET_DISPLAY_XML_FLAGS)?;
-        match with_vcpus(&secure, n)? {
+        match with_vcpus(&xml, n)? {
             Some(rewritten) => hv.with_conn(|conn| {
                 Domain::define_xml(conn, &rewritten)
                     .map_err(|e| anyhow!("cannot set vCPUs: {}", e.message()))?;
@@ -2544,7 +2554,7 @@ pub fn set_cdrom(
     target: Option<&str>,
     iso: Option<&str>,
 ) -> Result<String> {
-    let iso = iso.map(|p| hv.config.iso_file(p)).transpose()?;
+    let iso = iso.map(|p| iso_file(hv, p)).transpose()?;
     let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     let active = dom.is_active()?;
@@ -2608,10 +2618,10 @@ fn refuse_saved_state(name: &str, saved: bool) -> Result<()> {
     Ok(())
 }
 
-/// The flags `set_display` reads a definition with: the persistent one, with the security info. libvirt leaves
+/// The flags `definition_xml` reads a definition with: the persistent one, with the security info. libvirt leaves
 /// `passwd` and `passwdValidTo` out of `<graphics>` unless `VIR_DOMAIN_XML_SECURE` is set, so without it a password
 /// would be neither seen nor kept when the definition is written back.
-const SET_DISPLAY_XML_FLAGS: u32 = sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE;
+const DEFINITION_XML_FLAGS: u32 = sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE;
 
 /// Replaces the `<graphics>` elements of a shut-off VM's persistent definition with those of `display`, and nothing
 /// else. The VM must be one the server may manage, and not under a capture. The definition it reads holds secrets, so it
@@ -2629,7 +2639,7 @@ pub fn set_display(hv: &Hypervisor, name: &str, display: DisplayKind) -> Result<
         dom.has_managed_save(0)
             .map_err(|e| anyhow!("cannot read the saved state of '{name}': {}", e.message()))?,
     )?;
-    let xml = graphics::with_display(&dom.get_xml_desc(SET_DISPLAY_XML_FLAGS)?, display)
+    let xml = graphics::with_display(&definition_xml(dom)?, display)
         .with_context(|| format!("cannot change the display of VM '{name}'"))?;
     hv.with_conn(|conn| {
         Domain::define_xml(conn, &xml)
@@ -2703,6 +2713,19 @@ pub fn detach_nic(hv: &Hypervisor, name: &str, mac: &str) -> Result<String> {
     ))
 }
 
+/// Whether `snapshot_create` copies a VM's variables and TPM state into the pool with the snapshot: for a shut-off VM
+/// the server created, with a pool to put them in. A revert restores the state only for such a VM, because it writes
+/// the files under the management lock, which a VM without an owner element does not take. A running VM's files are
+/// not copied.
+fn saves_state(owned: bool, shut_off: bool, pool_set: bool) -> bool {
+    owned && shut_off && pool_set
+}
+
+/// What `snapshot_create` tells about the variables and TPM state of a shut-off VM that the server did not create,
+/// when the VM has some.
+const NOT_OWNED_UNSAVED: &str = "no variables or TPM state was saved, because the server did not create the VM, and a \
+     revert restores that state only for a VM it created";
+
 pub fn snapshot_create(
     hv: &Hypervisor,
     name: &str,
@@ -2724,10 +2747,11 @@ pub fn snapshot_create(
         xml,
         taken: None,
     };
-    // A shut-off VM's variables and TPM state are copied into the pool with the snapshot. A running VM's are not, and
-    // without a configured pool there is nowhere to put them.
-    let copies = !dom.is_active()? && !hv.config.manage.disk_pool.is_empty();
-    let saved = if copies {
+    // The guard is there exactly when the VM has an owner element, as in `snapshot_revert`.
+    let owned = changing.guard.is_some();
+    let shut_off = !dom.is_active()?;
+    let pool_set = !hv.config.manage.disk_pool.is_empty();
+    let mut saved = if saves_state(owned, shut_off, pool_set) {
         let xml = inactive_xml(dom)?;
         hv.with_conn(|conn| {
             let mut pool = PoolVolumes::open(hv, conn)?;
@@ -2738,6 +2762,9 @@ pub fn snapshot_create(
     } else {
         snapshot_state::create_running(&mut calls, name)?
     };
+    if !owned && shut_off && pool_set && keeps_state(&inactive_xml(dom)?, name)? {
+        saved.unsaved.push(NOT_OWNED_UNSAVED.to_string());
+    }
     let mut msg = format!(
         "created snapshot '{snapshot}' of '{name}' ({})",
         hypervisor::state_name(dom)
@@ -3771,7 +3798,7 @@ pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
         // hash, because the hash takes time and another libvirt client, which takes no lock, may change the
         // persistent definition meanwhile; redefining a copy read earlier would undo its change.
         let qualifying_definition = || -> Result<String> {
-            let inactive = inactive_xml(dom)?;
+            let inactive = definition_xml(dom)?;
             let owner = owner_in_domain_xml(&inactive)?;
             if !records_first_start(
                 hv.can_manage(dom),
@@ -3989,6 +4016,26 @@ fn running_hint(dom: &Domain) -> &'static str {
 
 pub(crate) fn inactive_xml(dom: &Domain) -> Result<String> {
     Ok(dom.get_xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)?)
+}
+
+/// A domain's XML as libvirt gives it for a set of flags, so that a test can stand in for libvirt, which leaves a display
+/// password out of the XML unless the flags ask for the security info.
+trait XmlDesc {
+    fn xml_desc(&self, flags: u32) -> Result<String>;
+}
+
+impl XmlDesc for Domain {
+    fn xml_desc(&self, flags: u32) -> Result<String> {
+        Ok(self.get_xml_desc(flags)?)
+    }
+}
+
+/// The persistent definition of `dom`, read to be defined again after a change. Every `Domain::define_xml` call that
+/// writes back a definition it read takes it from here, because `inactive_xml` omits `passwd` and `passwdValidTo` from
+/// `<graphics>`, so a definition written back from it would lose a display password. The definition holds secrets, so
+/// it serves the rewrite only, and no log line, error or reply carries any of it.
+fn definition_xml(source: &impl XmlDesc) -> Result<String> {
+    source.xml_desc(DEFINITION_XML_FLAGS)
 }
 
 /// The `<cpu>` element of a VM this server defines: the host's CPU, with every vCPU a core of one socket. Without a
@@ -5132,10 +5179,10 @@ mod tests {
     }
 
     #[test]
-    fn set_display_reads_the_definition_with_the_security_info_that_carries_passwords() {
+    fn a_definition_is_read_with_the_security_info_that_carries_passwords() {
         // libvirt leaves passwd and passwdValidTo out of <graphics> unless VIR_DOMAIN_XML_SECURE is set.
         assert_eq!(
-            SET_DISPLAY_XML_FLAGS,
+            DEFINITION_XML_FLAGS,
             sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE
         );
     }
@@ -7488,7 +7535,10 @@ mod tests {
         let msg = expiry_report("t", "u-1", &[], &outside).unwrap();
         assert!(msg.contains("/home/u/other.tpm"), "{msg}");
         assert!(msg.contains("TPM state"), "{msg}");
-        assert!(msg.contains("outside manage.disk_pool"), "{msg}");
+        assert!(
+            msg.contains("not this VM's own file in manage.disk_pool"),
+            "{msg}"
+        );
         let none = expiry_report("t", "u-1", &[], &KeptOutside::default()).unwrap();
         assert!(!none.contains("TPM"), "{none}");
     }
@@ -7535,6 +7585,64 @@ mod tests {
     }
 
     #[test]
+    fn state_files_in_the_pool_that_are_not_the_vms_own_are_kept_by_the_undefine_flags() {
+        // The refusal: a definition that names another VM's file, or a name built like a template volume's, in the
+        // pool directory gives the KEEP flags, so libvirt deletes neither. The VM's own files are deleted as before.
+        let pool = Path::new("/pool");
+        let definition = |nvram: &str, tpm: &str| {
+            format!(
+                "<domain><name>t-a</name><os firmware='efi'><nvram>{nvram}</nvram></os><devices>\
+                 <tpm model='tpm-crb'><backend type='emulator' version='2.0'>\
+                 <source type='file' path='{tpm}'/></backend></tpm></devices></domain>"
+            )
+        };
+        let flags = |nvram: &str, tpm: &str| {
+            KeptOutside::of(&definition(nvram, tpm), Some(pool), "t-a")
+                .unwrap()
+                .undefine_flags()
+        };
+        assert_eq!(flags("/pool/t-a.vars", "/pool/t-a.tpm"), UNDEFINE_FLAGS);
+        let keep_nvram = (UNDEFINE_FLAGS & !sys::VIR_DOMAIN_UNDEFINE_NVRAM)
+            | sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM;
+        let keep_tpm =
+            (UNDEFINE_FLAGS & !sys::VIR_DOMAIN_UNDEFINE_TPM) | sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM;
+        assert_eq!(flags("/pool/other.vars", "/pool/t-a.tpm"), keep_nvram);
+        assert_eq!(flags("/pool/t-a.vars", "/pool/tpl@x.tpm"), keep_tpm);
+        let keep_both =
+            (UNDEFINE_FLAGS & !sys::VIR_DOMAIN_UNDEFINE_NVRAM & !sys::VIR_DOMAIN_UNDEFINE_TPM)
+                | sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM
+                | sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM;
+        assert_eq!(flags("/pool/tpl@x.vars", "/pool/other.tpm"), keep_both);
+    }
+
+    #[test]
+    fn snapshot_create_copies_state_only_for_a_shut_off_vm_the_server_created() {
+        // The refusal: a VM without an owner element is shut off with a pool set, and its snapshot copies no state,
+        // because a revert restores none for it and the copy would run without the management lock.
+        assert!(saves_state(true, true, true));
+        assert!(!saves_state(false, true, true));
+        assert!(!saves_state(true, false, true));
+        assert!(!saves_state(true, true, false));
+        assert!(NOT_OWNED_UNSAVED.contains("did not create the VM"));
+        assert!(NOT_OWNED_UNSAVED.contains("only for a VM it created"));
+        // The owner is told by the management lock's guard, which `revert` reads the same way: only a VM with an
+        // owner element has one.
+        let (code, _) = include_str!("manage.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the tests module follows the code");
+        let body: Vec<&str> = lines_by_function(code)
+            .into_iter()
+            .filter(|(name, _)| name == "snapshot_create")
+            .map(|(_, line)| line)
+            .collect();
+        assert!(
+            body.iter()
+                .any(|l| l.contains("let owned = changing.guard.is_some();"))
+        );
+        assert!(body.iter().any(|l| l.contains("saves_state(owned,")));
+    }
+
+    #[test]
     fn a_kept_note_lists_every_path_and_is_empty_without_any() {
         assert_eq!(KeptOutside::default().note(), "");
         let note = KeptOutside {
@@ -7544,14 +7652,19 @@ mod tests {
         .note();
         assert!(note.starts_with("; "), "{note}");
         assert!(
-            note.contains("TPM state outside manage.disk_pool"),
+            note.contains(
+                "; left TPM state in place, because it is not this VM's own file in manage.disk_pool: /a/x.tpm, /b/y.tpm"
+            ),
             "{note}"
         );
-        assert!(note.contains("/a/x.tpm, /b/y.tpm"), "{note}");
         assert!(
-            note.contains("; left UEFI variables outside manage.disk_pool in place: /c/v_VARS.fd"),
+            note.contains(
+                "; left UEFI variables in place, because they are not this VM's own file in manage.disk_pool: /c/v_VARS.fd"
+            ),
             "{note}"
         );
+        // The text no longer says where the file is: a kept file can lie in the pool.
+        assert!(!note.contains("outside"), "{note}");
     }
 
     #[test]
@@ -8705,6 +8818,164 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("already carries a capture mark"), "{err}");
+    }
+
+    /// A VM whose VNC display has the password `x`, as libvirt shows it: the password is in the XML only when the flags
+    /// ask for the security info.
+    struct PasswordDefinition;
+
+    impl XmlDesc for PasswordDefinition {
+        fn xml_desc(&self, flags: u32) -> Result<String> {
+            if flags & sys::VIR_DOMAIN_XML_INACTIVE == 0 {
+                bail!("the live definition is not the one to write back");
+            }
+            let password = if flags & sys::VIR_DOMAIN_XML_SECURE == 0 {
+                ""
+            } else {
+                " passwd='x'"
+            };
+            Ok(OWNED_DOMAIN.replace(
+                "</metadata>",
+                &format!(
+                    "</metadata><devices><graphics type='vnc' port='-1'{password}/></devices>"
+                ),
+            ))
+        }
+    }
+
+    #[test]
+    fn the_mark_rewrite_keeps_a_display_password() {
+        // `redefine_with_capturing` defines `with_capturing` of `definition_xml`, for the set and the clear alike.
+        let read = definition_xml(&PasswordDefinition).unwrap();
+        let marked = with_capturing(&read, Some(&capture_mark())).unwrap();
+        assert!(
+            marked.contains("<graphics type='vnc' port='-1' passwd='x'/>"),
+            "the set lost the password"
+        );
+        let cleared = with_capturing(&marked, None).unwrap();
+        assert!(
+            cleared.contains("passwd='x'"),
+            "the clear lost the password"
+        );
+        // The stand-in is faithful: a read without the security info loses the password, which is what `inactive_xml`
+        // does, and a read of the live definition is refused.
+        let plain = PasswordDefinition
+            .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+            .unwrap();
+        assert!(!plain.contains("passwd"), "{plain}");
+        assert!(
+            PasswordDefinition
+                .xml_desc(sys::VIR_DOMAIN_XML_SECURE)
+                .is_err()
+        );
+    }
+
+    /// The `.rs` files under `src/`, each as its path under `src/` and its code before the tests module.
+    fn production_sources() -> Vec<(String, String)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let (code, _) = source
+                        .split_once("#[cfg(test)]\nmod tests {")
+                        .unwrap_or((&source, ""));
+                    let name = path.strip_prefix(root).unwrap().display().to_string();
+                    out.push((name, code.to_string()));
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        walk(&root, &root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn every_definition_that_is_written_back_is_read_with_the_security_info() {
+        // libvirt leaves a display password out of an inactive definition unless it is asked for the security info, so a
+        // definition read without it and defined again loses the password. Each function that calls `define_xml` reads
+        // through `definition_xml`, which sets the flags, and through no other way that reads a persistent definition.
+        let mut definers = Vec::new();
+        for (file, code) in production_sources() {
+            let lines = lines_by_function(&code);
+            let mut names: Vec<&str> = lines
+                .iter()
+                .filter(|(_, line)| line.contains("Domain::define_xml("))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            for name in names {
+                let body: Vec<&str> = lines
+                    .iter()
+                    .filter(|(n, _)| n == name)
+                    .map(|(_, line)| *line)
+                    .collect();
+                definers.push((file.clone(), name.to_string(), body.join("\n")));
+            }
+        }
+        let found: Vec<(&str, &str)> = definers
+            .iter()
+            .map(|(file, name, _)| (file.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("manage.rs", "define"),
+                ("manage.rs", "record_firmware"),
+                ("manage.rs", "redefine_with_capturing"),
+                ("manage.rs", "reset"),
+                ("manage.rs", "set_display"),
+                ("manage.rs", "set_resources"),
+            ],
+            "a new caller of define_xml needs a place in this list, and a read through definition_xml"
+        );
+        for (file, name, body) in &definers {
+            // `LibvirtDefiner::define` defines a definition that `domain_xml` built, and reads none.
+            if name == "define" {
+                continue;
+            }
+            assert!(
+                body.contains("definition_xml("),
+                "{file} {name} reads no definition_xml"
+            );
+            for line in body.lines() {
+                let plain_read =
+                    line.contains("get_xml_desc(") && !line.contains("get_xml_desc(0)");
+                assert!(
+                    !calls(line, "inactive_xml")
+                        && !line.contains("VIR_DOMAIN_XML_INACTIVE")
+                        && !plain_read,
+                    "{file} {name} reads a definition another way: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_iso_path_is_resolved_through_the_pool_check() {
+        // An ISO directly in a pool's directory is a pool volume. `Config::iso_file` does not know the pools, so the one
+        // function that calls it also refuses such a file, and no tool calls `Config::iso_file` itself.
+        let mut callers = Vec::new();
+        let mut checked = false;
+        for (file, code) in production_sources() {
+            for (name, line) in lines_by_function(&code) {
+                if line.contains(".iso_file(") {
+                    callers.push((file.clone(), name.clone()));
+                }
+                if file == "manage.rs" && name == "iso_file" && line.contains("refuse_iso_in_pool(")
+                {
+                    checked = true;
+                }
+            }
+        }
+        callers.dedup();
+        assert_eq!(callers, [("manage.rs".to_string(), "iso_file".to_string())]);
+        assert!(checked, "manage::iso_file does not call refuse_iso_in_pool");
     }
 
     #[test]

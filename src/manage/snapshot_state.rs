@@ -17,8 +17,10 @@ use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 
 use super::{delete_by_handle, disk_pool, volume_listed};
+use crate::capture;
 use crate::hypervisor::Hypervisor;
 use crate::image::{self, Format};
+use crate::tpm;
 use crate::volnames::{self, CopyRole, StateKind};
 
 /// The kinds of state a VM has, in the order the copies are made.
@@ -34,9 +36,13 @@ pub(super) trait StateVolumes {
     fn refresh(&mut self) -> Result<()>;
     /// Whether the pool holds a volume named `name`.
     fn exists(&mut self, name: &str) -> Result<bool>;
-    /// Copies the volume `source` to the new volume `target`, raw, keeping the owner, and checks the copy. A failed
+    /// Copies the volume `source` to the new volume `target`, raw, keeping the owner, and checks the copy. It refuses a
+    /// `source` that is not a plain raw state file of a sane size (`check_source`) before it makes anything. A failed
     /// copy leaves no `target` behind, and a `target` that exists already is never touched.
     fn copy(&mut self, source: &str, target: &str) -> Result<()>;
+    /// Runs the check of `source` that `copy` runs first, and changes nothing. A caller that deletes a volume to copy
+    /// onto its name calls it before the delete, so that a source that `copy` would refuse costs no volume.
+    fn check_copyable(&mut self, source: &str) -> Result<()>;
     /// Reads both volumes in full and tells whether their bytes are equal, which `copy`'s check of the first bytes does
     /// not. A revert reads its journal back with it.
     fn same(&mut self, first: &str, second: &str) -> Result<bool>;
@@ -619,6 +625,78 @@ impl<'a> PoolVolumes<'a> {
     fn lookup(&self, name: &str) -> std::result::Result<StorageVol, virt::error::Error> {
         StorageVol::lookup_by_name(&self.pool, name)
     }
+
+    /// Finds the volume `source` and refuses it unless `check_source` passes: the volume, its description and its
+    /// capacity. It changes nothing, so a caller can run it before it deletes a volume that the copy is to replace.
+    fn checked_source(&self, source: &str) -> Result<(StorageVol, String, u64)> {
+        let from = self
+            .lookup(source)
+            .map_err(|e| anyhow!("cannot find volume '{source}': {}", e.message()))?;
+        let capacity = from
+            .get_info()
+            .map_err(|e| anyhow!("cannot read the size of '{source}': {}", e.message()))?
+            .capacity;
+        let source_xml = from
+            .get_xml_desc(0)
+            .map_err(|e| anyhow!("cannot read the description of '{source}': {}", e.message()))?;
+        // The guest writes the variables, and the clone would take the capacity of whatever libvirt reads the file as,
+        // or follow a backing file the file names.
+        let head = image::download_head(self.conn, &from, capacity.min(capture::VARS_HEAD_LEN))
+            .with_context(|| format!("cannot read the start of '{source}'"))?;
+        let file = capture::VarsFile {
+            format: super::volume_format(&source_xml)?,
+            backing: capture::backing_path(&source_xml)?,
+            capacity,
+            head,
+        };
+        check_source(source, &file).with_context(|| format!("cannot copy '{source}'"))?;
+        Ok((from, source_xml, capacity))
+    }
+}
+
+/// What a state volume holds, read from its name's ending, which every name `volnames` builds has: `.vars` or `.tpm`.
+///
+/// # Errors
+///
+/// Fails for any other name, so that a copy never takes a volume that is no state file.
+fn kind_of_name(name: &str) -> Result<StateKind> {
+    if name.ends_with(".vars") {
+        Ok(StateKind::Vars)
+    } else if name.ends_with(".tpm") {
+        Ok(StateKind::Tpm)
+    } else {
+        bail!("volume '{name}' is neither a variables file nor TPM state")
+    }
+}
+
+/// Refuses a TPM state volume of more than `tpm::MAX_STATE_BYTES`.
+fn check_tpm_capacity(name: &str, capacity: u64) -> Result<()> {
+    if capacity > tpm::MAX_STATE_BYTES {
+        bail!(
+            "the TPM state volume {name} holds {capacity} bytes, more than the {} bytes that TPM state may hold",
+            tpm::MAX_STATE_BYTES
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a source volume that a copy must not clone: one libvirt reports as anything but raw or with a backing store,
+/// one whose capacity passes the bound of its kind (`capture::MAX_VARS_BYTES` for variables, `tpm::MAX_STATE_BYTES` for
+/// TPM state), and one whose first bytes look like an image or container. The guest writes `<vm>.vars` and, with Secure
+/// Boot off, can put a qcow2 header that names a backing file in it. libvirt then reports the volume as that qcow2
+/// image, and the clone would follow the backing file and take a capacity the guest chose. The checks are those of a
+/// capture of the variables (`capture::check_vars_file`).
+///
+/// # Errors
+///
+/// Fails on each of those, and for a name that is neither `.vars` nor `.tpm`.
+fn check_source(name: &str, file: &capture::VarsFile) -> Result<()> {
+    match kind_of_name(name)? {
+        StateKind::Vars => capture::check_vars_file(name, file),
+        StateKind::Tpm => capture::check_state_file("TPM state", name, file, |capacity| {
+            check_tpm_capacity(name, capacity)
+        }),
+    }
 }
 
 impl StateVolumes for PoolVolumes<'_> {
@@ -638,23 +716,17 @@ impl StateVolumes for PoolVolumes<'_> {
         )
     }
 
+    fn check_copyable(&mut self, source: &str) -> Result<()> {
+        self.checked_source(source).map(drop)
+    }
+
     fn copy(&mut self, source: &str, target: &str) -> Result<()> {
-        let from = self
-            .lookup(source)
-            .map_err(|e| anyhow!("cannot find volume '{source}': {}", e.message()))?;
-        let capacity = from
-            .get_info()
-            .map_err(|e| anyhow!("cannot read the size of '{source}': {}", e.message()))?
-            .capacity;
+        // The source is checked before anything is made.
+        let (from, source_xml, capacity) = self.checked_source(source)?;
         // The copy names the source's owner, group and mode, because a TPM state file that the swtpm user cannot open
         // keeps its VM from starting, and libvirt would otherwise give the copy to the server's own user.
-        let permissions = permissions_of(
-            source,
-            &from.get_xml_desc(0).map_err(|e| {
-                anyhow!("cannot read the permissions of '{source}': {}", e.message())
-            })?,
-        )
-        .with_context(|| format!("cannot copy '{source}'"))?;
+        let permissions = permissions_of(source, &source_xml)
+            .with_context(|| format!("cannot copy '{source}'"))?;
         let copy = StorageVol::create_xml_from(
             &self.pool,
             &copy_volume_xml(target, capacity, &permissions),
@@ -760,6 +832,11 @@ mod tests {
         fn exists(&mut self, name: &str) -> Result<bool> {
             self.calls.push(format!("exists {name}"));
             Ok(self.volumes.contains_key(name))
+        }
+
+        fn check_copyable(&mut self, source: &str) -> Result<()> {
+            self.calls.push(format!("check {source}"));
+            Ok(())
         }
 
         fn copy(&mut self, source: &str, target: &str) -> Result<()> {
@@ -1365,6 +1442,165 @@ mod tests {
             super::listing("tpl", &["s1".to_string()], &volumes),
             StateListing::default()
         );
+    }
+
+    /// A state file as libvirt shows it and the guest or swtpm made it: raw, no backing store, and plain bytes.
+    fn plain(capacity: u64) -> capture::VarsFile {
+        capture::VarsFile {
+            format: "raw".into(),
+            backing: None,
+            capacity,
+            head: vec![1; 4096],
+        }
+    }
+
+    #[test]
+    fn a_source_that_a_clone_would_follow_or_size_by_the_guests_choice_is_refused() {
+        // The refusal: the guest wrote a qcow2 header that names a backing file into its variables. libvirt then
+        // reports the volume as qcow2 with that backing file, and `create_xml_from` would follow it and take the
+        // capacity the guest chose. Each refusal comes from `check_source`, which `copy` runs before it makes a volume.
+        let qcow2_head = {
+            let mut head = vec![0; 4096];
+            head[..4].copy_from_slice(b"QFI\xfb");
+            head
+        };
+        let cases = [
+            (
+                "qcow2 as libvirt reports it",
+                "a.vars",
+                capture::VarsFile {
+                    format: "qcow2".into(),
+                    ..plain(540_672)
+                },
+                "not raw",
+            ),
+            (
+                "a backing store",
+                "a.vars",
+                capture::VarsFile {
+                    backing: Some("/etc/shadow".into()),
+                    ..plain(540_672)
+                },
+                "backing file, /etc/shadow",
+            ),
+            (
+                "variables over the bound",
+                "a.vars",
+                plain(capture::MAX_VARS_BYTES + 1),
+                "more than the 8 MiB",
+            ),
+            (
+                "TPM state over the bound",
+                "a.tpm",
+                plain(tpm::MAX_STATE_BYTES + 1),
+                "TPM state may hold",
+            ),
+            (
+                "qcow2 magic in a raw variables file",
+                "a.vars",
+                capture::VarsFile {
+                    head: qcow2_head.clone(),
+                    ..plain(540_672)
+                },
+                "starts like an image or container",
+            ),
+            (
+                "qcow2 magic in raw TPM state",
+                "a.tpm",
+                capture::VarsFile {
+                    head: qcow2_head,
+                    ..plain(4096)
+                },
+                "starts like an image or container",
+            ),
+            (
+                "an empty TPM state",
+                "a.tpm",
+                capture::VarsFile {
+                    head: vec![],
+                    ..plain(0)
+                },
+                "TPM state volume a.tpm is empty",
+            ),
+            (
+                "variables with no capacity",
+                "a.vars",
+                plain(0),
+                "variables volume a.vars is empty",
+            ),
+            (
+                "variables whose first bytes could not be read",
+                "a.vars",
+                capture::VarsFile {
+                    head: vec![],
+                    ..plain(540_672)
+                },
+                "variables volume a.vars is empty",
+            ),
+            (
+                "a name that is no state file",
+                "a.qcow2",
+                plain(4096),
+                "neither a variables file nor TPM state",
+            ),
+        ];
+        for (what, name, file, cause) in cases {
+            let err = format!("{:#}", check_source(name, &file).unwrap_err());
+            assert!(err.contains(cause), "{what}: {err}");
+            if name.ends_with(".vars") || name.ends_with(".tpm") {
+                assert!(err.contains(name), "{what} does not name the volume: {err}");
+            }
+        }
+        // The same checks pass a plain file, also at the bound.
+        check_source("a.vars", &plain(540_672)).unwrap();
+        check_source("a.vars", &plain(capture::MAX_VARS_BYTES)).unwrap();
+        check_source("a.tpm", &plain(4288)).unwrap();
+        check_source("a.tpm", &plain(tpm::MAX_STATE_BYTES)).unwrap();
+        check_source("a@s1.vars", &plain(540_672)).unwrap();
+        check_source("a@@revert@s1.tpm", &plain(4288)).unwrap();
+    }
+
+    #[test]
+    fn a_copy_checks_its_source_before_it_makes_the_volume() {
+        // `copy` needs libvirt, so this reads the order from the source: a source that fails `check_source` must leave
+        // no volume, so the clone comes after the checked source, and so does reading the permissions the copy would
+        // carry. The check itself sees the head of the volume, and `check_copyable` runs the same check.
+        let (code, _) = include_str!("snapshot_state.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the tests module follows the code");
+        let method = |start: &str| {
+            let (_, body) = code
+                .split_once(start)
+                .unwrap_or_else(|| panic!("{start} is in the file"));
+            let (body, _) = body
+                .split_once("\n    }\n")
+                .expect("the method ends before the next one");
+            body.to_string()
+        };
+        let at = |text: &str, needle: &str| {
+            text.lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no line with {needle}"))
+        };
+        let copy = method("    fn copy(&mut self, source: &str, target: &str) -> Result<()> {\n");
+        let checked = at(&copy, "self.checked_source(source)");
+        assert!(
+            checked < at(&copy, "permissions_of("),
+            "the check comes first"
+        );
+        assert!(
+            checked < at(&copy, "create_xml_from("),
+            "the check comes first"
+        );
+        let source = method(
+            "    fn checked_source(&self, source: &str) -> Result<(StorageVol, String, u64)> {\n",
+        );
+        assert!(
+            at(&source, "download_head(") < at(&source, "check_source(source"),
+            "the check sees the head"
+        );
+        let copyable = method("    fn check_copyable(&mut self, source: &str) -> Result<()> {\n");
+        assert!(copyable.contains("self.checked_source(source)"));
     }
 
     const TPM_VOLUME_XML: &str = "<volume type='file'><name>a.tpm</name><key>/p/a.tpm</key>\

@@ -277,8 +277,11 @@ fn plan(vm: &str, snapshot: &str, definition: &Definition, have: &BTreeSet<&str>
 
 /// Replaces the volume `target` with a copy of `source`: libvirt clones onto no existing name, and an upload over a
 /// longer volume leaves the old tail (probe 6), so `target` is deleted and cloned again. The clone has the owner of
-/// `source`.
+/// `source`. `source` is checked before `target` is deleted, because a `source` that `copy` refuses, such as a journal
+/// that no longer looks like a state file, would otherwise leave no state file at all.
 fn replace(io: &mut impl StateVolumes, source: &str, target: &str) -> Result<()> {
+    io.check_copyable(source)
+        .with_context(|| format!("'{target}' is kept, because '{source}' cannot be copied"))?;
     io.delete(target)
         .with_context(|| format!("cannot delete '{target}' to replace it"))?;
     io.copy(source, target)
@@ -682,6 +685,10 @@ impl StateVolumes for LibvirtRevertIo<'_> {
         self.pool.exists(name)
     }
 
+    fn check_copyable(&mut self, source: &str) -> Result<()> {
+        self.pool.check_copyable(source)
+    }
+
     fn copy(&mut self, source: &str, target: &str) -> Result<()> {
         self.pool.copy(source, target)
     }
@@ -749,6 +756,8 @@ mod tests {
         copy_from_journal_fails: bool,
         /// The read-back of a journal finds the copy wrong.
         same_fails: bool,
+        /// These volumes fail the check of a copy's source, as a journal that the guest or a crash damaged would.
+        bad_sources: Vec<String>,
         disk_fails: bool,
         /// A copy into this volume fails, once or always.
         copy_into_fails: Option<(String, bool)>,
@@ -783,6 +792,7 @@ mod tests {
                 names_fail: false,
                 copy_from_journal_fails: false,
                 same_fails: false,
+                bad_sources: Vec::new(),
                 disk_fails: false,
                 copy_into_fails: None,
                 at_disk: None,
@@ -872,7 +882,19 @@ mod tests {
             Ok(self.volumes.contains_key(name))
         }
 
+        fn check_copyable(&mut self, source: &str) -> Result<()> {
+            self.alive()?;
+            if self.bad_sources.iter().any(|bad| bad == source) {
+                bail!("the first bytes of '{source}' look like a disk image");
+            }
+            Ok(())
+        }
+
         fn copy(&mut self, source: &str, target: &str) -> Result<()> {
+            if self.bad_sources.iter().any(|bad| bad == source) {
+                self.alive()?;
+                bail!("copy refused the source '{source}'");
+            }
             if let Some((into, always)) = self.copy_into_fails.clone()
                 && into == target
             {
@@ -1576,6 +1598,52 @@ mod tests {
             assert!(derived.iter().any(|d| d == name), "{call}");
         }
         complete(&world, &kinds_of(&BOTH));
+    }
+
+    #[test]
+    fn abandon_keeps_the_state_file_when_the_journal_fails_the_source_check() {
+        // The revert's state files were replaced already, and the journal holds the original. A journal that the check
+        // of a copy's source refuses, as one whose first bytes became a disk image header would be, must not cost the
+        // state file the delete that comes before the copy.
+        let mut world = World::new(&kinds_of(&VARS));
+        world.disk = "reverted";
+        world
+            .volumes
+            .insert(own_name("a", StateKind::Vars), snap(StateKind::Vars));
+        world
+            .volumes
+            .insert(journal(StateKind::Vars), orig(StateKind::Vars));
+        world.bad_sources = vec![journal(StateKind::Vars)];
+        let err = format!("{:#}", abandon(&mut world, "a", "s1", &VARS).unwrap_err());
+        assert!(
+            err.contains("'a.vars' is kept") && err.contains("look like a disk image"),
+            "{err}"
+        );
+        assert_eq!(world.get("a.vars"), Some("snap-variables"), "{err}");
+        assert_eq!(
+            world.get(&journal(StateKind::Vars)),
+            Some("orig-variables"),
+            "the journal stays"
+        );
+        assert!(world.log.is_empty(), "nothing changed: {:?}", world.log);
+    }
+
+    #[test]
+    fn a_revert_whose_snapshot_copy_fails_the_source_check_deletes_no_state_file_for_it() {
+        let mut world = World::new(&kinds_of(&VARS));
+        world.bad_sources = vec![copy_name("a", "s1", StateKind::Vars)];
+        let err = format!("{:#}", revert(&mut world, "a", "s1", &VARS).unwrap_err());
+        assert!(err.contains("'a.vars' is kept"), "{err}");
+        // The only delete of the state file is the rollback's, after the failed step: the copy back of the journal.
+        let deletes = world
+            .log
+            .iter()
+            .filter(|call| *call == "delete a.vars")
+            .count();
+        assert_eq!(deletes, 1, "{:?}", world.log);
+        assert!(!world.log.contains(&"revert disk".to_string()));
+        assert_eq!(world.get("a.vars"), Some("orig-variables"), "{err}");
+        assert!(world.journals().is_empty(), "{:?}", world.journals());
     }
 
     #[test]

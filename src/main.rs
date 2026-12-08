@@ -176,7 +176,6 @@ async fn run() -> Result<()> {
         shares = ?config.host_share_dirs,
         "connected to libvirt"
     );
-    manage::log_template_problems(&hv);
     let state = Arc::new(State {
         hv,
         consoles: Consoles::default(),
@@ -189,8 +188,17 @@ async fn run() -> Result<()> {
     });
 
     if let Some(Command::Sweep) = cli.command {
+        // The sweep command registers no handlers, so a signal ends it as before, and it opens no stream while it logs.
+        manage::log_template_problems(&state.hv);
         return sweep::run_command(&state);
     }
+    // Before anything opens a libvirt stream, which `log_template_problems` does when it reads the template records,
+    // so that no signal takes its default action and ends the process with a stream open. A signal that arrives during
+    // the rest of the start waits in the handler, and the first wait in `serve_stdio` or `serve_http` hears it, so the
+    // server stops through `shut_down` before it serves a call.
+    let mut signals =
+        Signals::register().context("registering the SIGINT, SIGTERM and SIGHUP handlers")?;
+    manage::log_template_problems(&state.hv);
     // The sweep command returned above: only a serving process listens for events.
     events::worker::spawn(state.clone(), state.events.clone())
         .context("listening for libvirt events")?;
@@ -215,10 +223,6 @@ async fn run() -> Result<()> {
     }
     sweep::spawn(state.clone())?;
 
-    // Before the first client can start a copy, so that no signal takes its default action and ends the process with
-    // a stream open.
-    let mut signals =
-        Signals::register().context("registering the SIGINT, SIGTERM and SIGHUP handlers")?;
     let served = match cli.transport {
         Transport::Stdio => serve_stdio(state.clone(), &mut signals).await,
         Transport::Http => serve_http(state.clone(), &config, &mut signals).await,
@@ -471,6 +475,68 @@ mod tests {
     async fn a_sighup_ignored_at_start_gets_no_handler_and_any_other_start_gets_one() {
         assert!(Signals::register_with(true).unwrap().hangup.is_none());
         assert!(Signals::register_with(false).unwrap().hangup.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_signal_that_arrives_before_the_first_wait_is_heard_by_it() {
+        use rustix::process::{Signal as Sent, getpid, kill_process};
+        use std::time::Duration;
+
+        // The signal comes while the server is still starting and nobody waits for it yet. This test does not run with
+        // the other that raises signals in this process: it raises SIGUSR1 into a handler of its own.
+        let mut early = signal(SignalKind::user_defined1()).unwrap();
+        kill_process(getpid(), Sent::USR1).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(30), early.recv())
+            .await
+            .expect("the signal was lost before the first wait")
+            .expect("the handler stays registered");
+    }
+
+    #[test]
+    fn the_handlers_are_registered_before_any_libvirt_stream_can_open() {
+        // `log_template_problems` reads the template records through libvirt streams, and a signal with no handler ends
+        // the process with a stream open, which freezes libvirtd before 12.8.0. The start also spawns the work that may
+        // copy. The order is in `run`, which needs libvirt, so this reads it from the source.
+        let (code, _) = include_str!("main.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the tests module follows the code");
+        let (_, run) = code
+            .split_once("async fn run() -> Result<()> {")
+            .expect("run is in main.rs");
+        let (run, _) = run
+            .split_once("\n}\n")
+            .expect("run ends before the next item");
+        let at = |needle: &str| {
+            run.lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("run has no line with {needle}"))
+        };
+        let registered = at("Signals::register()");
+        for later in [
+            "events::worker::spawn(",
+            "sweep::spawn(",
+            "pulldir::prepare(",
+            "serve_stdio(",
+        ] {
+            assert!(registered < at(later), "{later} comes before the handlers");
+        }
+        // The first call of `log_template_problems` that a serving process makes follows the registration. The sweep
+        // command's own call comes first and returns, so the last call is the one that is checked.
+        let calls: Vec<usize> = run
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("log_template_problems("))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "the sweep command and the serving process each log"
+        );
+        assert!(calls[0] < registered && registered < calls[1]);
+        // The sweep command returns before the handlers exist, so a signal still ends it.
+        assert!(at("return sweep::run_command(") < registered);
     }
 
     #[test]

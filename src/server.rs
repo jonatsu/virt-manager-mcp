@@ -2391,8 +2391,8 @@ impl VirtServer {
         ),
         description = "Delete a shut-off VM with managed: true in list_vms, including its snapshots. Its disks, NVRAM and \
         TPM state in the server's disk pool, and the variables and TPM state saved with its snapshots, are deleted. \
-        Disks, NVRAM and TPM state outside the pool are left in place \
-        and named in the reply, and ISOs are left in place. Cannot be undone."
+        Disks outside the pool, and NVRAM and TPM state that are not the VM's own <vm>.vars and <vm>.tpm in the pool, \
+        are left in place and named in the reply, and ISOs are left in place. Cannot be undone."
     )]
     async fn delete_vm(
         &self,
@@ -2595,8 +2595,9 @@ impl VirtServer {
             idempotent_hint = false
         ),
         description = "Create a snapshot of a managed VM. For a running VM it includes the memory state, so \
-        reverting resumes exactly where it was. A shut-off VM's UEFI variables and TPM state are copied to the disk \
-        pool with it, as <vm>@<snapshot>.vars and <vm>@<snapshot>.tpm."
+        reverting resumes exactly where it was. The UEFI variables and TPM state of a shut-off VM that the server \
+        created are copied to the disk pool with it, as <vm>@<snapshot>.vars and <vm>@<snapshot>.tpm; a VM it did \
+        not create is snapshotted without them."
     )]
     async fn snapshot_create(
         &self,
@@ -3035,9 +3036,9 @@ fn manage_instructions(m: &crate::config::Manage) -> String {
     }
     if m.create && m.agent_templates {
         out.push_str(&format!(
-            " template_create imports an image from the share directories as a template, in the background; wait \
-             for it with wait_for and only a transfer_done condition. The server keeps at most {} templates, \
-             occupying at most {} GiB on disk together.",
+            " template_create imports an image from the share directories as a template, or with vm captures a VM \
+             this server created, in the background; wait for it with wait_for and only a transfer_done condition. \
+             The server keeps at most {} templates, occupying at most {} GiB on disk together.",
             m.max_templates, m.max_template_gib
         ));
     }
@@ -3759,6 +3760,32 @@ mod tests {
     }
 
     #[test]
+    fn the_descriptions_say_which_state_a_snapshot_copies_and_a_delete_keeps() {
+        // A snapshot copies state only for a VM the server created, and a delete keeps every state file that is not the
+        // VM's own `<vm>.vars` and `<vm>.tpm` in the pool, one in the pool included.
+        let tools = VirtServer::tool_router().list_all();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .and_then(|t| t.description.as_deref())
+                .unwrap_or_else(|| panic!("no description for {name}"))
+                .to_string()
+        };
+        let snapshot = description("snapshot_create");
+        assert!(
+            snapshot.contains("shut-off VM that the server created"),
+            "{snapshot}"
+        );
+        let delete = description("delete_vm");
+        assert!(
+            delete.contains("that are not the VM's own <vm>.vars and <vm>.tpm in the pool"),
+            "{delete}"
+        );
+        assert!(!delete.contains("outside the pool are left"), "{delete}");
+    }
+
+    #[test]
     fn the_instructions_name_template_delete_with_the_switch_and_delete() {
         let mut m = crate::config::Manage {
             create: true,
@@ -3789,6 +3816,8 @@ mod tests {
         let text = manage_instructions(&m);
         assert!(
             text.contains("template_create")
+                && text.contains("imports an image")
+                && text.contains("with vm captures a VM")
                 && text.contains("at most 3 templates")
                 && text.contains("50 GiB")
                 && text.contains("transfer_done"),

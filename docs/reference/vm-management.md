@@ -93,9 +93,10 @@ and the `virsh vol-delete` command that removes it.
 timeout. A larger image is refused. With `manage.agent_templates` on, the refusal advises importing it with
 [`template_create`](#import-an-image-as-a-template) and making the VM from the template. The copy counts the data it
 sends, and stops with an error and deletes the volume when that passes the smaller of the cap and the pool's free
-space, which happens when the file grows after the check. `disk_bus` puts the system disk, imported or new, on `virtio`
-(the default), `sata` or `usb`. SATA suits an installer or an image whose guest has no virtio driver. A USB disk is
-attached as removable, as a flashed stick is.
+space, which happens when the file grows after the check, or sits on a file system that compresses, such as btrfs or ZFS
+with compression on, where a file's allocated size is less than the data it holds. `disk_bus` puts the system disk,
+imported or new, on `virtio` (the default), `sata` or `usb`. SATA suits an installer or an image whose guest has no
+virtio driver. A USB disk is attached as removable, as a flashed stick is.
 
 ### Firmware and Secure Boot
 
@@ -187,6 +188,13 @@ stopped in place and keeps its memory until you call `stop_vm` with `force: true
 ISOs must be inside `iso_dirs`, resolved like `host_share_dirs`, symlinks included. QEMU, which runs as `libvirt-qemu`
 or `qemu`, must be able to read them. `list_isos` lists the `.iso` files found there.
 
+An ISO may not lie directly in the directory of a libvirt storage pool, because a directory pool lists the files
+directly in its directory as its volumes. `create_vm` and `set_cdrom` check each ISO against every pool on the
+connection and refuse one that is a pool's volume, naming the pool, so an agent cannot attach another VM's disk or a
+template's disk as a CD-ROM. An `iso_dirs` entry may still be or hold a pool's directory, and an ISO in a subdirectory
+of a pool's directory is accepted, which is where [the ISO directory in the how-to](../how-to/agent-test-vms.md) puts
+them. `list_isos` lists the `.iso` files of the directories without this check.
+
 ### Disk references
 
 The server creates VMs that reference their disks by file path, as virt-manager does, and not as volume-type sources
@@ -210,6 +218,11 @@ refuses without SPICE. It refuses these cases:
 - a display the server did not write, naming the setting: another type than SPICE or VNC, a password, a fixed port, a
   listener other than loopback TCP, or any other setting, such as a SPICE clipboard rule or a keymap;
 - removing SPICE from a VM with a `spicevmc` channel or a redirected USB device.
+
+A VM may have a display password that someone set outside the server, for example with `virsh edit`. libvirt leaves that
+password out of a definition unless it is asked for the security info, so every change that defines the VM again reads
+the definition with it and keeps the password: the capture mark, `reset_vm`, the firmware record at a first start, a
+vCPU change and `set_display`. The server logs and replies with none of that definition.
 
 libvirt offers no RDP display, so enable RDP inside the guest instead. [Enable RDP in a
 guest](../how-to/enable-rdp-in-a-guest.md) describes how.
@@ -314,10 +327,14 @@ neither `manage.max_vms` nor `limits.max_disk_image_gib`, but it takes one of `l
 the free space with `disk_image` copies: it reserves the data the image held when it was checked, and a copy that
 would pass the free space with the reservations running is refused, naming the figures. The upload stops with an
 error and deletes the volume when it sends more data than that reservation, which happens when the file grows or
-fills in after the check, or sits on a filesystem that compresses and so reports less data than it holds. The first
-MiB of a qcow2 image goes as data whatever it holds, and the reservation includes it. A call that finds every
-transfer slot taken deletes its record again and is refused. Only one template copy, an import or a capture, runs at
-a time (see [one template copy at a time](#one-template-copy-at-a-time)).
+fills in after the check, or sits on a filesystem that compresses and so reports less data than it holds. The check
+measures a file's data as the space allocated to it. On btrfs or ZFS with compression on, a compressible image
+allocates less space than the data it holds, so it passes the check and fails during the copy. The error then says that
+the file holds more data than its allocated size shows, as on a file system that compresses files. The stop stays: copy
+the image to a directory on a file system without compression, put that directory in `host_share_dirs`, and name the
+copy. The first MiB of a qcow2 image goes as data whatever it holds, and the reservation includes it. A call that
+finds every transfer slot taken deletes its record again and is refused. Only one template copy, an import or a
+capture, runs at a time (see [one template copy at a time](#one-template-copy-at-a-time)).
 
 A failed copy deletes the volume and the record. When the server cannot delete one, the error names the volume and the
 command that removes it: `template_delete` where `manage.delete` is on, and otherwise the `virsh vol-delete` command.
@@ -656,7 +673,23 @@ state file needs; the server refuses a source whose owner or group is not a numb
 or sticky bit. The reply names each copy it made. A VM that has such state somewhere else, such as variables in
 libvirt's own directory, or whose pool volume is missing, is snapshotted as before, and the reply says which state was
 not saved and why. A running VM's snapshot copies nothing, and the server has no pool to copy into when
-`manage.disk_pool` is not set. The server rescans the pool and checks the copies' names before it takes the snapshot, so
+`manage.disk_pool` is not set.
+
+Only a VM that the server created has its state copied, because `snapshot_revert` restores state only for such a VM, and
+the copy needs the management lock, which a VM without the server's owner element does not take. A VM in `manage_vms`
+that the server did not create is snapshotted without copies, and the reply says that no variables or TPM state was
+saved when the VM has some, so `snapshot_list` shows no saved state for it either.
+
+The guest writes `<vm>.vars` and, as long as Secure Boot is off, can put the header of a qcow2 image that names a
+backing file into it, which libvirt then reports as that image. A copy therefore checks its source before it makes a
+volume, as a capture checks the variables: libvirt must report the volume as raw with no backing store, its capacity
+may be at most 8 MiB for variables and 1 MiB for TPM state, and its first 4 KiB must not start like a qcow2, VMDK or
+other image or container. A source that fails refuses the call, names the volume and the reason, and leaves no copy.
+This holds for every copy the server makes of these files: a snapshot's, a revert's journal and the restore of a
+revert. Where a copy replaces a state file, as the revert and the abandon do, the server checks the source before it
+deletes the file, so a source that fails leaves the file as it is.
+
+The server rescans the pool and checks the copies' names before it takes the snapshot, so
 that the variables file libvirt makes at the VM's first start is found. While a template import or capture is copying,
 libvirt refuses the rescan, and `snapshot_create` fails without a snapshot; run it again once the copy ends. A copy that
 exists already under a snapshot's name, left by a failed delete or a snapshot removed outside the server, refuses the
@@ -739,9 +772,11 @@ a pool it cannot read, because a journal in it could not be ruled out.
 
 `delete_vm` needs the VM to be shut off. It removes the VM with its snapshots, firmware variables and TPM state, deletes
 the variables and TPM state saved with its snapshots, and deletes the VM's disks that are volumes in `disk_pool`. It
-never deletes disks elsewhere or ISOs. It also keeps a UEFI variables file or TPM state that the VM's definition keeps
-outside `disk_pool`, such as the variables of a VM virt-manager made in libvirt's own directory, and the reply names
-each kept file. Expiry keeps them the same way. The same applies to VMs in `manage_vms`.
+never deletes disks elsewhere or ISOs. It also keeps a UEFI variables file or TPM state that the VM's definition names
+anywhere but as the VM's own `<vm>.vars` or `<vm>.tpm` directly in `disk_pool`. That covers files outside the pool, such
+as the variables of a VM virt-manager made in libvirt's own directory, and files in the pool that belong to another VM
+or a template, which a definition written by hand can name. The reply names each kept file. Expiry keeps them the same
+way. The same applies to VMs in `manage_vms`.
 
 ## Limits
 

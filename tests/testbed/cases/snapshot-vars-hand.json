@@ -6,7 +6,7 @@
       "snapshot": "s1"
     },
     "expect": {
-      "contains": "created snapshot 's1' of 't-hf' (shutoff); no variables were saved, because the VM keeps them in /var/lib/libvirt/qemu/nvram/t-hf_VARS.fd, not in the volume t-hf.vars of the disk pool"
+      "contains": "created snapshot 's1' of 't-hf' (shutoff); no variables or TPM state was saved, because the server did not create the VM, and a revert restores that state only for a VM it created"
     }
   },
   {

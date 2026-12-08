@@ -50,7 +50,8 @@ snapshots = false     # snapshot_create, snapshot_list, snapshot_revert, snapsho
 manage_vms = []
 # libvirt storage pool (directory type) where new disks are created. Required for create.
 disk_pool = ""
-# Host directories ISO images may be used from (create_vm, set_cdrom, list_isos).
+# Host directories ISO images may be used from (create_vm, set_cdrom, list_isos). create_vm and set_cdrom refuse a file
+# that lies directly in the directory of a libvirt storage pool, because it is one of the pool's volumes.
 iso_dirs = []
 # libvirt networks VMs may be connected to. The first one is the default for create_vm and
 # create_vm_from_template. Without any, VMs get no network interface.

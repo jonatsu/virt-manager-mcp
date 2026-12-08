@@ -498,13 +498,7 @@ impl<S: SparseSink> Feeder<'_, S> {
     fn data(&mut self, bytes: &[u8]) -> Result<()> {
         let total = self.sent.saturating_add(bytes.len() as u64);
         if total > self.plan.budget {
-            bail!(
-                "the image holds more than {} bytes ({} GiB) of data, the most this upload may send, which is the \
-                 smaller of limits.max_disk_image_gib and the free space of the disk pool's filesystem; the file \
-                 has more data than it had when it was checked",
-                self.plan.budget,
-                gib_text(self.plan.budget)
-            );
+            bail!("{}", over_budget(self.plan.budget));
         }
         self.flush_hole()?;
         self.sink.data(bytes)?;
@@ -523,6 +517,21 @@ impl<S: SparseSink> Feeder<'_, S> {
     fn finish(mut self) -> Result<()> {
         self.flush_hole()
     }
+}
+
+/// The refusal for an upload whose data passes `budget`. The check measured the file's data as the space allocated to
+/// it (`Source::data_len`) and set the budget from that and the limits, so passing it means the file holds more data
+/// than its allocated size showed, or grew after the check. A file system that compresses, such as btrfs or ZFS with
+/// compression on, allocates less space than the data a file holds, so a compressible image meets this refusal.
+fn over_budget(budget: u64) -> String {
+    format!(
+        "the image holds more than {budget} bytes ({} GiB) of data, the most this upload may send, which is the \
+         smaller of limits.max_disk_image_gib and the free space of the disk pool's filesystem. The file has more \
+         data than it had when it was checked, or more than its allocated size shows. A file system that compresses \
+         files, such as btrfs or ZFS with compression on, allocates less space than the data holds. Copy the image \
+         to a file system without compression, or make sure the file does not change while it is read",
+        gib_text(budget)
+    )
 }
 
 /// Uploads the image `source` into `vol`, which must be a fresh volume of the image's format and virtual size, over
@@ -2131,6 +2140,15 @@ mod tests {
             send_sparse(&mut sink, &source.head, &source.file, source.plan(measured)).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("more than") && msg.contains("data"), "{msg}");
+        // The file holds more data than its allocated size showed, which is what a compressing file system makes of a
+        // compressible image, so the refusal says so and what to do. It stays a refusal: nothing is sent past the budget.
+        assert!(
+            msg.contains("more than its allocated size shows")
+                && msg.contains("file system that compresses")
+                && msg.contains("btrfs")
+                && msg.contains("ZFS"),
+            "{msg}"
+        );
         let data: usize = sink
             .events
             .iter()

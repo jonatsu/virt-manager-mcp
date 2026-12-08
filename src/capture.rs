@@ -31,7 +31,7 @@ use crate::tpm;
 
 mod gather;
 
-pub use gather::{Definition, Stamps, disk_bus, gather, volume_mtime};
+pub use gather::{Definition, Stamps, VARS_HEAD_LEN, backing_path, disk_bus, gather, volume_mtime};
 
 /// How long a process that cannot see the capture lock honours a mark.
 pub const FOREIGN_MARK_SECS: u64 = 24 * 60 * 60;
@@ -639,22 +639,43 @@ pub fn check(facts: &CaptureFacts, config: &Config) -> Result<Plan> {
 /// # Errors
 ///
 /// Fails on each of those.
-fn check_vars_file(name: &str, vars: &VarsFile) -> Result<()> {
-    if vars.format != "raw" {
+pub(crate) fn check_vars_file(name: &str, vars: &VarsFile) -> Result<()> {
+    check_state_file("variables", name, vars, |capacity| {
+        check_vars_capacity(name, capacity)
+    })
+}
+
+/// Refuses a state file, named `noun` in the refusals, that a copy could read as something else than the bytes it
+/// holds: libvirt must report it as raw with no backing store, `check_capacity` must accept its capacity, and its first
+/// bytes must carry no signature of an image or container (`image::check_head` with the file forced raw). The guest
+/// writes the variables, and a snapshot's copy of a VM's state files reads them as well.
+///
+/// # Errors
+///
+/// Fails on each of those, and for a file with no capacity or no first bytes, which it calls empty.
+pub(crate) fn check_state_file(
+    noun: &str,
+    name: &str,
+    file: &VarsFile,
+    check_capacity: impl FnOnce(u64) -> Result<()>,
+) -> Result<()> {
+    if file.format != "raw" {
         bail!(
-            "the variables volume {name} is '{}' as libvirt reports it, not raw, so a copy would read it as an image",
-            vars.format
+            "the {noun} volume {name} is '{}' as libvirt reports it, not raw, so a copy would read it as an image",
+            file.format
         );
     }
-    if let Some(backing) = &vars.backing {
+    if let Some(backing) = &file.backing {
         bail!(
-            "libvirt shows a backing file, {backing}, for the variables volume {name}, so a copy would follow it"
+            "libvirt shows a backing file, {backing}, for the {noun} volume {name}, so a copy would follow it"
         );
     }
-    check_vars_capacity(name, vars.capacity)?;
-    image::check_head(&vars.head, true, vars.capacity).with_context(|| {
-        format!("the variables volume {name} starts like an image or container")
-    })?;
+    if file.capacity == 0 || file.head.is_empty() {
+        bail!("the {noun} volume {name} is empty");
+    }
+    check_capacity(file.capacity)?;
+    image::check_head(&file.head, true, file.capacity)
+        .with_context(|| format!("the {noun} volume {name} starts like an image or container"))?;
     Ok(())
 }
 

@@ -1,0 +1,97 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tiut",
+      "image": "${share}/debian13.img",
+      "os": "linux",
+      "firmware": "uefi",
+      "secure_boot": "setup",
+      "tpm": true
+    },
+    "expect": {
+      "contains": [
+        "imported template 't-tiut'",
+        "3.00 GiB raw disk",
+        ", UEFI with Secure Boot in setup mode, TPM,",
+        "seed nocloud"
+      ]
+    }
+  },
+  {
+    "tool": "list_templates",
+    "args": {},
+    "expect": {
+      "contains": [
+        "\"name\": \"t-tiut\"",
+        "\"origin\": \"imported\"",
+        "\"incomplete\": []"
+      ],
+      "matches": "\"name\": \"t-tiut\",[^}]*\"tpm\": true"
+    }
+  },
+  {
+    "tool": "create_vm_from_template",
+    "args": {
+      "name": "t-tiv3",
+      "template": "t-tiut",
+      "wait_for_agent_secs": 120
+    },
+    "expect": {
+      "contains": [
+        "created VM 't-tiv3' from template 't-tiut'",
+        "UEFI with Secure Boot in setup mode, no keys enrolled",
+        "; TPM",
+        "guest agent is responding"
+      ]
+    }
+  },
+  {
+    "tool": "describe_vm",
+    "args": {
+      "vm": "t-tiv3"
+    },
+    "expect": {
+      "contains": [
+        "\"firmware\": \"uefi\"",
+        "\"secure_boot\": false",
+        "\"secure_boot_mode\": \"setup\"",
+        "\"tpm\": true"
+      ]
+    }
+  },
+  {
+    "tool": "exec",
+    "args": {
+      "vm": "t-tiv3",
+      "command": "test -d /sys/firmware/efi && echo uefi-booted; for v in /sys/firmware/efi/efivars/SetupMode-*; do echo \"SetupMode=$(od -An -tu1 \"$v\" | awk '{print $NF}')\"; done; test -c /dev/tpmrm0 && echo tpm-present"
+    },
+    "expect": {
+      "contains": [
+        "\"exit_code\":0",
+        "uefi-booted",
+        "SetupMode=1",
+        "tpm-present"
+      ]
+    }
+  },
+  {
+    "tool": "stop_vm",
+    "args": {
+      "vm": "t-tiv3",
+      "force": true
+    },
+    "expect": {
+      "contains": "VM 't-tiv3' is shut off"
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-tiv3"
+    },
+    "expect": {
+      "contains": "deleted VM 't-tiv3'"
+    }
+  }
+]

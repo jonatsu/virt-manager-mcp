@@ -48,8 +48,9 @@ const _: () = assert!(
     "a run of swtpm_setup under the management lock must end before a waiting operation gives up"
 );
 
-/// The most state `generate_state` accepts. Fresh state is about 4 KiB, and a larger file is not what was asked for.
-const MAX_STATE_BYTES: u64 = 1 << 20;
+/// The most state `generate_state` accepts, and the most a copy of a VM's `<vm>.tpm` takes. Fresh state is about 4 KiB,
+/// and a larger file is not what was asked for.
+pub const MAX_STATE_BYTES: u64 = 1 << 20;
 
 /// How a bounded child ended.
 #[derive(Debug)]
@@ -202,20 +203,23 @@ pub fn start_refusal(xml: &str, message: &str, pool_dir: Option<&Path>) -> Optio
     ))
 }
 
-/// The paths of the TPM state that `xml`, a VM's inactive definition, keeps outside `pool_dir`, in document order.
-/// libvirt deletes whatever file or directory a TPM `<source>` names when it undefines a VM, so the caller keeps
-/// them. A definition without a `<source>` keeps its state in libvirt's own directory, which libvirt owns, and
+/// The paths of the TPM state that `xml`, the inactive definition of VM `vm`, keeps anywhere but in its own file
+/// `<vm>.tpm` directly in `pool_dir`, in document order. libvirt deletes whatever file or directory a TPM `<source>`
+/// names when it undefines a VM, so the caller keeps them: a path in the pool that names another VM's state or a
+/// template's volume is one the definition may have been given by hand, and deleting it would reach a volume that is not
+/// the VM's. A definition without a `<source>` keeps its state in libvirt's own directory, which libvirt owns, and
 /// without a pool directory nothing is inside it.
 ///
 /// # Errors
 ///
 /// Fails when `xml` is not a domain definition.
-pub fn state_outside_pool(xml: &str, pool_dir: Option<&Path>) -> Result<Vec<String>> {
+pub fn state_outside_pool(xml: &str, pool_dir: Option<&Path>, vm: &str) -> Result<Vec<String>> {
     let doc =
         roxmltree::Document::parse(xml).context("reading the TPM devices of the definition")?;
+    let own = pool_dir.map(|dir| dir.join(volnames::tpm_name(vm)));
     Ok(sources(&doc)
         .filter_map(|source| source.attribute("path"))
-        .filter(|path| !is_in(path, pool_dir))
+        .filter(|path| own.as_deref() != Some(Path::new(path)))
         .map(str::to_owned)
         .collect())
 }
@@ -633,7 +637,25 @@ mod tests {
     }
 
     fn outside(tpm: &str, pool: Option<&str>) -> Vec<String> {
-        state_outside_pool(&definition(tpm), pool.map(Path::new)).unwrap()
+        state_outside_pool(&definition(tpm), pool.map(Path::new), "t-v").unwrap()
+    }
+
+    #[test]
+    fn a_pool_file_that_is_not_the_vms_own_is_listed_so_the_undefine_keeps_it() {
+        // The refusal case: the definition of `t-v` names another VM's state, or a volume of a template, in the pool
+        // directory, and libvirt would delete it on undefine unless the caller keeps it.
+        for name in ["other.tpm", "tpl@x.tpm", "t-v.tpm.bak", "t-vv.tpm", "t-v"] {
+            let path = format!("{POOL}/{name}");
+            let tpm = format!(
+                "<tpm model='tpm-crb'><backend type='emulator' version='2.0'>\
+                 <source type='file' path='{path}'/></backend></tpm>"
+            );
+            assert_eq!(
+                outside(&tpm, Some(POOL)),
+                std::slice::from_ref(&path),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -697,7 +719,7 @@ mod tests {
 
     #[test]
     fn a_definition_that_is_not_xml_is_an_error() {
-        assert!(state_outside_pool("not xml", Some(Path::new(POOL))).is_err());
+        assert!(state_outside_pool("not xml", Some(Path::new(POOL)), "t-v").is_err());
     }
 
     #[test]

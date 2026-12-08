@@ -57,14 +57,14 @@ declare -A MEMBERS=(
   ["display-password"]="display-password display-clipboard display-spicevmc display-saved display-vnc-managed display-vnc-unmanaged"
   ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
-  ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms template-import-eof"
+  ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms template-import-uefi-tpm template-import-expiry template-import-eof"
   ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-captured template-captured-delete template-capture-delete"
   ["template-capture-races"]="template-capture-magic template-capture-magic-header template-capture-races-prepare template-capture-race template-capture-kill template-capture-kill-held template-capture-kill-after template-capture-live template-capture-races-after"
   ["win-rdp"]="win-rdp win-rdp-after"
   ["hibernate"]="hibernate hibernate-after"
   ["uefi-vars"]="uefi-vars uefi-vars-start uefi-vars-guest uefi-vars-reset uefi-vars-virsh uefi-vars-virsh-after uefi-vars-delete uefi-vars-leftover uefi-vars-leftover-after"
   ["tpm"]="tpm-state tpm-state-delete tpm-leftover tpm-leftover-after templates-tpm tpm-refused"
-  ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-leftover-journal snapshot-vars-hand snapshot-vars-tpm snapshot-vars-tpm-delete"
+  ["snapshot-vars"]="snapshot-vars snapshot-vars-delete snapshot-vars-leftover snapshot-vars-leftover-journal snapshot-vars-hand snapshot-vars-doctored-prepare snapshot-vars-doctored snapshot-vars-tpm snapshot-vars-tpm-delete"
   ["snapshot-revert-vars"]="snapshot-revert-vars snapshot-revert-vars-journal snapshot-revert-vars-abandon snapshot-revert-vars-abandon-after snapshot-revert-vars-reset-prepare snapshot-revert-vars-reset snapshot-revert-vars-delete snapshot-revert-vars-leftover snapshot-revert-tpm snapshot-revert-tpm-delete"
   ["reset-vars-tpm"]="reset-vars-prepare reset-vars-tools reset-vars-capture reset-vars reset-vars-tpm reset-vars-tpm-reset reset-vars-tpm-keep reset-vars-tpm-delete reset-vars-delete"
   ["jobs"]="jobs jobs-reopen"
@@ -825,7 +825,8 @@ vols_equal() {
 # a name that only a revert's journal has, and t-svb@s1.vars, another VM's volume that must stay. snapshot_delete of the
 # missing snapshot removes its copy, and delete_vm removes the rest with the VM but not t-svb@s1.vars. t-hf, defined
 # here with firmware='efi' and no <nvram> path, for which libvirt picks a path in its own directory at the define, is
-# snapshotted with the note that no variables were saved.
+# snapshotted with the note that no variables were saved, because the server did not create it. A UEFI VM whose variables
+# file holds a qcow2 header with a backing file is refused (check_doctored_vars_snapshot).
 # With the TPM gate passing, t-sp also gets t-sp@s1.tpm, owned by the swtpm user, and delete_vm removes both copies.
 # Runs under config-templates.toml with max_vms = 4 and t-hf granted through allowed_vms and manage_vms.
 unit_snapshot_vars() {
@@ -891,6 +892,8 @@ unit_snapshot_vars() {
   fi
   vsh vol-delete --pool "${POOL}" t-hf.qcow2 > /dev/null || record snapshot-vars-hand failed "could not delete t-hf.qcow2"
 
+  check_doctored_vars_snapshot "${config}"
+
   if ! tpm_gate_passes; then
     for left in snapshot-vars-tpm snapshot-vars-tpm-delete; do record "${left}" skipped "the TPM gate fails on this host"; done
     return
@@ -906,6 +909,34 @@ unit_snapshot_vars() {
   vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-tpm-delete failed "could not refresh the pool"
   left=$(vols_named '^t-sp')
   [[ -z ${left} ]] || record snapshot-vars-tpm-delete failed "volumes of t-sp remain: ${left//$'\n'/ }"
+}
+
+# snapshot-vars-doctored: the guest writes its own variables file, and with Secure Boot off nothing stops it from writing the
+# header of a qcow2 image that names a backing file into it, after which libvirt reports t-sd.vars as that image. The copy
+# a snapshot makes would follow the backing file, so snapshot_create must refuse and leave no t-sd@s1.vars. The prepare case
+# makes t-sd (UEFI, started once so that libvirt makes t-sd.vars) and shuts it off; this script writes the header as the
+# template-capture-vars case does, from the host, and logs what libvirt reports. $1 is the unit's config.
+check_doctored_vars_snapshot() { # config
+  local header=${WORK}/t-sd-vars-header.bin probe fmt backing left
+  run_case snapshot-vars-doctored-prepare "$1"
+  if make_backing_header "${header}" \
+    && vsh pool-refresh "${POOL}" > /dev/null \
+    && vsh vol-upload --pool "${POOL}" t-sd.vars "${header}" > /dev/null \
+    && vsh pool-refresh "${POOL}" > /dev/null; then
+    probe=$(vsh vol-dumpxml --pool "${POOL}" t-sd.vars)
+    fmt=$(xmllint --xpath 'string(//target/format/@type)' - <<< "${probe}")
+    backing=$(xmllint --xpath 'string(//backingStore/path)' - <<< "${probe}")
+    echo "libvirt reports t-sd.vars after the header write and a rescan: format '${fmt}', backing file '${backing}', capacity $(xmllint --xpath 'string(//capacity)' - <<< "${probe}")" \
+      | tee -a "${WORK}/logs/snapshot-vars-doctored.out"
+    run_case snapshot-vars-doctored "$1"
+    vsh pool-refresh "${POOL}" > /dev/null || record snapshot-vars-doctored failed "could not refresh the pool"
+    has_vol t-sd@s1.vars && record snapshot-vars-doctored failed "the refused snapshot left t-sd@s1.vars"
+    left=$(vols_named '^t-sd')
+    [[ -z ${left} ]] || record snapshot-vars-doctored failed "volumes of t-sd remain: ${left//$'\n'/ }"
+  else
+    record snapshot-vars-doctored failed "could not write the doctored header into t-sd.vars"
+  fi
+  rm -f -- "${header:?}"
 }
 
 # Snapshot revert with a journal. t-rv, a UEFI VM from debian13-uefi, gets a guest variable A, a snapshot s1 and a
@@ -1918,7 +1949,11 @@ delete_test_templates() { # case config name...
 # host_share_dirs set to ${SHARE}. The refusals leave no volume in the pool. The caps case runs with max_templates and
 # max_template_gib at 1. The main case runs with max_wait_secs and max_transfers at 1, so that the import of random3g.img
 # replies with a transfer, which a lone transfer_done waits for and a second import finds no slot beside. The VM case
-# imports debian13.img within one call and makes a BIOS and a UEFI VM from it. The unit deletes the templates with
+# imports debian13.img within one call and makes a BIOS and a UEFI VM from it. With the TPM gate passing, a second import
+# of debian13.img records UEFI in setup mode and a TPM, and its VM shows SetupMode 1 and /dev/tpmrm0 in the guest
+# (template-import-uefi-tpm). The expiry case imports tiny.qcow2 and makes a VM from it with lifetime_minutes 1 and no
+# start, which the server's own sweep must delete within 130 s, and then deletes the template. It runs once the unit has
+# deleted the templates of the cases before it, which count toward max_templates. The unit deletes the templates with
 # template_delete afterwards, and the pool lists what it listed before. The last case ends the client's input during an
 # import (check_import_eof). Waits for a copy to end repeat the call (the case files' "retry"), so no case depends on how
 # fast the host copies.
@@ -1951,7 +1986,19 @@ unit_template_import() {
   run_case template-import-caps "${caps}"
   run_case template-import "${slow}"
   run_case template-import-vms "${base}"
-  delete_test_templates template-import "${base}" t-ticap t-tirand t-tirand2 t-tideb
+  # The UEFI case needs the TPM gate.
+  if tpm_gate_passes; then
+    run_case template-import-uefi-tpm "${base}"
+  else
+    record template-import-uefi-tpm skipped "the TPM gate fails on this host"
+  fi
+  # The templates of the cases above count toward max_templates, which the expiry case's own import would pass, so
+  # they go first. The expiry case needs a listed VM in allowed_vms, for its list_vms to show, and deletes its template.
+  delete_test_templates template-import "${base}" t-ticap t-tirand t-tirand2 t-tideb t-tiut
+  ensure_listed || record template-import-expiry failed "could not define t-listed"
+  run_case template-import-expiry "${base}"
+  [[ -z $(vols_named '^t-tixv') ]] || record template-import-expiry failed "the sweep left volumes of t-tixv: $(vols_named '^t-tixv' | tr '\n' ' ')"
+  delete_test_templates template-import "${base}" t-tixp
   vsh pool-refresh "${POOL}" > /dev/null || record template-import-vms failed "could not refresh the pool"
   after=$(pool_volumes)
   [[ ${before} == "${after}" ]] \
