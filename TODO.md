@@ -14,15 +14,35 @@ needs. The [roadmap](ROADMAP.md) lists the features, and
   multicast between guests. Today only networks listed in `manage.networks` are usable. Guests on one network reach
   each other, and mDNS on UDP port 5353 is the multicast case its checks test. The design settles whether this feature
   brings its own network policy or leaves it to operator trust and control. Done when the design is approved.
-- **Documentation left after the rewrite.** The documentation rewrite left several small items.
-  `tests/testbed/cases.md` needs a one-line purpose per case and shorter cells, with failed attempts, version pins and
-  dated stamps moved to `docs/research/`. `docs/reference/tools.md` may get a generated page of each tool's
-  parameters, which today live only in the tool schemas. `virtmanager-mcp sweep` needs an operations page with a
-  systemd timer unit. `docs/how-to/connect-an-mcp-client.md` should name the MCP clients the project has exercised,
-  and the Windows limit on non-English text needs its end condition, or a note that nothing is planned. `AGENTS.md`
-  should point at `tests/testbed/guests.md`, which lists the guests kept between runs, rather than the test-bed
-  README. Last, the reader test runs again on the fixed text, and a person tries it. Done when each item is done or
-  recorded as declined.
+
+- **Restructure the documentation readers find hard to use.** A review against the documentation and plain-language
+  skills found the facts it checked accurate, but these pages hard to look things up in or follow:
+
+  - `docs/reference/vm-management.md`, about 10,000 words, has no index and no heading per tool. Split it into VM
+    management, templates, and snapshots, each opening with an index and giving every tool a heading with what it does,
+    what it needs, inputs and defaults, output, refusals and an example, as `file-transfer.md` does. The section on a
+    server that exits during a copy and "Sharing between sessions" move to `configuration.md`. Keep each operation's
+    refusals and the state a failure leaves; reservations, lock buckets and journal order move to the designs.
+  - `console-and-waits.md`, `jobs.md` and `screen-and-input.md` give no tool its own heading. `tools.md` should state
+    once where defaults and limits live, and its "Details of single tools" covers five tools. The firmware-mode recipe
+    and the TPM host setup in `vm-management.md` become how-to guides.
+  - In `docs/how-to/`, the pool and `[manage]` basics move into one guide that the ISO and template guides start from.
+    The template key table and the template volume contract move from `create-a-template-by-hand.md` to the reference,
+    and `ocr-models.md` drops its internals.
+  - `tests/testbed/cases.md` gets area headings and the columns case or group, files, config and guest, a one-sentence
+    purpose, and needs or skipped when. Timings, version pins and past attempts move to `docs/research/`, and
+    `guests.md` names the `virtio-win` pin once and puts the Windows build steps in order.
+  - Each concept gets one word: console generation and disk generation, template record and firmware record, frame
+    and VM capture. The README and `docs/concepts.md` explain storage pool, guest agent, qcow2 and overlay where a
+    reader first meets them. Sentences and paragraphs keep the length limits, which about 130 of the 470 sentences in
+    `vm-management.md` exceed.
+  - Smaller items: a generated page of each tool's parameters, an operations page for `virtmanager-mcp sweep` with a
+    systemd timer unit, the MCP clients the project has exercised in `connect-an-mcp-client.md`, an end condition for
+    the Windows limit on non-English text, and an `AGENTS.md` pointer to `tests/testbed/guests.md`.
+
+  Done when each item is done or recorded as declined, and a subagent holding only the docs follows the README quick
+  start and finds where `snapshot_revert` refuses.
+
 - **Some tests fail now and then.** In one full run, `diag-crash-preserve` read the console before the
   `Kernel panic - not syncing` line reached it, and `win-transfer`'s copy into a path held by a file failed with
   `unpacking the archive in the guest failed: exit status 1` instead of the reply that names the file. Both passed on
@@ -36,6 +56,7 @@ needs. The [roadmap](ROADMAP.md) lists the features, and
   managed-save image afterwards; `set_display` refuses before it writes anything, and only `reset_vm` removes such an
   image, so the cause lies outside the server. Done when each cause is found and fixed, or the case waits for the
   state it needs, five full test-bed runs pass every case named here, and the unit test passes in a loop of runs.
+
 - **Snapshots that protect any granted VM.** The goals prefer recovery, such as snapshots, over refusal, but the
   snapshot tools fall short of that in four ways. A running UEFI VM cannot be snapshotted on this host, because its
   OVMF has no qcow2 variables variant. Only internal qcow2 snapshots exist, so an existing VM with a raw disk has
@@ -44,6 +65,7 @@ needs. The [roadmap](ROADMAP.md) lists the features, and
   cover the first two; an automatic snapshot before such an operation, when `manage.snapshots` is on, covers the last.
   Needs a short design. Done when a running UEFI VM and a raw-disk VM can each be snapshotted and reverted on the test
   bed.
+
 - **Host devices for VMs.** An agent testing hardware needs a USB-to-serial adapter or a whole USB device in a guest.
   The operator names each allowed device under `[manage.devices.<name>]`, either `serial` (a host serial device path
   such as `/dev/serial/by-id/…`, shown to the guest as a serial port and attached while the VM is shut off) or `usb`
