@@ -2295,6 +2295,8 @@ unit_template_capture() {
     record template-capture failed "the pool holds agent-made templates already, which would change the cap cases"
     return
   fi
+  # template-capture-refusals captures t-listed, an unowned VM, which an earlier unit may not have defined.
+  ensure_listed || record template-capture failed "could not define t-listed"
   if ! sed -e 's/^snapshots = true$/&\nagent_templates = true/' -e 's/^max_vms = 3$/max_vms = 8/' \
     "${TESTBED}/config-templates.toml" > "${base}" \
     || ! grep -qxF 'agent_templates = true' "${base}" || ! grep -qxF 'max_vms = 8' "${base}"; then
