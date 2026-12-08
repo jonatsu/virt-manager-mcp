@@ -6,6 +6,8 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
 ### Added
 
 - `reset_vm` gives a VM whose TPM state is the `<vm>.tpm` volume in `disk_pool` new TPM state, with the same UUID, and
@@ -78,16 +80,16 @@ Notable changes for people who run the server and for the agents that use it, ne
 - The refusal for an upload that sends more data than the check found says that the file holds more data than its
   allocated size shows, as on btrfs or ZFS with compression, where a compressible image allocates less space than it
   holds, and advises copying the image to a file system without compression. The upload still stops.
-- `create_vm` and `set_cdrom` refuse an ISO that lies directly in the directory of a libvirt storage pool and name the
-  pool. Such a file is one of the pool's volumes, so an `iso_dirs` entry that is or holds a pool's directory let an
-  agent attach another VM's disk or a template's disk as a CD-ROM. An ISO in a subdirectory of a pool's directory is
-  still accepted, and no config stops the server from starting.
 - A SIGINT, SIGTERM or SIGHUP that arrives while the server starts is no longer able to end it with a libvirt stream
   open. The handlers are registered before the server reads the template records through libvirt streams, and a signal
   that comes during the rest of the start stops the server through its shutdown as soon as it serves.
 
 ### Changed
 
+- Breaking: `create_vm` and `set_cdrom` refuse an ISO that lies directly in the directory of a libvirt storage pool,
+  which 0.6.1 accepted, and name the pool. Such a file is one of the pool's volumes, so an `iso_dirs` entry that is or
+  holds a pool's directory let an agent attach another VM's disk or a template's disk as a CD-ROM. Move such an ISO
+  into a subdirectory of the pool's directory or into another directory. No config stops the server from starting.
 - While a journal of an unfinished revert exists, every call that changes the VM refuses and names the snapshot,
   except `delete_vm`, `reset_vm`, `stop_vm` and the expiry sweep. `delete_vm`, `reset_vm` and the sweep delete the
   journal with the VM, so that a journal never keeps a VM alive. `stop_vm` stays allowed on purpose: it writes no
@@ -519,4 +521,5 @@ The first release of this fork. It covers every change since upstream's `v1.0`, 
 [0.5.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.0...v0.5.1
 [0.6.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.1...v0.6.0
 [0.6.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.0...v0.6.1
-[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.1...HEAD
+[0.7.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.1...v0.7.0
+[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.7.0...HEAD
