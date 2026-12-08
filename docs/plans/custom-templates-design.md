@@ -166,10 +166,9 @@ flowchart LR
    any other process treats the mark as live until it is 24 hours old, because it cannot see the lock. Every management
    call that changes a VM, `start_vm` and `stop_vm` included, checks the mark under the manage lock, through one helper,
    and refuses a live one, naming the template; so does the expiry sweep. `start_vm` holds the lock only for the check
-   and libvirt's create call, not for the rest of its boot, and the snapshot tools hold it only for the steps that copy
-   variables; step 5 covers the moments outside the lock. Only the server writes owner attributes, as for `generation`
-   and `expires`. Other libvirt clients, such as `virsh` or virt-manager, ignore the mark; step 5 catches what they
-   change.
+   and libvirt's create call, not for the rest of its boot; step 5 covers the moments outside the lock. Only the server
+   writes owner attributes, as for `generation` and `expires`. Other libvirt clients, such as `virsh` or virt-manager,
+   ignore the mark; step 5 catches what they change.
 3. The record is created with state `building` and the volume-existence check, which claims the name. A capture cut
    short by a crash leaves a `building` record and a free capture lock. `template_delete` of a `building` record refuses
    while the capture lock is held, so it never deletes under a running copy; once the lock is free, it deletes the
@@ -533,7 +532,8 @@ advertised when the resolver finds any template source: a config template, or `a
   reported.
 - A Linux VM from a template shows `/dev/kvm`.
 - A raw `disk_image` VM whose guest writes the qcow2 magic and a backing path to its disk is refused at capture.
-- A `virsh start` of a VM under a live capture fails the capture; a capture whose process is killed leaves a stale mark
+- A `virsh start` of a VM under a live capture fails on the disk's write lock, and a change to the VM's variables during
+  the copy fails the capture; a capture whose process is killed leaves a stale mark
   that the next call clears, and `template_delete` removes its volumes.
 - With `agent_templates` on and no config template, the template tools are advertised and a VM with a lifetime
   expires.
