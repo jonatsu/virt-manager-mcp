@@ -1083,8 +1083,10 @@ Each exception names the check, why it cannot run here, and the evidence that st
   stands in.
 - **A disk outside every pool that backs onto a template.** The backing check sees only pool volumes (design risk 8).
   Unit 17 checks volume XMLs.
-- **cloudbase-init reading a NoCloud seed.** Step 3 of unit 26 is time-boxed. Design risk 09 stays open, and its first
-  user checks it.
+- **cloudbase-init beyond the hostname.** Step 3 of unit 26 showed cloudbase-init reading the NoCloud seed and setting
+  the hostname, before and after `reset_vm`, on an image that was not sysprepped
+  ([the Windows record](../research/2026-12-08-windows-captured-template.md)). User data, other plugins and a
+  sysprepped image stay unchecked, so that part of design risk 09 stays open for its first user.
 
 ## Traceability
 
@@ -1262,6 +1264,11 @@ Judgement calls and parked questions:
   rollback note sits in 0.6.1, where captures arrived, and names 0.4.0 and earlier, the releases that read UEFI only
   from `firmware='efi'`. The `AGENTS.md` guardrails name every deletion path and the design's three invariants, and drop
   `expires` from the attributes a call rewrites, because no call does. Undo: revert the commits in the row.
+- Unit 26: the Windows check starts from an existing, fully updated Windows 11 template volume,
+  `tpl-win11-wsl-20261203.qcow2`, which another project keeps and allowed to be used read-only, instead of a fresh
+  install, which takes hours. A config template entry makes the source VM from it, so the capture still copies a VM the
+  server made, and the template volume stays unchanged. The image is not sysprepped, so only one VM made from it runs at
+  a time. Undo: rerun step 2 from a fresh install as `tests/testbed/guests.md` describes for `t-win11net`.
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
@@ -1290,4 +1297,4 @@ Judgement calls and parked questions:
 | 23 Snapshot revert with a journal | `2a52b9d`, `5032fa1`; fixes `789513d`, `e7a68d1`, `e99ec37` | Gate green, 957 tests after the first fixes and 958 after the second; tests shown failing first, including a process stopped before every journal, state and rollback change, after which nothing is lost and a repeated revert or `abandon` completes; `snapshot-revert-vars` (11 cases) passes: a revert restores variables and TPM state, a journal left by a stopped revert blocks changing calls until the revert completes or `abandon` restores the original, `reset_vm` clears a journal and the copies and the VM starts, `create_vm` and `create_vm_from_template` refuse a name with leftover copies or journals; `snapshot-vars` (8 cases) passes, and a journal blocks `snapshot_create` until `delete_vm` | Sonnet `code-reviewer`: seven findings fixed in `789513d` and `e7a68d1` (`stop_vm` allowed, reset clears journals and copies, journals checked before reuse, creates refuse leftovers, rollback leaves a prefix, `abandon` names what it did not restore, a stateless revert needs no pool); scoped re-review: ready, with one finding (every create needed a pool rescan, refused during a template copy) and four smaller ones fixed in `e99ec37`; one narrow case left open, in the judgement call |
 | 24 `reset_vm` returns variables and TPM state | `734a4d3`, `62bb062`; fixes `c2cdf80`, `cbfe77d` | Gate green, 969 tests, then 973 after the fixes; tests shown failing against broken code, including the step order with the replace moved before the old disks' deletes; with the TPM gate passing, `reset-vars-tpm` (9 cases) passes: a VM from a captured template loses its own variable `ResetOwn` and keeps the template's `ResetMark` and boots with Secure Boot on, a VM from the `debian13-uefi` descriptor template gets its variables back the same way, a TPM object made in the guest is gone after `reset_vm` with a different EK hash, an unchanged `virsh domuuid`, the VM listed in every sample during the reset, and `t-rvt.tpm` owned by the swtpm user with mode 0600, and with `keep_tpm: true` the object and EK hash stay; mutants ignoring `keep_tpm` or never replacing the file fail the cases; `templates-reset-uefi` passes | Sonnet `code-reviewer`: no production defect; fixed in `c2cdf80` and `cbfe77d`: the order test matched the wrong line, the test bed could leave its TPM VM after an early failure, the variables note on a failed reset, and `keep_tpm` with the TPM file missing; its formatting finding was wrong, as `cargo fmt --check` passed |
 | 25 Docs | `c40bef8`, `b3d92a9`, `98215e1`, `63a915a`, `58d76b4` | `rg` for statements that a template is only a config entry: two stale ones fixed; the tools in `docs/reference/tools.md` and the `#[tool]` functions in `src/server.rs` are the same set; `example_config_parses` passes; `pre-commit run --all-files` and `lychee --offline --include-fragments` pass; a read as the Nix configuration project's agent found the image import and, after this unit added the firmware mode table and the TPM host setup, the arguments for BIOS, UEFI with Secure Boot and UEFI in setup mode, a read by the writer, not a separate reader | Main session checked the TPM, firmware mode and rollback claims against the design and the code, and the `AGENTS.md` text was approved before it landed |
-| 26 Closing checks and final gate |  |  |  |
+| 26 Closing checks and final gate |  | So far: step 1, with the TPM gate passing, 32 cases pass and `tpm-refused` skips because the gate passes; steps 2 and 3, [the Windows record](../research/2026-12-08-windows-captured-template.md): a Windows 11 VM with a TPM captured in about 33 s as a standalone 24.82 GiB qcow2, and a VM from it boots with Secure Boot on, the Windows UEFI CA 2023 certificate in `db` and a ready TPM, before and after `reset_vm`, with cloudbase-init setting the hostname from the seed. Waiting: two full `run-all.sh` runs, the gate, the reviews and the roadmap |  |
