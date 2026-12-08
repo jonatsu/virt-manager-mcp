@@ -618,7 +618,8 @@ template now has another capture ID or none: the template was replaced, so delet
 A reset also returns what a VM keeps outside its disks:
 
 - A UEFI VM starts from its template's variables, so Secure Boot keys that the guest enrolled since the VM was made are
-  gone, and a variable the guest wrote is gone. The reply says so. A test of Lanzaboote or TPM2 unlocking that relies on
+  gone, and so is a variable the guest wrote since then. A variable in the template's variables, such as one a captured
+  VM wrote before its capture, stays. The reply says so. A test of Lanzaboote or TPM2 unlocking that relies on
   enrolled keys therefore does not use `reset_vm` between its steps.
 - A VM whose TPM state is the `<vm>.tpm` volume in `disk_pool` gets new TPM state: the server makes it with
   `swtpm_setup` before it powers the VM off, so a failure refuses the reset with the VM running and the old file
