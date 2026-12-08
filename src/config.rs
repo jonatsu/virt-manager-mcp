@@ -99,7 +99,7 @@ pub struct Manage {
 }
 
 /// A template volume that disposable VMs get a thin overlay on.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
     /// qcow2 or raw volume in `manage.disk_pool`. VMs made from it use it as their backing file.

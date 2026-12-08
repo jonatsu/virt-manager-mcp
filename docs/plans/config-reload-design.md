@@ -1,7 +1,7 @@
 # Config reload: design
 
-Status: accepted, not built. Basis: fix 41 in `TODO.md`. Facts below cite the code; a claim marked "inference" is not
-yet checked against a running server.
+Status: accepted and built. Basis: fix 41, closed in `archive/fixes-done.md`. Facts below cite the code; a claim
+marked "inference" is not yet checked against a running server.
 
 ## Summary
 
@@ -25,7 +25,6 @@ log which keys need a restart. A reload that fails validation changes nothing. S
 | Command-line flags | Applied again on every reload, so they still win over the file | A reload must not undo `--read-only`, `--allow` or `--share` |
 | Adding the first template | Restart-only: a reload that flips `templates::has_source` keeps the running templates and logs that a restart is needed | Showing the template tools needs a new tool list and a `tools/list_changed` notice to every session, which is its own change |
 | Grants | Restart-only, now and until an operator asks | A grant change by restart is easier to review, and the goals' safety constraint is about that boundary |
-| The sweep without templates | The repeated "not sweeping" error of `sweep_once` drops to `debug`, as `sweep::spawn` logs it at start | A reload can now remove the last template |
 | Version | A patch release, with an `Added` entry that lists the live keys | A new signal and a reload break nothing in `CONTRIBUTING.md`'s Versions list |
 | Later trigger | A watched modification time may come later on the same apply path, if signalling a stdio child proves awkward | Not needed for fix 41 |
 
@@ -104,8 +103,8 @@ such as `prepare_capture`, the import in `src/manage/import.rs` and the transfer
 pass it down, where today they read `hv.config` again at each step.
 
 The sweep thread reads the config at each tick through `sweep_once`. When it was not spawned at start, a reload does
-not start it, which is why a flip of `has_source` is restart-only. A reload that removes the last template makes
-`sweep_once` fail with "not sweeping" every minute; the change makes that case quiet (see open questions).
+not start it, which is why a flip of `has_source` is restart-only. The same rule keeps the running templates when a
+reload would remove the last one, so a running sweep never loses its templates.
 
 ## Invariants
 

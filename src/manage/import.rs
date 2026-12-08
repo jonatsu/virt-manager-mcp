@@ -645,14 +645,16 @@ impl PreparedImport {
     /// written.
     pub fn run(self, hv: &Hypervisor, bytes: &AtomicU64) -> Result<String> {
         let disk = self.disk_volume();
+        let config = hv.config();
         let mut steps = LibvirtImport {
             hv,
+            config: &config,
             prepared: &self,
             disk: &disk,
             bytes,
             conn: None,
         };
-        run_steps(&mut steps, &hv.config, &self.name, &disk)?;
+        run_steps(&mut steps, &config, &self.name, &disk)?;
         let mut ready = self.record.clone();
         ready.state = State::Ready;
         Ok(import_reply(
@@ -670,8 +672,9 @@ impl PreparedImport {
     ///
     /// Fails with a note for the caller to give, when the record cannot be deleted or is no longer this import's.
     pub fn cancel(self, hv: &Hypervisor) -> std::result::Result<(), String> {
-        delete_record(hv, &self.name, &self.id)
-            .map_err(|left| left_note(&hv.config, &self.name, &left))
+        let config = hv.config();
+        delete_record(hv, &config, &self.name, &self.id)
+            .map_err(|left| left_note(&config, &self.name, &left))
     }
 }
 
@@ -679,6 +682,8 @@ impl PreparedImport {
 /// the pool deletes the record like any other failure of that step.
 struct LibvirtImport<'a> {
     hv: &'a Hypervisor,
+    /// The config the import took at its start, which every step uses.
+    config: &'a Config,
     prepared: &'a PreparedImport,
     disk: &'a str,
     bytes: &'a AtomicU64,
@@ -697,7 +702,7 @@ impl ImportSteps for LibvirtImport<'_> {
     fn stage(&mut self) -> Result<()> {
         let p = self.prepared;
         let conn = &*self.conn.insert(self.hv.open_private()?);
-        let pool = disk_pool(conn, &self.hv.config.manage)?;
+        let pool = disk_pool(conn, &self.config.manage)?;
         stage_volume(
             &mut LibvirtStage {
                 conn,
@@ -708,7 +713,7 @@ impl ImportSteps for LibvirtImport<'_> {
                 progress: Some(self.bytes),
                 shutdown: &self.hv.shutdown,
             },
-            &self.hv.config,
+            self.config,
             self.disk,
         )
         .map(drop)
@@ -718,7 +723,7 @@ impl ImportSteps for LibvirtImport<'_> {
         let conn = self.conn.as_ref().ok_or_else(|| {
             RecordLeft::Failed("the import has no connection to write the record on".into())
         })?;
-        let pool = disk_pool(conn, &self.hv.config.manage)
+        let pool = disk_pool(conn, &self.config.manage)
             .map_err(|e| RecordLeft::Failed(format!("{e:#}")))?;
         let mut ready = self.prepared.record.clone();
         ready.state = State::Ready;
@@ -731,13 +736,13 @@ impl ImportSteps for LibvirtImport<'_> {
     }
 
     fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
-        delete_record(self.hv, &self.prepared.name, &self.prepared.id)
+        delete_record(self.hv, self.config, &self.prepared.name, &self.prepared.id)
     }
 
     fn delete_volume(&mut self) -> std::result::Result<(), String> {
         self.hv
             .with_conn(|conn| {
-                let pool = disk_pool(conn, &self.hv.config.manage)?;
+                let pool = disk_pool(conn, &self.config.manage)?;
                 Ok(match StorageVol::lookup_by_name(&pool, self.disk) {
                     Ok(vol) => delete_by_handle(&vol),
                     Err(e) if e.code() == ErrorNumber::NoStorageVolume => Ok(()),
@@ -751,11 +756,12 @@ impl ImportSteps for LibvirtImport<'_> {
 /// Deletes the record of template `name` through the shared connection, once it is the import `id`'s own.
 pub(super) fn delete_record(
     hv: &Hypervisor,
+    config: &Config,
     name: &str,
     id: &str,
 ) -> std::result::Result<(), RecordLeft> {
     hv.with_conn(|conn| {
-        let pool = disk_pool(conn, &hv.config.manage)?;
+        let pool = disk_pool(conn, &config.manage)?;
         Ok(remove_record(&PoolStore { conn, pool: &pool }, name, id))
     })
     .unwrap_or_else(|e| Err(RecordLeft::Failed(format!("{e:#}"))))
@@ -766,10 +772,11 @@ pub(super) fn delete_record(
 /// their own record may have left a damaged one that no ownership check could read.
 pub(super) fn discard_claimed_record(
     hv: &Hypervisor,
+    config: &Config,
     name: &str,
 ) -> std::result::Result<(), RecordLeft> {
     hv.with_conn(|conn| {
-        let pool = disk_pool(conn, &hv.config.manage)?;
+        let pool = disk_pool(conn, &config.manage)?;
         let store = PoolStore { conn, pool: &pool };
         let meta = volnames::template_meta_name(name);
         Ok(match store.exists(&meta) {
@@ -788,20 +795,20 @@ pub(super) fn discard_claimed_record(
 /// # Errors
 ///
 /// Fails when the pool cannot be rescanned or read.
-pub(crate) fn rescan_and_read_pool(hv: &Hypervisor) -> Result<PoolFacts> {
+pub(crate) fn rescan_and_read_pool(hv: &Hypervisor, config: &Config) -> Result<PoolFacts> {
     hv.refresh_disk_pool().map_err(|failed| {
         anyhow!(
             "cannot refresh storage pool '{}': {failed}",
-            hv.config.manage.disk_pool
+            config.manage.disk_pool
         )
     })?;
-    hv.with_conn(|conn| read_pool(hv, conn))
+    hv.with_conn(|conn| read_pool(config, conn))
 }
 
 /// Reads what the pool holds of templates and what an ordinary user can still write there. The caller has rescanned the
 /// pool just before.
-fn read_pool(hv: &Hypervisor, conn: &Connect) -> Result<PoolFacts> {
-    let pool = disk_pool(conn, &hv.config.manage)?;
+fn read_pool(config: &Config, conn: &Connect) -> Result<PoolFacts> {
+    let pool = disk_pool(conn, &config.manage)?;
     let dir = pool_dir(&pool)?.context("the disk pool has no directory to measure")?;
     let free = image::unprivileged_free_bytes(&dir)?;
     let failure = |e: virt::error::Error| (e.code(), e.message().to_string());
@@ -860,10 +867,11 @@ fn template_volumes_of<V>(
 pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedImport> {
     // First, so that a server that is exiting refuses the import before anything exists to clean up.
     let busy = begin_import(&hv.shutdown, &request.name)?;
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     check_request(m, &request)?;
     let source = open_checked(
-        &hv.config,
+        &config,
         &hv.pool_targets()?,
         &request.image,
         request.forced_raw,
@@ -871,9 +879,9 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
     let size = ImageSize::of(&source);
     let _lock = lock_for_create(hv)?;
     hv.image_reservations.check_no_template_copy()?;
-    let facts = rescan_and_read_pool(hv)?;
+    let facts = rescan_and_read_pool(hv, &config)?;
     let ImportPlan { budget, reserve } = plan_import(
-        &hv.config,
+        &config,
         &facts,
         size,
         &request.name,
@@ -890,9 +898,9 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
     });
     if let Err(cause) = written {
         // A write that failed may have left a damaged record, which would hold the name.
-        return Err(match discard_claimed_record(hv, &request.name) {
+        return Err(match discard_claimed_record(hv, &config, &request.name) {
             Ok(()) => cause,
-            Err(left) => anyhow!("{cause:#}; {}", left_note(&hv.config, &request.name, &left)),
+            Err(left) => anyhow!("{cause:#}; {}", left_note(&config, &request.name, &left)),
         });
     }
     Ok(PreparedImport {

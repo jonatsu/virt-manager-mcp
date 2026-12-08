@@ -12,7 +12,7 @@ use virt::storage_pool::StoragePool;
 use virt::storage_vol::StorageVol;
 
 use super::{BootDisk, CaptureFacts, HostProbe, LockProbe, Mark, VarsFile, VmState};
-use crate::config::SecureBoot;
+use crate::config::{Config, SecureBoot};
 use crate::firmware;
 use crate::hypervisor::{self, Hypervisor};
 use crate::image::{self, QCOW2_MAGIC};
@@ -347,7 +347,7 @@ pub struct Gathered {
 ///
 /// Fails when libvirt cannot be read, the pool cannot be refreshed, the capture mark of the VM cannot be read, or the
 /// boot disk is not a volume of the disk pool. A fact that `check` can refuse is not an error here.
-pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
+pub fn gather(hv: &Hypervisor, config: &Config, dom: &Domain, name: &str) -> Result<Gathered> {
     let vm = dom.get_name()?;
     let xml = manage::inactive_xml(dom)?;
     let owner = manage::owner_in_domain_xml(&xml)?;
@@ -358,9 +358,9 @@ pub fn gather(hv: &Hypervisor, dom: &Domain, name: &str) -> Result<Gathered> {
     } else {
         VmState::ShutOff
     };
-    let m = &hv.config.manage;
+    let m = &config.manage;
     // The rescan waits for a busy pool, so it comes before the connection is taken.
-    let pool_facts = manage::import::rescan_and_read_pool(hv)?;
+    let pool_facts = manage::import::rescan_and_read_pool(hv, config)?;
     let (boot, boot_volume, stamps, vars_file, libvirt_version) = hv.with_conn(|conn| {
         let pool = manage::disk_pool(conn, m)?;
         let pool_dir = manage::pool_dir(&pool)?;

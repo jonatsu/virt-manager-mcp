@@ -4,6 +4,11 @@
 # grants agents nothing: no VM, no host directory and no management. Each key below says what it opens.
 # Configuration reference:
 # https://github.com/jonatsu/virt-manager-mcp/blob/main/docs/reference/configuration.md
+#
+# A running server reloads this file on SIGUSR1, for example with `pkill -USR1 -x virtmanager-mcp`. A reload
+# applies only the [manage.templates.*] tables, the max_* caps and on_crash in [manage], and [limits] except
+# max_events. Every other key needs a restart, and the server log names each one whose value changed. A reload
+# that finds an error keeps the running config.
 
 # libvirt URI. qemu:///system is what virt-manager uses by default.
 uri = "qemu:///system"

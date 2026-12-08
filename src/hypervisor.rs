@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -38,7 +38,8 @@ pub fn start_event_loop() -> Result<()> {
 pub type ReconnectHook = Box<dyn Fn(&Hypervisor, &Connect, &Connect, u64) + Send + Sync>;
 
 pub struct Hypervisor {
-    pub config: Config,
+    /// The running config, which a reload replaces as a whole. Read it through `config`.
+    config: RwLock<Arc<Config>>,
     conn: RwLock<Connect>,
     on_reconnect: OnceLock<ReconnectHook>,
     /// When `with_conn` last found the connection alive, in epoch seconds.
@@ -54,13 +55,33 @@ impl Hypervisor {
     pub fn connect(config: Config) -> Result<Self> {
         let conn = open(&config.uri)?;
         Ok(Self {
-            config,
+            config: RwLock::new(Arc::new(config)),
             conn: RwLock::new(conn),
             on_reconnect: OnceLock::new(),
             alive_at: AtomicU64::new(manage::now_epoch()),
             image_reservations: crate::image::Reservations::default(),
             shutdown: shutdown::process().clone(),
         })
+    }
+
+    /// The running config as one snapshot. A call takes it once, at its start, and uses it throughout, so that a reload
+    /// during the call changes nothing the call sees.
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .config
+                .read()
+                .expect("nothing panics while it holds the config lock"),
+        )
+    }
+
+    /// Reloads the config file as `crate::reload::reload` describes.
+    ///
+    /// # Errors
+    ///
+    /// Fails, and leaves the running config as it was, when the file cannot be read or does not pass the checks.
+    pub fn reload_config(&self, source: &crate::reload::Source) -> Result<crate::reload::Report> {
+        crate::reload::reload(&self.config, source)
     }
 
     /// Sets the hook every reconnect runs. Only the first call has an effect.
@@ -77,7 +98,7 @@ impl Hypervisor {
     ///
     /// Fails when libvirt refuses the connection.
     pub fn open_private(&self) -> Result<Connect> {
-        open(&self.config.uri)
+        open(&self.config().uri)
     }
 
     /// Runs `f` with a live connection, reconnecting once if libvirtd went away.
@@ -99,11 +120,9 @@ impl Hypervisor {
     /// Replaces a dead connection, the one path every reconnect takes, so the hook runs under the same write lock as
     /// the swap and no tool sees the new connection before the hook has.
     fn reconnect(&self, conn: &mut Connect) -> Result<()> {
-        tracing::warn!(
-            "libvirt connection lost, reconnecting to {}",
-            self.config.uri
-        );
-        let new = open(&self.config.uri)?;
+        let uri = self.config().uri.clone();
+        tracing::warn!("libvirt connection lost, reconnecting to {uri}");
+        let new = open(&uri)?;
         if let Some(hook) = self.on_reconnect.get() {
             // A panic here would poison the connection lock and fail every later tool call, so it stops at the hook.
             let alive_at = self.alive_at.load(Ordering::Relaxed);
@@ -121,8 +140,9 @@ impl Hypervisor {
     /// Whether config lets the server see `dom`: listed in `allowed_vms`, or created by this server while VM
     /// management is on.
     pub fn is_visible(&self, dom: &Domain) -> bool {
-        dom.get_name().is_ok_and(|n| self.config.is_allowed(&n))
-            || (self.config.manage.enabled() && manage::is_owned(dom))
+        let config = self.config();
+        dom.get_name().is_ok_and(|n| config.is_allowed(&n))
+            || (config.manage.enabled() && manage::is_owned(dom))
     }
 
     /// The target path of every storage pool on the connection that has one, by pool name, resolved where it exists.
@@ -144,8 +164,9 @@ impl Hypervisor {
     /// Looks up a VM by name, enforcing the allow-list. VMs created by this server
     /// count as allowed while VM management is enabled.
     pub fn lookup(&self, name: &str) -> Result<Domain> {
-        let listed = self.config.is_allowed(name);
-        if !listed && !self.config.manage.enabled() {
+        let config = self.config();
+        let listed = config.is_allowed(name);
+        if !listed && !config.manage.enabled() {
             bail!("VM '{name}' is not in allowed_vms");
         }
         let dom = self.with_conn(|conn| {
@@ -186,7 +207,8 @@ impl Hypervisor {
     /// Whether the AI may start and stop `dom`: listed in power_vms, or created by this server.
     pub fn can_power(&self, dom: &Domain) -> bool {
         let name = dom.get_name().unwrap_or_default();
-        self.config.can_power(&name) || (self.config.manage.enabled() && manage::is_owned(dom))
+        let config = self.config();
+        config.can_power(&name) || (config.manage.enabled() && manage::is_owned(dom))
     }
 
     /// Looks up a VM the AI may power on/off.
@@ -202,7 +224,8 @@ impl Hypervisor {
     /// server, or listed in manage.manage_vms.
     pub fn can_manage(&self, dom: &Domain) -> bool {
         let name = dom.get_name().unwrap_or_default();
-        self.config.manage.enabled() && (self.config.in_manage_vms(&name) || manage::is_owned(dom))
+        let config = self.config();
+        config.manage.enabled() && (config.in_manage_vms(&name) || manage::is_owned(dom))
     }
 
     /// Looks up a VM the management tools may act on.
@@ -351,7 +374,8 @@ impl Hypervisor {
     ///
     /// Fails when `manage.disk_pool` is not set or not found, and as `refresh_pool` does.
     pub(crate) fn refresh_disk_pool(&self) -> std::result::Result<(), RefreshFailed> {
-        let name = &self.config.manage.disk_pool;
+        let config = self.config();
+        let name = &config.manage.disk_pool;
         retry_while_busy(
             REFRESH_TRIES,
             REFRESH_PAUSE,

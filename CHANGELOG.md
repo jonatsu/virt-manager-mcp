@@ -6,6 +6,16 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+### Added
+
+- The server reloads its config file on SIGUSR1, so an operator can add a template without restarting the server or
+  the proxy that starts it. A reload applies the templates in `[manage.templates]` (not the first one added to a config
+  that has none, or the last one removed), the `manage` caps and `on_crash`, and the `[limits]` keys except
+  `max_events`. Every other key stays at its running value until a restart, and the log names each such key whose value
+  in the file differs. A reload that fails to parse, has an unknown key or fails a check changes nothing, and the log
+  says why. The command-line flags still apply, so `--read-only` holds after a reload. SIGHUP still ends the server.
+  [The configuration reference](docs/reference/configuration.md#reloading-the-config-file) has the table of keys.
+
 ### Fixed
 
 - `create_vm` with a UEFI VM, a TPM or `disk_image` is no longer refused while a template import or capture copies.

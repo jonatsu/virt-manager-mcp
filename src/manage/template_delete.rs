@@ -463,13 +463,13 @@ pub fn delete_template(
     name: &str,
     import_running: &dyn Fn(&str) -> bool,
 ) -> Result<String> {
-    let config = &hv.config;
+    let config = hv.config();
     if !config.manage.agent_templates || !config.manage.delete {
         bail!(
             "agents may not delete templates: manage.agent_templates and manage.delete must both be on"
         );
     }
-    check_name(config, name)?;
+    check_name(&config, name)?;
     let _lock = lock_for_create(hv)?;
     // A template that is being copied is named as such, before a rescan that its own copy keeps the pool from doing.
     if import_under_way(&hv.image_reservations, import_running, name) {
@@ -491,7 +491,7 @@ pub fn delete_template(
         };
         run_delete(
             &backend,
-            config,
+            &config,
             name,
             &|n| import_under_way(&hv.image_reservations, import_running, n),
             &HostProbe,

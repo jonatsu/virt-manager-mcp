@@ -196,6 +196,12 @@ commits and the changelog call fixes follow-ups.
   `src/manage.rs` now answers a busy pool from the file in the pool's directory, as the first start of a UEFI VM
   already did, through the shared `listed_after_rescan`. `template-capture-busy.json` makes a UEFI VM while a capture
   copies.
+- **41: The server reloads its config on SIGUSR1.** A template added to `[manage.templates]` needed a restart, and
+  behind an mcpproxy that refuses upstream restarts that meant restarting the whole proxy. `src/reload.rs` reloads the
+  file on SIGUSR1 and applies only the templates, the `manage` caps, `on_crash` and the limits, as
+  [`config-reload-design.md`](../config-reload-design.md) decides; every grant needs a restart, and a file that fails
+  its checks changes nothing. A live server given a new template, a lower `max_vms` and a longer `allowed_vms` listed
+  the template in the same session, applied the cap and logged that `allowed_vms` needs a restart.
 
 ## Done before the outcomes
 

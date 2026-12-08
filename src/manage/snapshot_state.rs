@@ -609,7 +609,7 @@ impl<'a> PoolVolumes<'a> {
     ///
     /// Fails when the pool is not set, missing or not active.
     pub(super) fn open(hv: &'a Hypervisor, conn: &'a Connect) -> Result<Self> {
-        let pool = disk_pool(conn, &hv.config.manage)?;
+        let pool = disk_pool(conn, &hv.config().manage)?;
         Ok(Self { hv, conn, pool })
     }
 

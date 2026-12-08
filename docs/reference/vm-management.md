@@ -388,6 +388,9 @@ finished by then is left, and the log names it. An import that was left shows un
 second SIGINT, SIGTERM or SIGHUP during the wait skips it, and the server exits at once. On the HTTP transport, a signal
 also stops the server without finishing the requests that still run.
 
+SIGUSR1 is not a shutdown signal. The server reloads its config file when it receives it, as
+[the configuration reference](configuration.md#reloading-the-config-file) describes.
+
 A capture and a copy through the guest agent hold no libvirt stream, so the server does not wait for them. One that
 runs at exit is left as before. A capture leaves its mark on the VM, and the next call on the VM clears the mark as
 stale (see [capture a VM as a template](#capture-a-vm-as-a-template)).

@@ -42,15 +42,6 @@ entry says what it waits on, it waits on a decision to schedule it.
   same name once no VM holds it in a CD-ROM; the how-to guide says so. An agent that reaches the host only through
   MCP has no way to do that, and a tool that copies an ISO from `host_share_dirs` into an ISO directory would give it
   one. Low priority: it waits until an agent without a shell needs it.
-- **41: A config change needs the whole proxy restarted.** The server reads its config only at start, so a template
-  added to `[manage.templates]` stays hidden from `list_templates` until the process restarts. Behind an mcpproxy
-  started with `--disable-management`, `mcpproxy upstream restart` is refused, and the only way to restart the
-  server is to restart the proxy, which drops every other server's tools for every session. This happened on
-  2026-11-30 while the dotfiles repository added its Windows test-bed template. Let the server pick up a config
-  change without a restart, such as on `SIGHUP` or a changed modification time, at least for templates and limits,
-  and name in the log what it applied and what still needs a restart. The accepted design is
-  [`config-reload-design.md`](docs/plans/config-reload-design.md): reload on SIGUSR1, templates, caps and limits
-  only. Done when it is built as the design says.
 - **43: Snapshots that protect any granted VM.** The goals prefer recovery, such as snapshots, over refusal, but the
   snapshot tools fall short of that in four ways. A running UEFI VM cannot be snapshotted on this host, because its
   OVMF has no qcow2 variables variant. Only internal qcow2 snapshots exist, so an existing VM with a raw disk has

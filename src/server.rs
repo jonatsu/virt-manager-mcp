@@ -931,7 +931,7 @@ pub fn hidden_tools(config: &Config) -> Vec<&'static str> {
 impl VirtServer {
     pub fn new(state: Arc<State>) -> Self {
         let mut tool_router = Self::tool_router();
-        for name in hidden_tools(&state.hv.config) {
+        for name in hidden_tools(&state.hv.config()) {
             tool_router.remove_route(name);
         }
         Self { state, tool_router }
@@ -963,7 +963,8 @@ impl VirtServer {
     )]
     async fn list_vms(&self) -> Result<CallToolResult, ErrorData> {
         self.blocking(|s| {
-            let timeout = s.hv.config.limits.agent_timeout_secs.min(3);
+            let config = s.hv.config();
+            let timeout = config.limits.agent_timeout_secs.min(3);
             let vms: Vec<Value> =
                 s.hv.allowed()?
                     .iter()
@@ -974,8 +975,8 @@ impl VirtServer {
                         json!({
                             "name": name,
                             "state": hypervisor::state_name(d),
-                            "power_control": s.hv.can_power(d) && !s.hv.config.read_only,
-                            "managed": s.hv.can_manage(d) && !s.hv.config.read_only,
+                            "power_control": s.hv.can_power(d) && !config.read_only,
+                            "managed": s.hv.can_manage(d) && !config.read_only,
                             "guest_agent": ok,
                             "os": if ok { agent.os().ok() } else { None },
                             "console_open": d
@@ -1014,11 +1015,11 @@ impl VirtServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
             let dom = s.hv.domain(&p.vm)?;
-            let config = &s.hv.config;
+            let config = s.hv.config();
             let answers = addresses::query(
                 &dom,
                 config.limits.agent_timeout_secs,
-                addresses::sources(config),
+                addresses::sources(&config),
             );
             Ok(vec![ContentBlock::text(
                 addresses::reply(&answers).to_string(),
@@ -1077,8 +1078,9 @@ impl VirtServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
             let dom = s.hv.domain(&p.vm)?;
-            let agent = s.agent(&dom);
-            let limits = &s.hv.config.limits;
+            let config = s.hv.config();
+            let agent = Agent::new(&dom, config.limits.agent_timeout_secs);
+            let limits = &config.limits;
             let mut spec = exec_spec(&p, || agent.os())?;
             spec.env = p.env;
             spec.stdin = p.stdin.map(String::into_bytes);
@@ -1119,10 +1121,10 @@ impl VirtServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
             let dom = s.hv.domain(&p.vm)?;
-            let max = p
-                .max_bytes
-                .unwrap_or(s.hv.config.limits.max_file_read_bytes);
-            let (data, eof) = s.agent(&dom).read_file(&p.path, p.offset, max)?;
+            let config = s.hv.config();
+            let max = p.max_bytes.unwrap_or(config.limits.max_file_read_bytes);
+            let agent = Agent::new(&dom, config.limits.agent_timeout_secs);
+            let (data, eof) = agent.read_file(&p.path, p.offset, max)?;
             let (encoding, content) = match (p.encoding, String::from_utf8(data)) {
                 (ReadEncoding::Base64, Ok(t)) => ("base64", B64.encode(t)),
                 (ReadEncoding::Base64, Err(e)) => ("base64", B64.encode(e.into_bytes())),
@@ -1193,10 +1195,11 @@ impl VirtServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
             let dom = s.hv.domain(&p.vm)?;
-            let src = s.hv.config.share_file(&p.host_path)?;
+            let config = s.hv.config();
+            let src = config.share_file(&p.host_path)?;
             let file = std::fs::File::open(&src)
                 .with_context(|| format!("cannot open {}", src.display()))?;
-            let timeout = s.hv.config.limits.agent_timeout_secs;
+            let timeout = config.limits.agent_timeout_secs;
             let guest = dom.clone();
             s.copy(&p.vm, &dom, move |bytes| {
                 let reader = transfer::CountingReader {
@@ -1234,7 +1237,7 @@ impl VirtServer {
         Parameters(p): Parameters<CopyFromVmParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
-            let config = &s.hv.config;
+            let config = s.hv.config();
             // The VM first, so a call naming a hidden or missing VM creates no directories on the host.
             let dom = s.hv.domain(&p.vm)?;
             let dest = pull::Destination::open(&config.host_pull_dirs, &p.host_path)?;
@@ -1291,9 +1294,10 @@ impl VirtServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
             let dom = s.hv.domain(&p.vm)?;
-            let timeout = s.hv.config.limits.agent_timeout_secs;
+            let config = s.hv.config();
+            let timeout = config.limits.agent_timeout_secs;
             let os = Agent::new(&dom, timeout).os()?;
-            let tree = push::Tree::resolve(&s.hv.config.host_share_dirs, &p.host_path)?;
+            let tree = push::Tree::resolve(&config.host_share_dirs, &p.host_path)?;
             let options = push::Options {
                 respect_gitignore: p.respect_gitignore,
                 include_git: p.include_git,
@@ -1347,7 +1351,7 @@ impl VirtServer {
         Parameters(p): Parameters<CopyDirFromVmParams>,
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
-            let config = &s.hv.config;
+            let config = s.hv.config();
             // The VM first, so a call naming a hidden or missing VM creates no directories on the host.
             let dom = s.hv.domain(&p.vm)?;
             let timeout = config.limits.agent_timeout_secs;
@@ -1547,6 +1551,7 @@ impl VirtServer {
                 hv: &s.hv,
                 dom: &dom,
             };
+            let config = s.hv.config();
             let result = s.consoles.open(
                 &opener,
                 OpenRequest {
@@ -1559,8 +1564,8 @@ impl VirtServer {
                     force: p.force,
                     // A live session of this server is attached to, unless the caller asks for a new one.
                     replace: p.force,
-                    buffer_bytes: s.hv.config.limits.console_buffer_bytes,
-                    log: s.hv.config.console_log().as_ref(),
+                    buffer_bytes: config.limits.console_buffer_bytes,
+                    log: config.console_log().as_ref(),
                 },
             )?;
             Ok(vec![ContentBlock::text(result.into_message(&p.vm)?)])
@@ -1679,8 +1684,9 @@ impl VirtServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.blocking(move |s| {
             let dom = s.hv.lookup(&p.vm)?;
-            let agent = s.agent(&dom);
-            let reply = stats::report(&dom, &agent, s.hv.config.read_only, stats::INTERVAL)?;
+            let config = s.hv.config();
+            let agent = Agent::new(&dom, config.limits.agent_timeout_secs);
+            let reply = stats::report(&dom, &agent, config.read_only, stats::INTERVAL)?;
             Ok(vec![json_block(&reply)?])
         })
         .await
@@ -1711,7 +1717,7 @@ impl VirtServer {
             if p.press_enter.unwrap_or(true) {
                 data.push(b'\r');
             }
-            let max_wait = Duration::from_secs(s.hv.config.limits.max_wait_secs);
+            let max_wait = Duration::from_secs(s.hv.config().limits.max_wait_secs);
             let pacing = Pacing::from_options(
                 p.inter_char_delay_ms,
                 p.chunk_size,
@@ -1812,7 +1818,8 @@ impl VirtServer {
             .map(|token| (token, ctx.peer.clone()));
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |s| {
-            let max = s.hv.config.limits.max_wait_secs;
+            let config = s.hv.config();
+            let max = config.limits.max_wait_secs;
             let timeout = Duration::from_secs(p.timeout_secs.unwrap_or(max).min(max));
             let notify = |waited: Duration| {
                 if let Some((token, peer)) = &progress {
@@ -1842,8 +1849,8 @@ impl VirtServer {
                 return Ok(vec![ContentBlock::text(result.to_string())]);
             }
             let vm = required_vm(p.vm.as_deref())?;
-            let checks = wait::validate_conditions(&s.hv.config, timeout, &p.conditions)?;
-            let attach = attachment_wanted(&s.hv.config, p.screenshot)?;
+            let checks = wait::validate_conditions(&config, timeout, &p.conditions)?;
+            let attach = attachment_wanted(&config, p.screenshot)?;
             // A wait on events alone answers for a VM in any state, so it looks the VM up without requiring it to run.
             let dom = if checks
                 .iter()
@@ -1939,9 +1946,10 @@ impl VirtServer {
         self.blocking(move |s| {
             let id = jobs::parse_id(&p.job)?;
             let dom = s.hv.domain(&p.vm)?;
-            let agent = s.agent(&dom);
+            let config = s.hv.config();
+            let agent = Agent::new(&dom, config.limits.agent_timeout_secs);
             let os = agent.os()?;
-            let max = p.max_bytes.unwrap_or(s.hv.config.limits.max_output_bytes);
+            let max = p.max_bytes.unwrap_or(config.limits.max_output_bytes);
             let r = jobs::read(&agent, os, &id, p.since, max)?
                 .ok_or_else(|| anyhow!("no job {id} in this guest"))?;
             let meta = json!({
@@ -2584,7 +2592,7 @@ impl VirtServer {
         description = "List the ISO images on the host that create_vm and set_cdrom may use."
     )]
     async fn list_isos(&self) -> Result<CallToolResult, ErrorData> {
-        self.blocking(|s| Ok(vec![json_block(&manage::list_isos(&s.hv.config.manage))?]))
+        self.blocking(|s| Ok(vec![json_block(&manage::list_isos(&s.hv.config().manage))?]))
             .await
     }
 
@@ -2767,7 +2775,7 @@ impl ServerHandler for VirtServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        let config = &self.state.hv.config;
+        let config = self.state.hv.config();
         let mut extra = String::new();
         if config.read_only {
             extra.push_str(
@@ -2820,7 +2828,7 @@ impl ServerHandler for VirtServer {
 
 impl State {
     fn agent<'a>(&self, dom: &'a virt::domain::Domain) -> Agent<'a> {
-        Agent::new(dom, self.hv.config.limits.agent_timeout_secs)
+        Agent::new(dom, self.hv.config().limits.agent_timeout_secs)
     }
 
     /// Runs a copy of `dom` as a transfer and waits for it up to `limits.max_wait_secs`. The reply is the copy's
@@ -2835,10 +2843,11 @@ impl State {
             vm: vm.to_string(),
             uuid: dom.get_uuid_string().unwrap_or_default(),
         };
+        let config = self.hv.config();
         let id = self
             .transfers
-            .start(owner, self.hv.config.limits.max_transfers, work)?;
-        self.await_transfer(&id, vm)
+            .start(owner, config.limits.max_transfers, work)?;
+        self.await_transfer(&config, &id, vm)
     }
 
     /// Runs a prepared template import as a transfer owned by the template, and waits for it up to
@@ -2892,13 +2901,14 @@ impl State {
         run: fn(T, &Hypervisor, &std::sync::atomic::AtomicU64) -> Result<String>,
         cancel: fn(T, &Hypervisor) -> std::result::Result<(), String>,
     ) -> Result<Vec<ContentBlock>> {
+        let config = self.hv.config();
         let undone = Arc::new(Mutex::new(None));
         let note = undone.clone();
         let (running, cancelling) = (self.clone(), self.clone());
         let started = self.transfers.start_owned(
             id.clone(),
             owner,
-            self.hv.config.limits.max_transfers,
+            config.limits.max_transfers,
             item,
             move |item, bytes| run(item, &running.hv, bytes),
             move |item| {
@@ -2909,15 +2919,15 @@ impl State {
         );
         // The cleanup note is read after the wait: a thread that could not be made is no refusal, so the transfer ends
         // with the error and this call only finds that out by waiting.
-        let outcome = started.and_then(|_| self.await_transfer(&id, wait_owner));
+        let outcome = started.and_then(|_| self.await_transfer(&config, &id, wait_owner));
         let why = undone.lock().unwrap_or_else(PoisonError::into_inner).take();
         with_undo_note(outcome, why)
     }
 
     /// Waits up to `limits.max_wait_secs` for transfer `id` of `owner`: the reply is the copy's own once it finished
     /// in time, or the transfer's ID and progress while it still runs.
-    fn await_transfer(&self, id: &str, owner: &str) -> Result<Vec<ContentBlock>> {
-        let wait = Duration::from_secs(self.hv.config.limits.max_wait_secs);
+    fn await_transfer(&self, config: &Config, id: &str, owner: &str) -> Result<Vec<ContentBlock>> {
+        let wait = Duration::from_secs(config.limits.max_wait_secs);
         match self
             .transfers
             .wait(id, Some(owner), wait, &|| false, &|_| {})?
@@ -2933,9 +2943,8 @@ impl State {
     /// The shared OCR recogniser, loaded on first use. A failed load is not kept, so the next call tries again once
     /// the models are fixed.
     fn recogniser(&self) -> Result<Arc<dyn wait::Recognise>> {
-        let dir = self
-            .hv
-            .config
+        let config = self.hv.config();
+        let dir = config
             .display
             .ocr_models
             .as_deref()

@@ -54,7 +54,7 @@ pub struct Outcome {
 ///
 /// Fails when the configuration does not allow a sweep or the VMs cannot be listed.
 pub fn sweep_once(state: &State, serving: bool) -> Result<Outcome> {
-    if let Some(why) = refusal(&state.hv.config) {
+    if let Some(why) = refusal(&state.hv.config()) {
         bail!("not sweeping: {why}");
     }
     let candidates = manage::owned_with_expiry(&state.hv)?;
@@ -105,7 +105,7 @@ pub fn run_command(state: &State) -> Result<()> {
 
 /// Starts the sweep thread of a serving process, when the configuration allows a sweep.
 pub fn spawn(state: Arc<State>) -> Result<()> {
-    if let Some(why) = refusal(&state.hv.config) {
+    if let Some(why) = refusal(&state.hv.config()) {
         tracing::debug!("expiry sweep off: {why}");
         return Ok(());
     }

@@ -26,7 +26,7 @@ use virt::stream::Stream;
 use virt::sys;
 
 use crate::capture::{Captured, HostProbe, LockProbe, Mark};
-use crate::config::{Firmware, GuestOs, Manage, OnCrash, SecureBoot, Seed, is_hostname};
+use crate::config::{Config, Firmware, GuestOs, Manage, OnCrash, SecureBoot, Seed, is_hostname};
 use crate::firmware;
 use crate::graphics::{self, DisplayKind};
 use crate::hypervisor::{self, Hypervisor};
@@ -415,7 +415,7 @@ impl CaptureSubject for LibvirtVm<'_> {
             .hv
             .ok_or_else(|| anyhow!("a check without the lock reads no journal"))?;
         // Without a pool there is nowhere for a journal to be.
-        if hv.config.manage.disk_pool.is_empty() {
+        if hv.config().manage.disk_pool.is_empty() {
             return Ok(Vec::new());
         }
         let name = self.name();
@@ -717,7 +717,7 @@ struct CreatePaths {
 /// directory of any storage pool, because that file is one of the pool's volumes, a template's disk or another VM's
 /// among them. Every ISO a tool attaches comes through here, and a pool list that libvirt cannot give refuses the ISO.
 fn iso_file(hv: &Hypervisor, path: &str) -> Result<PathBuf> {
-    let real = hv.config.iso_file(path)?;
+    let real = hv.config().iso_file(path)?;
     let pools = hv
         .pool_targets()
         .context("listing libvirt storage pools to check that the ISO is no pool volume")?;
@@ -726,7 +726,8 @@ fn iso_file(hv: &Hypervisor, path: &str) -> Result<PathBuf> {
 }
 
 pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     check_vm_name(&vm.name, "VM name")?;
     check_vcpus(m, vm.vcpus)?;
     check_memory(m, vm.memory_mib)?;
@@ -759,9 +760,9 @@ pub fn create(hv: &Hypervisor, mut vm: NewVm) -> Result<String> {
         },
     };
     match &vm.disk {
-        NewDisk::Empty { gib } => create_empty(hv, &vm, &paths, *gib),
+        NewDisk::Empty { gib } => create_empty(hv, &config, &vm, &paths, *gib),
         NewDisk::Image { path, forced_raw } => {
-            create_from_image(hv, &vm, &paths, path, *forced_raw)
+            create_from_image(hv, &config, &vm, &paths, path, *forced_raw)
         }
     }
 }
@@ -785,13 +786,13 @@ fn check_vm_slots(owned: usize, in_flight: usize, max_vms: u32) -> Result<()> {
 /// Checks what a create needs before it makes anything: the network, a free name and room under `max_vms`, where
 /// `in_flight` image copies count as VMs. Returns the disk pool.
 fn check_create_room(
-    hv: &Hypervisor,
+    config: &Config,
     conn: &Connect,
     vm: &NewVm,
     paths: &CreatePaths,
     in_flight: usize,
 ) -> Result<StoragePool> {
-    let m = &hv.config.manage;
+    let m = &config.manage;
     if let Some(n) = &paths.network {
         check_network(conn, m, n)?;
     }
@@ -808,11 +809,17 @@ fn check_create_room(
 }
 
 /// A VM with a new empty qcow2 disk, all under the manage lock.
-fn create_empty(hv: &Hypervisor, vm: &NewVm, paths: &CreatePaths, gib: u64) -> Result<String> {
-    let m = &hv.config.manage;
+fn create_empty(
+    hv: &Hypervisor,
+    config: &Config,
+    vm: &NewVm,
+    paths: &CreatePaths,
+    gib: u64,
+) -> Result<String> {
+    let m = &config.manage;
     let _guard = lock_for_create(hv)?;
     hv.with_conn(|conn| {
-        let pool = check_create_room(hv, conn, vm, paths, 0)?;
+        let pool = check_create_room(config, conn, vm, paths, 0)?;
         check_no_leftover_state_in(hv, &pool, &vm.name)?;
         if vm.uefi {
             check_no_leftover_vars(hv, &pool, &vm.name)?;
@@ -828,7 +835,7 @@ fn create_empty(hv: &Hypervisor, vm: &NewVm, paths: &CreatePaths, gib: u64) -> R
             format: DiskFormat::Qcow2,
             description: &description,
         };
-        define_vm(hv, conn, &pool, vm, paths, &boot, tpm_state)
+        define_vm(config, conn, &pool, vm, paths, &boot, tpm_state)
     })
 }
 
@@ -859,7 +866,7 @@ struct BootVolume<'a> {
 /// Makes the TPM volume, defines the VM around the boot volume and describes it. A failure deletes the boot volume and
 /// the TPM volume.
 fn define_vm(
-    hv: &Hypervisor,
+    config: &Config,
     conn: &Connect,
     pool: &StoragePool,
     vm: &NewVm,
@@ -867,18 +874,18 @@ fn define_vm(
     boot: &BootVolume<'_>,
     tpm_state: Option<(SwtpmIds, Vec<u8>)>,
 ) -> Result<String> {
-    let m = &hv.config.manage;
+    let m = &config.manage;
     let vol = boot.vol;
     let tpm_vol = match make_tpm_volume(conn, pool, &vm.name, tpm_state.as_ref()) {
         Ok(v) => v,
-        Err(e) => return Err(with_orphans(e, discard_volumes(&hv.config, &[vol]))),
+        Err(e) => return Err(with_orphans(e, discard_volumes(config, &[vol]))),
     };
     let disk = match vol.get_path() {
         Ok(path) => path,
         Err(e) => {
             let mut volumes = vec![vol];
             volumes.extend(tpm_vol.as_ref());
-            let notes = discard_volumes(&hv.config, &volumes);
+            let notes = discard_volumes(config, &volumes);
             return Err(with_orphans(e.into(), notes));
         }
     };
@@ -919,7 +926,7 @@ fn define_vm(
     define_new_vm(
         &spec,
         &mut LibvirtDefiner {
-            config: &hv.config,
+            config,
             conn,
             name: &vm.name,
             volumes,
@@ -955,13 +962,14 @@ fn define_vm(
 /// the manage lock covers only the recheck of the name and `max_vms` and the definition.
 fn create_from_image(
     hv: &Hypervisor,
+    config: &Config,
     vm: &NewVm,
     paths: &CreatePaths,
     path: &str,
     forced_raw: bool,
 ) -> Result<String> {
-    let m = &hv.config.manage;
-    let source = open_checked(&hv.config, &hv.pool_targets()?, path, forced_raw)?;
+    let m = &config.manage;
+    let source = open_checked(config, &hv.pool_targets()?, path, forced_raw)?;
     let free = hv.with_conn(|conn| {
         let pool = disk_pool(conn, m)?;
         let dir = pool_dir(&pool)?.context("the disk pool has no directory to measure")?;
@@ -969,22 +977,23 @@ fn create_from_image(
     })?;
     image::check_size_limits(
         m.max_disk_gib,
-        hv.config.limits.max_disk_image_gib,
+        config.limits.max_disk_image_gib,
         source.checked.virtual_size,
         source.data_len,
         free,
         m.agent_templates,
     )?;
     // The check above read the file's size once; the upload stops at this much data, whatever the file holds by then.
-    let budget = image::upload_budget(hv.config.limits.max_disk_image_gib, free);
+    let budget = image::upload_budget(config.limits.max_disk_image_gib, free);
     // The same room checks run again under the lock. Running them first refuses a doomed create before the copy
     // starts, and the copies in flight count here, so that parallel calls cannot together pass `max_vms` or the free
     // space. The reservation lasts until this function returns, whatever way it ends.
     let reservation = hv.image_reservations.reserve(budget, free, |in_flight| {
-        hv.with_conn(|conn| check_create_room(hv, conn, vm, paths, in_flight).map(drop))
+        hv.with_conn(|conn| check_create_room(config, conn, vm, paths, in_flight).map(drop))
     })?;
     run_image_create(&mut LibvirtImageCreate {
         hv,
+        config,
         vm,
         paths,
         source,
@@ -1000,6 +1009,8 @@ fn create_from_image(
 /// The libvirt side of `ImageCreate`.
 struct LibvirtImageCreate<'a> {
     hv: &'a Hypervisor,
+    /// The config the create took at its start, which every step uses.
+    config: &'a Config,
     vm: &'a NewVm,
     paths: &'a CreatePaths,
     source: Source,
@@ -1042,7 +1053,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
     fn preflight(&mut self) -> Result<()> {
         let (hv, vm) = (self.hv, self.vm);
         self.tpm_state = hv.with_conn(|conn| {
-            let pool = disk_pool(conn, &hv.config.manage)?;
+            let pool = disk_pool(conn, &self.config.manage)?;
             check_no_leftover_state_in(hv, &pool, &vm.name)?;
             if vm.uefi {
                 check_no_leftover_vars(hv, &pool, &vm.name)?;
@@ -1056,6 +1067,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
         let conn = self.hv.open_private()?;
         let staged = stage_image(
             self.hv,
+            self.config,
             &conn,
             &self.vm.name,
             &self.volume_name(),
@@ -1084,7 +1096,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
     fn recheck(&mut self) -> Result<()> {
         let (hv, vm) = (self.hv, self.vm);
         hv.with_conn(|conn| {
-            let pool = check_create_room(hv, conn, vm, self.paths, 0)?;
+            let pool = check_create_room(self.config, conn, vm, self.paths, 0)?;
             check_no_leftover_state_in(hv, &pool, &vm.name)?;
             if vm.uefi {
                 check_no_leftover_vars(hv, &pool, &vm.name)?;
@@ -1098,7 +1110,8 @@ impl ImageCreate for LibvirtImageCreate<'_> {
 
     fn define(&mut self) -> Result<String> {
         let (hv, vm) = (self.hv, self.vm);
-        let m = &hv.config.manage;
+        let config = self.config;
+        let m = &config.manage;
         let name = self.volume_name();
         let vol = self
             .vol
@@ -1123,14 +1136,14 @@ impl ImageCreate for LibvirtImageCreate<'_> {
                 format: self.source.checked.format.into(),
                 description: &description,
             };
-            define_vm(hv, conn, &pool, vm, self.paths, &boot, tpm_state)
+            define_vm(config, conn, &pool, vm, self.paths, &boot, tpm_state)
         });
         if defined.is_err()
             && !reached_define
             && let Err(note) = delete_by_handle(&vol)
         {
             tracing::warn!("cannot delete volume '{name}' after the failed create: {note}");
-            return defined.map_err(|e| e.context(orphan_note(&hv.config, &name, &note)));
+            return defined.map_err(|e| e.context(orphan_note(config, &name, &note)));
         }
         defined
     }
@@ -1142,7 +1155,7 @@ impl ImageCreate for LibvirtImageCreate<'_> {
         let name = self.volume_name();
         delete_by_handle(&vol).map_err(|note| {
             tracing::warn!("cannot delete volume '{name}' after the failed create: {note}");
-            anyhow!("{}", orphan_note(&self.hv.config, &name, &note))
+            anyhow!("{}", orphan_note(self.config, &name, &note))
         })
     }
 }
@@ -1260,6 +1273,7 @@ impl StageSteps for LibvirtStage<'_> {
 /// A failure deletes the volume by the handle this call made. Success returns that handle.
 fn stage_image(
     hv: &Hypervisor,
+    config: &Config,
     conn: &Connect,
     vm: &str,
     name: &str,
@@ -1270,13 +1284,13 @@ fn stage_image(
     let _busy = hv
         .shutdown
         .track(format!("disk_image upload for VM '{vm}'"))?;
-    let m = &hv.config.manage;
+    let m = &config.manage;
     let pool = disk_pool(conn, m)?;
     check_no_leftover(
         &HvPool { hv, pool: &pool },
         name,
         || file_in_pool(&pool, name),
-        || leftover_disk_error(&hv.config.uri, &m.disk_pool, vm, name),
+        || leftover_disk_error(&config.uri, &m.disk_pool, vm, name),
     )?;
     stage_volume(
         &mut LibvirtStage {
@@ -1288,7 +1302,7 @@ fn stage_image(
             progress: None,
             shutdown: &hv.shutdown,
         },
-        &hv.config,
+        config,
         name,
     )
 }
@@ -1371,7 +1385,8 @@ pub struct NewTemplateVm {
 /// Lists the templates that pass their checks, with how many VMs this server made from each, and the agent-made ones
 /// that cannot be used, with the reason. A config template that fails is left out, and its reason is logged.
 pub fn list_templates(hv: &Hypervisor) -> Result<Value> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     hv.with_conn(|conn| {
         let owners: Vec<Owner> = conn
             .list_all_domains(0)?
@@ -1401,7 +1416,8 @@ pub fn list_templates(hv: &Hypervisor) -> Result<Value> {
 
 /// Logs every template that fails its checks, so the operator sees it at startup.
 pub fn log_template_problems(hv: &Hypervisor) {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     if !m.create || !templates::has_source(m) {
         return;
     }
@@ -1466,7 +1482,8 @@ pub fn now_epoch() -> u64 {
 /// state when the VM has a TPM, and the owner element. Volumes created before a failing step are deleted. The VM is
 /// left shut off.
 pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     if !is_hostname(&vm.name) {
         bail!(
             "a VM made from a template is named like a hostname: lowercase letters, digits and hyphens, starting \
@@ -1637,7 +1654,7 @@ pub fn create_from_template(hv: &Hypervisor, vm: NewTemplateVm) -> Result<String
         define_new_vm(
             &spec,
             &mut LibvirtDefiner {
-                config: &hv.config,
+                config: &config,
                 conn,
                 name: &vm.name,
                 volumes: Vec::new(),
@@ -1715,7 +1732,8 @@ pub fn reset(
     keep_tpm: bool,
     before_power_off: impl FnOnce(),
 ) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     let changing = lock_for_change(hv, Target::Managed(name), Checks::Mark)?;
     let dom = &*changing.dom;
     // can_manage also passes VMs listed in manage_vms, so ownership and the template come from the owner element.
@@ -2085,7 +2103,8 @@ fn is_no_domain(e: &anyhow::Error) -> bool {
 /// then undefines it, so a failure part-way leaves a domain the next sweep finds again. Returns what was done, or
 /// `None` when there was nothing to do.
 pub fn expire(hv: &Hypervisor, uuid: &str, now: u64) -> Result<Option<String>> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     // Another process may delete the VM at any step, also while this call waits for the lock; finding it gone means
     // the work is done.
     let gone = |e: &virt::error::Error| e.code() == ErrorNumber::NoDomain;
@@ -2248,7 +2267,8 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
         .filter(|d| d.device == "disk")
         .collect();
     hv.with_conn(|conn| {
-        let m = &hv.config.manage;
+        let config = hv.config();
+        let m = &config.manage;
         let pool = if m.disk_pool.is_empty() {
             None
         } else {
@@ -2307,7 +2327,7 @@ pub fn delete(hv: &Hypervisor, name: &str) -> Result<String> {
 /// The directory of the pool `manage.disk_pool` names, or `None` when it is unset, missing or has no directory. It
 /// serves a hint, so a lookup that fails reads as no directory.
 pub fn disk_pool_dir(hv: &Hypervisor) -> Option<PathBuf> {
-    let name = &hv.config.manage.disk_pool;
+    let name = &hv.config().manage.disk_pool;
     if name.is_empty() {
         return None;
     }
@@ -2347,7 +2367,8 @@ pub fn describe(hv: &Hypervisor, name: &str) -> Result<Value> {
     let devices = child(root, "devices");
     let has = |tag: &str| devices.is_some_and(|d| child(d, tag).is_some());
 
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     let disks: Vec<Value> = hv.with_conn(|conn| {
         let pool = if m.disk_pool.is_empty() { None } else { disk_pool(conn, m).ok() };
         Ok(parse_disks(&xml)?
@@ -2408,7 +2429,8 @@ pub fn set_resources(
     vcpus: Option<u32>,
     memory_mib: Option<u64>,
 ) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     if vcpus.is_none() && memory_mib.is_none() {
         bail!("provide vcpus and/or memory_mib");
     }
@@ -2472,7 +2494,8 @@ pub fn set_resources(
 
 /// Creates a new volume in the disk pool and attaches it as a virtio disk.
 pub fn attach_disk(hv: &Hypervisor, name: &str, size_gib: u64) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     check_disk(m, size_gib)?;
     let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
@@ -2508,7 +2531,8 @@ pub fn attach_disk(hv: &Hypervisor, name: &str, size_gib: u64) -> Result<String>
 
 /// Detaches a disk from a shut-off VM and deletes its volume if it is in the disk pool.
 pub fn detach_disk(hv: &Hypervisor, name: &str, target: &str) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     if dom.is_active()? {
@@ -2670,7 +2694,8 @@ pub fn vnc_note(hv: &Hypervisor, dom: &Domain) -> String {
 }
 
 pub fn attach_nic(hv: &Hypervisor, name: &str, network: &str) -> Result<String> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     let changing = lock_for_change(hv, Target::Managed(name), Checks::MarkAndJournal)?;
     let dom = &*changing.dom;
     hv.with_conn(|conn| check_network(conn, m, network))?;
@@ -2753,7 +2778,7 @@ pub fn snapshot_create(
     // The guard is there exactly when the VM has an owner element, as in `snapshot_revert`.
     let owned = changing.guard.is_some();
     let shut_off = !dom.is_active()?;
-    let pool_set = !hv.config.manage.disk_pool.is_empty();
+    let pool_set = !hv.config().manage.disk_pool.is_empty();
     let mut saved = if saves_state(owned, shut_off, pool_set) {
         let xml = inactive_xml(dom)?;
         hv.with_conn(|conn| {
@@ -2860,7 +2885,7 @@ pub struct SnapshotListing {
 /// The names of every volume in `disk_pool`, or `None` when the pool is not set or cannot be read. A listing that
 /// serves a read-only call fails quietly: the call shows what it can.
 fn pool_names(hv: &Hypervisor) -> Option<Vec<String>> {
-    if hv.config.manage.disk_pool.is_empty() {
+    if hv.config().manage.disk_pool.is_empty() {
         return None;
     }
     hv.with_conn(|conn| PoolVolumes::open(hv, conn)?.names())
@@ -3036,7 +3061,7 @@ fn keeps_state(xml: &str, vm: &str) -> Result<bool> {
 ///
 /// Fails with each of those refusals, and when the pool cannot be read.
 pub fn check_revert(hv: &Hypervisor, target: &RevertTarget, snapshot: &str) -> Result<()> {
-    if hv.config.manage.disk_pool.is_empty() {
+    if hv.config().manage.disk_pool.is_empty() {
         return Ok(());
     }
     let name = target.dom.get_name()?;
@@ -3075,7 +3100,7 @@ pub fn revert_shut_off(
     snapshot: &str,
     owned: bool,
 ) -> Result<String> {
-    if !owned || hv.config.manage.disk_pool.is_empty() {
+    if !owned || hv.config().manage.disk_pool.is_empty() {
         snapshot_revert(target, snapshot)?;
         return Ok(String::new());
     }
@@ -3111,7 +3136,7 @@ pub fn abandon_revert(
     snapshot: &str,
     held: Option<&Held>,
 ) -> Result<String> {
-    if held.is_none() || hv.config.manage.disk_pool.is_empty() {
+    if held.is_none() || hv.config().manage.disk_pool.is_empty() {
         bail!("VM '{name}' has no unfinished revert to snapshot '{snapshot}'");
     }
     if dom.is_active()? {
@@ -3156,7 +3181,7 @@ pub fn snapshot_delete(hv: &Hypervisor, name: &str, snapshot: &str) -> Result<St
     let mut msg = format!("deleted snapshot '{snapshot}' of '{name}'");
     // The saved state goes after the snapshot, so that a failure leaves copies that `delete_vm` and a repeated
     // `snapshot_delete` still find, never a snapshot whose state is gone.
-    if !hv.config.manage.disk_pool.is_empty() {
+    if !hv.config().manage.disk_pool.is_empty() {
         match delete_snapshot_state(hv, name, snapshot) {
             Ok(removal) => msg.push_str(&removal.note()),
             Err(e) => msg.push_str(&format!(
@@ -3288,7 +3313,7 @@ pub fn start_guard(
     memory_mib: Option<u64>,
     held: Option<&Held>,
 ) -> Result<Option<Held>> {
-    let Some(cap) = hv.config.manage.max_total_memory_mib else {
+    let Some(cap) = hv.config().manage.max_total_memory_mib else {
         return Ok(None);
     };
     if !is_owned(dom) {
@@ -3640,7 +3665,8 @@ fn check_no_leftover_state(
 /// `check_no_leftover_state` for the pool of a create, with the refusal that names the volumes and how to remove them.
 fn check_no_leftover_state_in(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Result<()> {
     check_no_leftover_state(&HvPool { hv, pool }, vm, |found| {
-        leftover_state_error(&hv.config.uri, &hv.config.manage.disk_pool, vm, found)
+        let config = hv.config();
+        leftover_state_error(&config.uri, &config.manage.disk_pool, vm, found)
     })
 }
 
@@ -3651,7 +3677,10 @@ fn check_no_leftover_vars(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Resu
         &HvPool { hv, pool },
         &volume,
         || file_in_pool(pool, &volume),
-        || leftover_vars_error(&hv.config.uri, &hv.config.manage.disk_pool, vm),
+        || {
+            let config = hv.config();
+            leftover_vars_error(&config.uri, &config.manage.disk_pool, vm)
+        },
     )
 }
 
@@ -3663,7 +3692,10 @@ fn check_no_leftover_tpm(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Resul
         &HvPool { hv, pool },
         &volume,
         || file_in_pool(pool, &volume),
-        || leftover_tpm_error(&hv.config.uri, &hv.config.manage.disk_pool, vm),
+        || {
+            let config = hv.config();
+            leftover_tpm_error(&config.uri, &config.manage.disk_pool, vm)
+        },
     )
 }
 
@@ -3717,7 +3749,8 @@ fn file_exists(path: &Path) -> Result<bool> {
 ///
 /// Fails when `manage.disk_pool` is not set, or the pool is missing or refuses the scan.
 pub fn refresh_pool(hv: &Hypervisor) -> Result<()> {
-    let m = &hv.config.manage;
+    let config = hv.config();
+    let m = &config.manage;
     if m.disk_pool.is_empty() {
         bail!("manage.disk_pool is not set");
     }
@@ -3743,7 +3776,7 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
             return Ok(false);
         }
         let listed = hv.with_conn(|conn| {
-            let pool = disk_pool(conn, &hv.config.manage)?;
+            let pool = disk_pool(conn, &hv.config().manage)?;
             listed_after_rescan(
                 &HvPool { hv, pool: &pool },
                 &volnames::vars_name(name),
@@ -3816,7 +3849,7 @@ pub fn record_firmware(hv: &Hypervisor, uuid: &str, name: &str) -> Result<()> {
         // No rescan is needed or wanted: the record rests on `firmware_record_due`'s decision from before the start, not
         // on the listing, and a rescan fails while a template copy keeps the pool busy, which would leave the VM
         // without a record for good. `disk_pool` tries one rescan and goes on without it.
-        let pool = disk_pool(conn, &hv.config.manage)?;
+        let pool = disk_pool(conn, &hv.config().manage)?;
         let dir = pool_dir(&pool)?.ok_or_else(|| anyhow!("the pool has no directory"))?;
         // The listing was checked before the start; here only the VM's own state is. It is read again after the
         // hash, because the hash takes time and another libvirt client, which takes no lock, may change the

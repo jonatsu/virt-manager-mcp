@@ -48,6 +48,48 @@ Only `qemu:///system` is tested as the `uri`.
   template in the config or `manage.agent_templates`.
 - `-V, --version` prints the version.
 
+## Reloading the config file
+
+A running server reloads its config file when it receives SIGUSR1, so you can add a template without restarting it:
+
+```sh
+pkill -USR1 -x virtmanager-mcp
+```
+
+`pkill` signals every process with that name. SIGUSR1 ends a process that does not handle it, so send it only to this
+server. SIGHUP is not a reload signal: it still ends the server.
+
+A reload reads the file the server started with, which is the `--config` file or the default file. The server does not
+read the environment again and does not look for another file. A reload fails when that file is missing, even if the
+server started with defaults because the default file did not exist. The command-line flags apply again, so a flag
+still wins over the file: `--read-only` holds after a reload of a file that sets `read_only = false`.
+
+A reload applies only these keys:
+
+| Key | Notes |
+| -- | -- |
+| `[manage.templates.<name>]` | Not when the change adds the first template or removes the last, which needs a restart |
+| `manage.max_vms`, `max_vcpus`, `max_memory_mib`, `max_total_memory_mib`, `max_disk_gib` | Lowering a cap leaves existing VMs as they are |
+| `manage.max_lifetime_minutes`, `max_templates`, `max_template_gib`, `on_crash` | Lowering a cap leaves existing templates as they are |
+| `[limits]` except `max_events` | `console_buffer_bytes` and `console_log_bytes` reach consoles opened afterwards |
+
+Every other key keeps its running value until you restart the server. They are the keys that grant access
+(`allowed_vms`, `power_vms`, `manage_vms`, the directory lists, `manage.networks` and `manage.disk_pool`), the switches
+(`read_only` and the `manage` operations), and what the server builds once at start (`uri`, `[http]`,
+`display.ocr_models` and `limits.max_events`).
+
+The tool list and the instruction text that a client received at the start of its session stay as they were. An agent
+learns of a new template through `list_templates`, not through `get_info`.
+
+A reload that fails changes nothing. The server keeps the whole running config when the file does not parse, has an
+unknown key or fails a check, and it logs the cause at `error` and ends the line with `keeping the running config`.
+Signals have no reply, so read the server's log (standard error) after you send one:
+
+- `config reloaded from <file>: applied <keys>` at `info` names the keys that changed.
+- `needs a restart: <key> is <running value> while running and <file value> in the file` at `warn` names a restart-only
+  key whose value in the file differs. The value of `http.token` is never logged.
+- After a reload that changed templates, the server logs each template that fails its checks, as it does at start.
+
 ## The HTTP transport has no TLS
 
 The HTTP transport sends its bearer token over plain `http://`, because the server has no TLS of its own. Keep the

@@ -8,6 +8,7 @@
 //! record as `ready` and clears the mark. A failure at any step deletes what the capture made and clears the mark.
 //! `CaptureIo` is the seam that lets a test fail each step.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -458,8 +459,9 @@ impl PreparedCapture {
     ///
     /// Fails when a copy, the confirm step or the final record fails.
     pub fn run(self, hv: &Hypervisor, bytes: &AtomicU64) -> Result<String> {
-        let mut io = LibvirtCapture::new(hv, &self.job, None, Some(bytes));
-        let note = transfer(&mut io, &hv.config, &self.job.name, &self.job)?;
+        let config = hv.config();
+        let mut io = LibvirtCapture::new(hv, config.clone(), &self.job, None, Some(bytes));
+        let note = transfer(&mut io, &config, &self.job.name, &self.job)?;
         let allocated = io.allocated();
         Ok(capture_reply(&self.job, allocated, note.as_deref()))
     }
@@ -471,8 +473,9 @@ impl PreparedCapture {
     ///
     /// Fails with a note for the caller to give, when the record or the mark cannot be removed.
     pub fn cancel(self, hv: &Hypervisor) -> std::result::Result<(), String> {
-        let mut io = LibvirtCapture::new(hv, &self.job, None, None);
-        undo(&mut io, &hv.config, &self.job.name)
+        let config = hv.config();
+        let mut io = LibvirtCapture::new(hv, config.clone(), &self.job, None, None);
+        undo(&mut io, &config, &self.job.name)
     }
 }
 
@@ -488,7 +491,7 @@ impl PreparedCapture {
 /// Fails on each refusal of `capture::check`, when the VM or the name cannot be used, when the capture lock is held, and
 /// when the mark or the record cannot be written, which undoes both again.
 pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedCapture> {
-    let config = &hv.config;
+    let config = hv.config();
     let m = &config.manage;
     if !m.agent_templates {
         bail!("agents may not make templates: manage.agent_templates is off");
@@ -513,8 +516,8 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
         .lock_path(&request.name)
         .ok_or_else(|| anyhow!("cannot place the capture lock file for '{}': HOME is not an absolute path or the name is no file name", request.name))?;
     let lock = CaptureLock::take(&lock_path)?;
-    let gathered = gather(hv, &dom, &request.name)?;
-    let plan = capture::check(&gathered.facts, config)?;
+    let gathered = gather(hv, &config, &dom, &request.name)?;
+    let plan = capture::check(&gathered.facts, &config)?;
     let reservation = reserve(
         &hv.image_reservations,
         &request.name,
@@ -574,8 +577,8 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
         left_out: gathered.definition.left_out.clone(),
     };
     claim(
-        &mut LibvirtCapture::new(hv, &job, Some(&held), None),
-        config,
+        &mut LibvirtCapture::new(hv, config.clone(), &job, Some(&held), None),
+        &config,
         &job.name,
     )?;
     Ok(PreparedCapture {
@@ -589,6 +592,8 @@ pub fn prepare_capture(hv: &Hypervisor, request: NewCapture) -> Result<PreparedC
 /// find the pool fails that step like any other.
 struct LibvirtCapture<'a> {
     hv: &'a Hypervisor,
+    /// The config the capture took at its start, which every step uses.
+    config: Arc<Config>,
     job: &'a Job,
     /// The management lock, when the caller holds it; a step that needs it takes it otherwise.
     held: Option<&'a Held>,
@@ -602,12 +607,14 @@ struct LibvirtCapture<'a> {
 impl<'a> LibvirtCapture<'a> {
     fn new(
         hv: &'a Hypervisor,
+        config: Arc<Config>,
         job: &'a Job,
         held: Option<&'a Held>,
         bytes: Option<&'a AtomicU64>,
     ) -> Self {
         Self {
             hv,
+            config,
             job,
             held,
             bytes,
@@ -670,7 +677,7 @@ impl CaptureIo for LibvirtCapture<'_> {
     }
 
     fn write_building(&mut self) -> Result<()> {
-        let m = &self.hv.config.manage;
+        let m = &self.config.manage;
         self.hv.with_conn(|conn| {
             let pool = disk_pool(conn, m)?;
             record::write(
@@ -682,13 +689,13 @@ impl CaptureIo for LibvirtCapture<'_> {
     }
 
     fn discard_record(&mut self) -> std::result::Result<(), RecordLeft> {
-        discard_claimed_record(self.hv, &self.job.name)
+        discard_claimed_record(self.hv, &self.config, &self.job.name)
     }
 
     fn copy_disk(&mut self) -> Result<u64> {
         let job = self.job;
         let conn = private_conn(&mut self.conn, self.hv)?;
-        let pool = disk_pool(conn, &self.hv.config.manage)?;
+        let pool = disk_pool(conn, &self.config.manage)?;
         let source = StorageVol::lookup_by_name(&pool, &job.source_volume).map_err(|e| {
             anyhow!(
                 "cannot find the boot disk's volume '{}': {}",
@@ -723,7 +730,7 @@ impl CaptureIo for LibvirtCapture<'_> {
             return Ok(0);
         };
         let conn = private_conn(&mut self.conn, self.hv)?;
-        let pool = disk_pool(conn, &self.hv.config.manage)?;
+        let pool = disk_pool(conn, &self.config.manage)?;
         let source = StorageVol::lookup_by_name(&pool, source_name).map_err(|e| {
             anyhow!(
                 "cannot find the variables volume '{source_name}': {}",
@@ -754,7 +761,7 @@ impl CaptureIo for LibvirtCapture<'_> {
         let conn = private_conn(&mut self.conn, self.hv)?;
         let dom = Domain::lookup_by_uuid_string(conn, &job.uuid)
             .map_err(|e| anyhow!("cannot find VM '{}': {}", job.vm, e.message()))?;
-        let pool = disk_pool(conn, &self.hv.config.manage)?;
+        let pool = disk_pool(conn, &self.config.manage)?;
         let mtime = |volume: &str| -> Result<Option<String>> {
             let vol = StorageVol::lookup_by_name(&pool, volume)
                 .map_err(|e| anyhow!("cannot find volume '{volume}': {}", e.message()))?;
@@ -772,7 +779,7 @@ impl CaptureIo for LibvirtCapture<'_> {
         let job = self.job;
         let conn = private_conn(&mut self.conn, self.hv)
             .map_err(|e| RecordLeft::Failed(format!("{e:#}")))?;
-        let pool = disk_pool(conn, &self.hv.config.manage)
+        let pool = disk_pool(conn, &self.config.manage)
             .map_err(|e| RecordLeft::Failed(format!("{e:#}")))?;
         let mut ready = job.record.clone();
         ready.state = State::Ready;
@@ -790,7 +797,7 @@ impl CaptureIo for LibvirtCapture<'_> {
     }
 
     fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
-        delete_record(self.hv, &self.job.name, &self.job.id)
+        delete_record(self.hv, &self.config, &self.job.name, &self.job.id)
     }
 
     fn clear_mark(&mut self) -> Result<()> {

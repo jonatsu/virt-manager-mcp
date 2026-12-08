@@ -197,8 +197,19 @@ the key, the VM joins the first listed network unless the call names another lis
 `max_lifetime_minutes` in `[manage]` sets the longest lifetime an agent may give a VM made from a template.
 [`config.example.toml`](../../config.example.toml) shows its default.
 
-The server reads the file only when it starts. With Claude Code, start a new session, which starts the server again.
-With another client, restart the client, or the proxy that starts the server.
+The server reads the file when it starts and again when it receives SIGUSR1. To apply an added or changed template to a
+running server, send the signal:
+
+```sh
+pkill -USR1 -x virtmanager-mcp
+```
+
+Then read the server's log. A good reload logs `config reloaded from <file>: applied manage.templates`. A file that
+fails a check changes nothing, and the log says why and ends with `keeping the running config`. Reloading does not
+apply the first template of a config that had none, or the removal of the last, because they change the tool list. The
+log then says `needs a restart`. For that case, and for any other key, start a new session with Claude Code, which
+starts the server again. With another client, restart the client, or the proxy that starts the server. [The
+configuration reference](../reference/configuration.md#reloading-the-config-file) lists what a reload applies.
 
 ## Check it
 
@@ -231,5 +242,5 @@ the server deletes the VM and its disks. [VM management](../reference/vm-managem
 To update a template:
 
 1. Build a new volume under a new name, such as `tpl-debian13-2.qcow2`.
-2. Change `volume` in the template table to the new name, and restart the server.
+2. Change `volume` in the template table to the new name, and reload the config with `pkill -USR1 -x virtmanager-mcp`.
 3. Delete the old volume once no VM uses it.

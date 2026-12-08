@@ -22,6 +22,7 @@ mod pull;
 mod pulldir;
 mod push;
 mod record;
+mod reload;
 mod seed;
 mod server;
 mod shutdown;
@@ -132,29 +133,31 @@ async fn run() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let mut config = match &cli.config {
-        Some(p) => Config::load(p, true)?,
-        None => match Config::default_path() {
-            Some(p) => Config::load(&p, false)?,
-            None => Config::default(),
+    // A missing file is an error only for a path given with `--config`. A reload repeats these steps on the same path.
+    let explicit = cli.config.is_some();
+    let mut source = reload::Source {
+        path: cli.config.or_else(Config::default_path),
+        overlay: reload::Overlay {
+            uri: cli.uri,
+            bind: cli.bind,
+            token: std::env::var("VIRTMANAGER_MCP_TOKEN").ok(),
+            read_only: cli.read_only,
+            allow: cli.allow,
+            allow_power: cli.allow_power,
+            share: cli.share,
+            share_project_dir: cli.share_project_dir,
+            ocr_models: None,
         },
     };
-    if let Some(uri) = cli.uri {
-        config.uri = uri;
-    }
-    if let Some(bind) = cli.bind {
-        config.http.bind = bind;
-    }
-    if let Ok(token) = std::env::var("VIRTMANAGER_MCP_TOKEN") {
-        config.http.token = Some(token);
-    }
-    config.read_only |= cli.read_only;
-    config.allowed_vms.extend(cli.allow);
-    config.power_vms.extend(cli.allow_power);
-    config.host_share_dirs.extend(cli.share);
-    config.share_project_dir |= cli.share_project_dir;
-    config.validate()?;
+    let mut config = source.build(explicit)?;
     let ocr_download = ocr_download(&mut config);
+    if ocr_download.is_some() {
+        source
+            .overlay
+            .ocr_models
+            .clone_from(&config.display.ocr_models);
+    }
+    let source = Arc::new(source);
 
     match empty_allowed_note(&config) {
         Some(EmptyAllowed::NoVm) => {
@@ -196,8 +199,8 @@ async fn run() -> Result<()> {
     // so that no signal takes its default action and ends the process with a stream open. A signal that arrives during
     // the rest of the start waits in the handler, and the first wait in `serve_stdio` or `serve_http` hears it, so the
     // server stops through `shut_down` before it serves a call.
-    let mut signals =
-        Signals::register().context("registering the SIGINT, SIGTERM and SIGHUP handlers")?;
+    let mut signals = Signals::register()
+        .context("registering the SIGINT, SIGTERM, SIGHUP and SIGUSR1 handlers")?;
     manage::log_template_problems(&state.hv);
     // The sweep command returned above: only a serving process listens for events.
     events::worker::spawn(state.clone(), state.events.clone())
@@ -222,23 +225,33 @@ async fn run() -> Result<()> {
         pulldir::prepare(&config.host_pull_dirs)?;
     }
     sweep::spawn(state.clone())?;
+    let reloading = signals
+        .take_reload()
+        .map(|signal| tokio::spawn(reload::listen(state.clone(), source.clone(), signal)));
 
     let served = match cli.transport {
         Transport::Stdio => serve_stdio(state.clone(), &mut signals).await,
         Transport::Http => serve_http(state.clone(), &config, &mut signals).await,
     };
+    // A reload that is already running finishes without opening a stream, because `shut_down` sets the shutdown flag.
+    if let Some(reloading) = reloading {
+        reloading.abort();
+    }
     shut_down(&state, &mut signals).await;
     served
 }
 
-/// SIGINT, SIGTERM and SIGHUP, which end a server whatever its transport. Registering them replaces their default
-/// action, so the server must stop on its own when one arrives. A process started with SIGHUP ignored, as `nohup` does,
-/// keeps ignoring it, so a detached server survives its terminal closing.
+/// SIGINT, SIGTERM and SIGHUP, which end a server whatever its transport, and SIGUSR1, which reloads the config and
+/// never ends the server. Registering them replaces their default action, so the server must stop on its own when one
+/// of the first three arrives. A process started with SIGHUP ignored, as `nohup` does, keeps ignoring it, so a detached
+/// server survives its terminal closing.
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
     /// `None` when SIGHUP was ignored at start.
     hangup: Option<Signal>,
+    /// SIGUSR1, which `arrived` does not wait for. `take_reload` hands it to the loop that reloads.
+    reload: Option<Signal>,
 }
 
 impl Signals {
@@ -260,7 +273,14 @@ impl Signals {
             } else {
                 Some(signal(SignalKind::hangup())?)
             },
+            reload: Some(signal(SignalKind::user_defined1())?),
         })
+    }
+
+    /// Hands over the SIGUSR1 stream, once. The handler stays registered whoever holds the stream, so SIGUSR1 never
+    /// takes its default action, which ends the process.
+    fn take_reload(&mut self) -> Option<Signal> {
+        self.reload.take()
     }
 
     /// Returns once one of the signals has arrived since the last return. It can be called again, to wait for another.
@@ -463,6 +483,23 @@ mod tests {
 
         // One test raises signals in this process, so that no other test's handler hears them.
         let mut signals = Signals::register_with(false).unwrap();
+        // SIGUSR1 reaches the reload stream and never ends the wait for a shutdown signal.
+        let mut reload = signals.take_reload().expect("the reload stream is there");
+        assert!(
+            signals.take_reload().is_none(),
+            "the stream is handed over once"
+        );
+        kill_process(getpid(), Sent::USR1).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), reload.recv())
+            .await
+            .expect("SIGUSR1 did not reach the reload stream")
+            .expect("the handler stays registered");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), signals.arrived())
+                .await
+                .is_err(),
+            "SIGUSR1 ended the wait for a shutdown signal"
+        );
         for sent in [Sent::INT, Sent::TERM, Sent::HUP] {
             kill_process(getpid(), sent).unwrap();
             tokio::time::timeout(Duration::from_secs(30), signals.arrived())
@@ -475,6 +512,8 @@ mod tests {
     async fn a_sighup_ignored_at_start_gets_no_handler_and_any_other_start_gets_one() {
         assert!(Signals::register_with(true).unwrap().hangup.is_none());
         assert!(Signals::register_with(false).unwrap().hangup.is_some());
+        // SIGUSR1 has a handler whether or not SIGHUP was ignored.
+        assert!(Signals::register_with(true).unwrap().reload.is_some());
     }
 
     #[tokio::test]
@@ -517,10 +556,19 @@ mod tests {
             "events::worker::spawn(",
             "sweep::spawn(",
             "pulldir::prepare(",
+            "reload::listen(",
             "serve_stdio(",
         ] {
             assert!(registered < at(later), "{later} comes before the handlers");
         }
+        // The one registration covers SIGUSR1 too, whose default action ends the process.
+        let (_, registering) = code
+            .split_once("fn register_with(")
+            .expect("Signals registers in register_with");
+        let (registering, _) = registering
+            .split_once("\n    }\n")
+            .expect("register_with ends before the next item");
+        assert!(registering.contains("SignalKind::user_defined1()"));
         // The first call of `log_template_problems` that a serving process makes follows the registration. The sweep
         // command's own call comes first and returns, so the last call is the one that is checked.
         let calls: Vec<usize> = run

@@ -312,6 +312,7 @@ impl State {
     ) -> Result<String> {
         // Read before the start, whose first run makes the variables file the decision rests on.
         let record_firmware = manage::firmware_record_due(&self.hv, dom, name);
+        let config = self.hv.config();
         let console = boot(
             &self.consoles,
             &self.events,
@@ -326,8 +327,8 @@ impl State {
                 flags,
                 tool,
                 kinds: BOOT_KINDS,
-                buffer_bytes: self.hv.config.limits.console_buffer_bytes,
-                log: self.hv.config.console_log().as_ref(),
+                buffer_bytes: config.limits.console_buffer_bytes,
+                log: config.console_log().as_ref(),
             },
         )?;
         // The record needs the management lock, and a failure to take it leaves the start as it is. Neither callers of
@@ -343,7 +344,7 @@ impl State {
         // libvirt creates a UEFI VM's variables file at its first start, and the pool lists it only after a scan,
         // which the record has made already.
         if !recorded
-            && !self.hv.config.manage.disk_pool.is_empty()
+            && !config.manage.disk_pool.is_empty()
             && let Err(e) = manage::refresh_pool(&self.hv)
         {
             tracing::warn!("cannot refresh the disk pool after starting '{name}': {e:#}");
@@ -412,6 +413,7 @@ impl State {
                 hypervisor::state_name(&target.dom)
             ));
         }
+        let config = self.hv.config();
         let console = boot(
             &self.consoles,
             &self.events,
@@ -431,8 +433,8 @@ impl State {
                 flags: 0,
                 tool: "snapshot_revert",
                 kinds: REVERT_KINDS,
-                buffer_bytes: self.hv.config.limits.console_buffer_bytes,
-                log: self.hv.config.console_log().as_ref(),
+                buffer_bytes: config.limits.console_buffer_bytes,
+                log: config.console_log().as_ref(),
             },
         )?;
         let console = console.replace("captured from boot", "captured from the snapshot on");
