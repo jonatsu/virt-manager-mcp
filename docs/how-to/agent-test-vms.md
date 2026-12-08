@@ -53,6 +53,11 @@ virsh -c qemu:///system pool-autostart agent-vms
    QEMU runs as another user under `qemu:///system`. It cannot open an ISO inside a home directory that gives other
    users no access, which is the usual case.
 
+   Keep this directory out of every libvirt storage pool. The server refuses an ISO that lies directly in a pool's
+   directory, because that file is one of the pool's volumes. virt-manager makes such a pool when you browse to a
+   directory in its file dialog, so check with `virsh -c qemu:///system pool-list --all --details`. If a pool uses the
+   directory, put the ISOs in a subdirectory and name that in `iso_dirs`.
+
 2. Put each installer ISO into that directory. You and the agents can do so without sudo. To download Debian's network
    installer, run these commands. They read the file name from Debian's checksum list, so they need no version number:
 
