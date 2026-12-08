@@ -48,7 +48,9 @@ entry says what it waits on, it waits on a decision to schedule it.
   server is to restart the proxy, which drops every other server's tools for every session. This happened on
   2026-11-30 while the dotfiles repository added its Windows test-bed template. Let the server pick up a config
   change without a restart, such as on `SIGHUP` or a changed modification time, at least for templates and limits,
-  and name in the log what it applied and what still needs a restart.
+  and name in the log what it applied and what still needs a restart. The accepted design is
+  [`config-reload-design.md`](docs/plans/config-reload-design.md): reload on SIGUSR1, templates, caps and limits
+  only. Done when it is built as the design says.
 - **43: Snapshots that protect any granted VM.** The goals prefer recovery, such as snapshots, over refusal, but the
   snapshot tools fall short of that in four ways. A running UEFI VM cannot be snapshotted on this host, because its
   OVMF has no qcow2 variables variant. Only internal qcow2 snapshots exist, so an existing VM with a raw disk has
