@@ -6,6 +6,8 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
 ### Added
 
 - The server reloads its config file on SIGUSR1, so an operator can add a template without restarting the server or
@@ -542,4 +544,5 @@ The first release of this fork. It covers every change since upstream's `v1.0`, 
 [0.6.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.5.1...v0.6.0
 [0.6.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.0...v0.6.1
 [0.7.0]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.6.1...v0.7.0
-[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.7.0...HEAD
+[0.7.1]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.7.0...v0.7.1
+[unreleased]: https://github.com/jonatsu/virt-manager-mcp/compare/v0.7.1...HEAD
