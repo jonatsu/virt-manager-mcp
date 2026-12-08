@@ -31,7 +31,11 @@ call started. Each check below ran in PowerShell through `exec`:
 | Computer name | `WINVM` | `T-WCAP` | `T-WCAP` |
 
 The certificate check was
-`[System.Text.Encoding]::ASCII.GetString((Get-SecureBootUEFI db).bytes) -match 'Windows UEFI CA 2023'`. BitLocker
+`[System.Text.Encoding]::ASCII.GetString((Get-SecureBootUEFI db).bytes) -match 'Windows UEFI CA 2023'`. It does not
+tell a captured `db` from a fresh one: the host's stock `/usr/share/OVMF/OVMF_VARS_4M.ms.fd` (package `ovmf`
+2025.11-3ubuntu7.4) already holds the string, and `t-wsrc` started from those stock variables. The table shows that
+the captured variables boot Windows with Secure Boot on and keep the certificate, not that a change Windows made to
+its variables survives the capture and the reset. BitLocker
 was off on C: (`manage-bde -status C:` reported Fully Decrypted, no key protectors), so the fresh TPM of each new VM
 caused no recovery prompt.
 
