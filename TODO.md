@@ -65,7 +65,8 @@ entry says what it waits on, it waits on a decision to schedule it.
   and the Windows limit on non-English text needs its end condition, or a note that nothing is planned. `AGENTS.md`
   should point at `tests/testbed/guests.md`, which lists the guests kept between runs, rather than the test-bed
   README. Last, the reader test runs again on the fixed text, and a person tries it. Done when each item is done or
-  recorded as declined.
+  recorded as declined. Waits for a refresh pass over the documentation with the updated documentation skills, which
+  may change these items.
 - **47: Some tests fail now and then.** In one full run, `diag-crash-preserve` read the console before the
   `Kernel panic - not syncing` line reached it, and `win-transfer`'s copy into a path held by a file failed with
   `unpacking the archive in the guest failed: exit status 1` instead of the reply that names the file. Both passed on
