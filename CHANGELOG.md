@@ -8,6 +8,10 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Fixed
 
+- `create_vm` with a UEFI VM, a TPM or `disk_image` is no longer refused while a template import or capture copies.
+  libvirt refuses a rescan of the pool during the copy, which can last minutes, and these creates rescanned only to
+  find a leftover `<vm>.vars`, `<vm>.tpm` or `<vm>.img`. They now look for the file in the pool's directory while the
+  pool is busy, and a leftover file still refuses the create.
 - A panic while a `template_create` import copies its image no longer leaves the template's record and disk volume.
   The import deletes the volume and then the record, which frees the name and its share of `manage.max_templates`, and
   fails with an internal error. When the volume cannot be deleted, the error names it and the command that removes it.

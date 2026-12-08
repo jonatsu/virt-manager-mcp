@@ -191,6 +191,11 @@ commits and the changelog call fixes follow-ups.
   volume stayed and held the name. `run_steps` in `src/manage/import.rs` now catches a panic in the upload, deletes the
   disk volume by its name, which the import claimed while it was free, and then the record. A unit test with a panicking
   copy shows both deleted.
+- **48: A template copy no longer blocks UEFI, TPM and `disk_image` creates.** libvirt refuses a pool rescan while a
+  volume copy runs, and these creates rescanned only to find a leftover state file or disk. `check_no_leftover` in
+  `src/manage.rs` now answers a busy pool from the file in the pool's directory, as the first start of a UEFI VM
+  already did, through the shared `listed_after_rescan`. `template-capture-busy.json` makes a UEFI VM while a capture
+  copies.
 
 ## Done before the outcomes
 

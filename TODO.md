@@ -80,10 +80,3 @@ entry says what it waits on, it waits on a decision to schedule it.
   managed-save image afterwards; `set_display` refuses before it writes anything, and only `reset_vm` removes such an
   image, so the cause lies outside the server. Done when each cause is found and fixed, or the case waits for the
   state it needs, five full test-bed runs pass every case named here, and the unit test passes in a loop of runs.
-- **48: A template copy blocks UEFI, TPM and `disk_image` creates.** libvirt refuses a pool rescan while a volume copy
-  runs, so while an import or a capture copies a template, `create_vm` with a UEFI VM, a TPM or `disk_image` is refused
-  at once and names the copy; for a large disk that lasts minutes. Those creates rescan only to learn whether
-  `<vm>.vars`, `<vm>.tpm` or `<vm>.img` is already in the pool, which the file system answers without a rescan, as the
-  first start of a UEFI VM already does through `symlink_metadata` in `vars_listed` (`src/manage.rs`). Done when those
-  leftover checks fall back to the file system while the pool is busy, a leftover file still refuses the create, and on
-  the test bed a UEFI VM is created while a capture copies.

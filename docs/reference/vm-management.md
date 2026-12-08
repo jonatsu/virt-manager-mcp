@@ -540,9 +540,10 @@ Every import and capture, every `create_vm` that checks the pool for leftovers, 
 otherwise fail or wait while a template copy runs. So one template copy, an import or a capture, runs at a time, and a
 second `template_create` is refused at once with "another import or capture is copying a template; try again when it
 finishes". The copy's own check of its result reads the first bytes of the new volume and needs no rescan. While a
-template copy runs, a call that has to rescan the pool, such as `create_vm` with a UEFI VM, a TPM or a `disk_image`,
-or `template_delete`, is refused at once with a message that names the template being copied. The first start of a UEFI
-VM records its firmware without a rescan, so it is not held up.
+template copy runs, `template_delete` and `snapshot_create` of a shut-off VM, which have to rescan the pool, are
+refused at once with a message that names the template being copied. `create_vm` with a UEFI VM, a TPM or a
+`disk_image`, and the first start of a UEFI VM, look for the files they check directly in the pool's directory instead,
+so they are not held up, and a leftover file still refuses the create.
 
 ### Delete a template
 

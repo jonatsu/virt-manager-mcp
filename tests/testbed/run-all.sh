@@ -2221,8 +2221,9 @@ make_backing_header() { # file
 
 # A capture of t-cr, a VM made from an 8 GiB random image that the unit imports as t-capsrc, copies for long enough that
 # the calls of template-capture-busy.json land inside it. While one template copy runs, a second import or capture is
-# refused, and so are create_vm for a UEFI VM and template_delete, each naming the copy, while the first start of the UEFI
-# VM t-cu, made in the prepare case, still records its firmware. A script loop polls libvirt meanwhile: it must refuse a
+# refused, and so is template_delete, each naming the copy, while create_vm makes the UEFI VM t-cy, which the case
+# deletes once the copy has finished, and the first start of the UEFI VM t-cu, made in the prepare case, still records
+# its firmware. A script loop polls libvirt meanwhile: it must refuse a
 # rescan of the pool with its asynchronous-jobs message and must not refuse a download of a volume's first bytes. The
 # check ends with the templates and the VM deleted. $1 is the config of the unit and $2 its config with max_wait_secs 1.
 check_capture_busy() { # base slow

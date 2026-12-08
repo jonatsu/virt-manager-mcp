@@ -1272,9 +1272,12 @@ fn stage_image(
         .track(format!("disk_image upload for VM '{vm}'"))?;
     let m = &hv.config.manage;
     let pool = disk_pool(conn, m)?;
-    check_no_leftover(&HvPool { hv, pool: &pool }, name, || {
-        leftover_disk_error(&hv.config.uri, &m.disk_pool, vm, name)
-    })?;
+    check_no_leftover(
+        &HvPool { hv, pool: &pool },
+        name,
+        || file_in_pool(&pool, name),
+        || leftover_disk_error(&hv.config.uri, &m.disk_pool, vm, name),
+    )?;
     stage_volume(
         &mut LibvirtStage {
             conn,
@@ -3558,17 +3561,28 @@ fn volume_listed(
 
 /// Refuses a create while the pool lists `volume`, after a rescan whose failure fails the check: a listing that could
 /// not be refreshed may be stale, and a stale listing without the leftover must not pass. libvirt reuses a state file
-/// at a VM's first start, so a leftover of an earlier VM would give the new one its variables or TPM state.
+/// at a VM's first start, so a leftover of an earlier VM would give the new one its variables or TPM state. A pool
+/// that a volume copy keeps busy is answered by `on_disk` instead, as in `listed_after_rescan`.
 fn check_no_leftover(
     pool: &impl PoolListing,
     volume: &str,
+    on_disk: impl FnOnce() -> Result<bool>,
     refusal: impl FnOnce() -> anyhow::Error,
 ) -> Result<()> {
-    pool.refresh()?;
-    if pool.has_volume(volume)? {
+    if listed_after_rescan(pool, volume, on_disk)? {
         return Err(refusal());
     }
     Ok(())
+}
+
+/// Whether the file `volume` lies directly in `pool`'s directory, which is what a rescan of the pool would list.
+///
+/// # Errors
+///
+/// Fails when the pool has no directory, or the file's state cannot be read for any reason but its absence.
+fn file_in_pool(pool: &StoragePool, volume: &str) -> Result<bool> {
+    let dir = pool_dir(pool)?.context("the disk pool has no directory to look in")?;
+    file_exists(&dir.join(volume))
 }
 
 /// The refusal for a create that finds snapshot copies or journals of an earlier VM of the same name in the pool. A
@@ -3630,41 +3644,49 @@ fn check_no_leftover_state_in(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> 
     })
 }
 
-/// Refuses a UEFI create while `<vm>.vars` is in the pool, after `check_no_leftover`'s rescan.
+/// Refuses a UEFI create while `<vm>.vars` is in the pool, as `check_no_leftover` finds it.
 fn check_no_leftover_vars(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Result<()> {
-    check_no_leftover(&HvPool { hv, pool }, &volnames::vars_name(vm), || {
-        leftover_vars_error(&hv.config.uri, &hv.config.manage.disk_pool, vm)
-    })
+    let volume = volnames::vars_name(vm);
+    check_no_leftover(
+        &HvPool { hv, pool },
+        &volume,
+        || file_in_pool(pool, &volume),
+        || leftover_vars_error(&hv.config.uri, &hv.config.manage.disk_pool, vm),
+    )
 }
 
-/// Refuses a create with a TPM while `<vm>.tpm` is in the pool, after `check_no_leftover`'s rescan. The state would
+/// Refuses a create with a TPM while `<vm>.tpm` is in the pool, as `check_no_leftover` finds it. The state would
 /// otherwise be another VM's, with its keys.
 fn check_no_leftover_tpm(hv: &Hypervisor, pool: &StoragePool, vm: &str) -> Result<()> {
-    check_no_leftover(&HvPool { hv, pool }, &volnames::tpm_name(vm), || {
-        leftover_tpm_error(&hv.config.uri, &hv.config.manage.disk_pool, vm)
-    })
+    let volume = volnames::tpm_name(vm);
+    check_no_leftover(
+        &HvPool { hv, pool },
+        &volume,
+        || file_in_pool(pool, &volume),
+        || leftover_tpm_error(&hv.config.uri, &hv.config.manage.disk_pool, vm),
+    )
 }
 
-/// Whether the pool lists the volume `<vm>.vars` after a rescan. libvirt's cached listing does not show a file made
-/// outside its own calls, such as the one a `virsh start` creates, so the lookup never runs before the rescan.
+/// Whether the pool lists `volume` after a rescan. libvirt's cached listing does not show a file made outside its own
+/// calls, such as the `<vm>.vars` a `virsh start` creates, so the lookup never runs before the rescan.
 ///
 /// A pool that stays busy with a volume copy refuses the rescan, and a template copy takes minutes. Only then does
 /// `on_disk` answer instead, by looking for the file itself, which is what the rescan would have listed. Without that,
-/// the first start of a UEFI VM during a copy would record nothing, and the next start would find the file listed and
-/// take it for a start of another client, so the VM would never have a firmware record and could not be captured.
+/// a create that checks for a leftover state file or disk would be refused for the whole copy, and the first start of
+/// a UEFI VM during a copy would record nothing, so that VM would never have a firmware record and could not be
+/// captured.
 ///
 /// # Errors
 ///
 /// Fails when the rescan fails for any reason but a busy pool, when the lookup fails, or when `on_disk` does. A caller
-/// that records the firmware then records nothing, because a listing it cannot trust may hide a file made by an
-/// earlier start.
-fn vars_listed(
+/// then refuses the create, or records no firmware, because a listing it cannot trust may hide a file made earlier.
+fn listed_after_rescan(
     pool: &impl PoolListing,
-    vm: &str,
+    volume: &str,
     on_disk: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     match pool.refresh() {
-        Ok(()) => pool.has_volume(&volnames::vars_name(vm)),
+        Ok(()) => pool.has_volume(volume),
         Err(e)
             if e.downcast_ref::<hypervisor::RefreshFailed>()
                 .is_some_and(|failed| failed.busy) =>
@@ -3722,9 +3744,11 @@ pub fn firmware_record_due(hv: &Hypervisor, dom: &Domain, name: &str) -> bool {
         }
         let listed = hv.with_conn(|conn| {
             let pool = disk_pool(conn, &hv.config.manage)?;
-            vars_listed(&HvPool { hv, pool: &pool }, name, || {
-                file_exists(&dir.join(volnames::vars_name(name)))
-            })
+            listed_after_rescan(
+                &HvPool { hv, pool: &pool },
+                &volnames::vars_name(name),
+                || file_exists(&dir.join(volnames::vars_name(name))),
+            )
         })?;
         Ok(records_first_start(
             may_manage,
@@ -6403,10 +6427,10 @@ mod tests {
             busy: false,
         };
         let never = || -> Result<bool> { panic!("the file is looked for only after a busy pool") };
-        assert!(vars_listed(&pool(true, false), "t-x", never).unwrap());
-        assert!(!vars_listed(&pool(false, false), "t-x", never).unwrap());
+        assert!(listed_after_rescan(&pool(true, false), "t-x.vars", never).unwrap());
+        assert!(!listed_after_rescan(&pool(false, false), "t-x.vars", never).unwrap());
         // A rescan that fails gives no answer, so no record follows from a stale listing.
-        assert!(vars_listed(&pool(false, true), "t-x", never).is_err());
+        assert!(listed_after_rescan(&pool(false, true), "t-x.vars", never).is_err());
     }
 
     #[test]
@@ -6419,10 +6443,11 @@ mod tests {
         };
         // The rescan is refused while a template copy runs. The file's absence says this start makes it, so the
         // firmware is recorded; its presence says another client's start made it, so nothing is.
-        assert!(!vars_listed(&busy, "t-x", || Ok(false)).unwrap());
-        assert!(vars_listed(&busy, "t-x", || Ok(true)).unwrap());
+        assert!(!listed_after_rescan(&busy, "t-x.vars", || Ok(false)).unwrap());
+        assert!(listed_after_rescan(&busy, "t-x.vars", || Ok(true)).unwrap());
         // A file that cannot be looked at is no answer.
-        let err = vars_listed(&busy, "t-x", || bail!("permission denied")).unwrap_err();
+        let err =
+            listed_after_rescan(&busy, "t-x.vars", || bail!("permission denied")).unwrap_err();
         assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
     }
 
@@ -6447,11 +6472,32 @@ mod tests {
         anyhow!("leftover refusal")
     }
 
+    fn never_on_disk() -> Result<bool> {
+        panic!("the file is looked for only when a copy keeps the pool busy")
+    }
+
+    #[test]
+    fn a_pool_busy_with_a_copy_answers_the_leftover_check_from_the_file_on_disk() {
+        let mut pool = fake_pool(Err("pool has asynchronous jobs running"), &[]);
+        pool.busy = true;
+        // The create goes on while a template copies, when no file of the name is there.
+        check_no_leftover(&pool, "t-lv.vars", || Ok(false), refusal).unwrap();
+        // A leftover file still refuses it.
+        let err = check_no_leftover(&pool, "t-lv.vars", || Ok(true), refusal).unwrap_err();
+        assert_eq!(err.to_string(), "leftover refusal");
+        // A file that cannot be looked at refuses it too.
+        let err = check_no_leftover(&pool, "t-lv.vars", || bail!("permission denied"), refusal)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+        // The cached listing is never read.
+        assert!(!pool.calls.borrow().contains(&"has_volume"));
+    }
+
     #[test]
     fn a_failed_pool_refresh_fails_the_leftover_check_instead_of_reading_a_stale_listing() {
         // The stale listing has no leftover, and the check must still not pass.
         let pool = fake_pool(Err("pool is busy"), &[]);
-        let err = check_no_leftover(&pool, "t-lv.vars", refusal).unwrap_err();
+        let err = check_no_leftover(&pool, "t-lv.vars", never_on_disk, refusal).unwrap_err();
         assert!(format!("{err:#}").contains("pool is busy"), "{err:#}");
         assert!(!format!("{err:#}").contains("leftover refusal"), "{err:#}");
         // The listing is not read after the refresh failed.
@@ -6461,16 +6507,16 @@ mod tests {
     #[test]
     fn the_leftover_check_refreshes_the_pool_before_it_reads_the_listing() {
         let pool = fake_pool(Ok(()), &[]);
-        check_no_leftover(&pool, "t-lv.vars", refusal).unwrap();
+        check_no_leftover(&pool, "t-lv.vars", never_on_disk, refusal).unwrap();
         assert_eq!(*pool.calls.borrow(), ["refresh", "has_volume"]);
     }
 
     #[test]
     fn the_leftover_check_refuses_a_volume_the_refreshed_pool_lists() {
         let pool = fake_pool(Ok(()), &["t-lv.vars", "t-other.vars"]);
-        let err = check_no_leftover(&pool, "t-lv.vars", refusal).unwrap_err();
+        let err = check_no_leftover(&pool, "t-lv.vars", never_on_disk, refusal).unwrap_err();
         assert_eq!(err.to_string(), "leftover refusal");
-        check_no_leftover(&pool, "t-lv.tpm", refusal).unwrap();
+        check_no_leftover(&pool, "t-lv.tpm", never_on_disk, refusal).unwrap();
     }
 
     #[test]
@@ -6553,7 +6599,7 @@ mod tests {
         // A pool that cannot answer must not pass the check as if the leftover were not there.
         let mut pool = fake_pool(Ok(()), &[]);
         pool.lookup_error = Some("pool is gone");
-        let err = check_no_leftover(&pool, "t-lv.tpm", refusal).unwrap_err();
+        let err = check_no_leftover(&pool, "t-lv.tpm", never_on_disk, refusal).unwrap_err();
         assert!(format!("{err:#}").contains("pool is gone"), "{err:#}");
         assert!(!format!("{err:#}").contains("leftover refusal"), "{err:#}");
     }

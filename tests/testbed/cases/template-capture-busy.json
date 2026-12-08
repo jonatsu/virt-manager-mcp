@@ -66,10 +66,9 @@
       "secure_boot": false
     },
     "expect": {
-      "error": true,
       "contains": [
-        "template 't-caprace'",
-        "try again when it finishes"
+        "created VM 't-cy'",
+        "UEFI without Secure Boot"
       ]
     }
   },
@@ -155,6 +154,15 @@
         "\"result\":\"matched\"",
         "captured VM 't-cr' as template 't-caprace'"
       ]
+    }
+  },
+  {
+    "tool": "delete_vm",
+    "args": {
+      "vm": "t-cy"
+    },
+    "expect": {
+      "contains": "deleted VM 't-cy'"
     }
   },
   {
