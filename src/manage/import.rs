@@ -22,6 +22,7 @@ use crate::config::{Config, Firmware, GuestOs, Manage, SecureBoot, Seed, is_host
 use crate::hypervisor::Hypervisor;
 use crate::image::{self, Format, ImageReservation, Source};
 use crate::record::{self, DiskBus, PoolStore, Record, RecordStore, State};
+use crate::shutdown::{Busy, Shutdown};
 use crate::templates;
 use crate::volnames;
 
@@ -590,6 +591,9 @@ pub struct PreparedImport {
     budget: u64,
     /// The space this import holds against the other copies until it ends.
     _reservation: ImageReservation,
+    /// Registers the import with the shutdown from before its record exists until `run` or `cancel` has ended, so that
+    /// the exit waits for the upload to abort its stream and for the deletion of the volume and the record.
+    _busy: Busy,
 }
 
 impl PreparedImport {
@@ -681,6 +685,7 @@ impl ImportSteps for LibvirtImport<'_> {
                 source: &p.source,
                 budget: p.budget,
                 progress: Some(self.bytes),
+                shutdown: &self.hv.shutdown,
             },
             &self.hv.config,
             self.disk,
@@ -819,6 +824,8 @@ fn template_volumes_of<V>(
 /// Fails on each refusal of `check_request`, `image::open_source` and `plan_import`, and when the record cannot be
 /// written, which deletes it again.
 pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedImport> {
+    // First, so that a server that is exiting refuses the import before anything exists to clean up.
+    let busy = begin_import(&hv.shutdown, &request.name)?;
     let m = &hv.config.manage;
     check_request(m, &request)?;
     let source = open_checked(
@@ -862,11 +869,22 @@ pub fn prepare_import(hv: &Hypervisor, request: NewTemplate) -> Result<PreparedI
         record,
         budget,
         _reservation: reservation,
+        _busy: busy,
     })
+}
+
+/// Registers an import of template `name` with the shutdown, which refuses once the exit has begun.
+///
+/// # Errors
+///
+/// Fails with "the server is shutting down" after the shutdown has started.
+fn begin_import(shutdown: &Shutdown, name: &str) -> Result<Busy> {
+    shutdown.track(format!("import of template '{name}'"))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::StageSteps;
     use super::*;
 
     const MIB: u64 = 1 << 20;
@@ -1377,10 +1395,13 @@ mod tests {
     /// A 4 MiB file of data in every block, opened as a source whose measured data is `data_len`, the way a
     /// compressing filesystem or a file filled after the check reports less than the file holds.
     fn undercounted(format: Format, data_len: u64) -> Source {
+        // A counter keeps the tests that run at once out of each other's directory.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "virtmanager-mcp-import-{}-{:?}",
+            "virtmanager-mcp-import-{}-{:?}-{}",
             std::process::id(),
-            format
+            format,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("image.img");
@@ -1892,6 +1913,163 @@ mod tests {
         fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
             remove_record(self.pool, "t-img", "mine")
         }
+    }
+
+    /// A sink that takes writes, and starts the shutdown at its first one when `trips` is set, as a signal that arrives
+    /// while the image copies.
+    struct Trips<'a> {
+        shutdown: &'a Shutdown,
+        trips: bool,
+        writes: u32,
+    }
+
+    impl image::SparseSink for Trips<'_> {
+        fn data(&mut self, _: &[u8]) -> Result<()> {
+            self.writes += 1;
+            if self.trips {
+                self.shutdown.trigger();
+            }
+            Ok(())
+        }
+
+        fn hole(&mut self, _: u64) -> Result<()> {
+            self.data(&[])
+        }
+    }
+
+    /// The disk volumes of a pool, in memory, and the upload of an image into them through `send_unless_shut_down`.
+    struct CopyingStage<'a> {
+        volumes: &'a std::cell::RefCell<BTreeSet<String>>,
+        source: &'a Source,
+        sink: Trips<'a>,
+    }
+
+    impl StageSteps for CopyingStage<'_> {
+        type Vol = String;
+
+        fn create(&mut self) -> Result<String> {
+            self.volumes.borrow_mut().insert("tpl@t-img.raw".into());
+            Ok("tpl@t-img.raw".into())
+        }
+
+        fn upload(&mut self, _: &String) -> Result<()> {
+            let shutdown = self.sink.shutdown;
+            image::send_unless_shut_down(&mut self.sink, self.source, u64::MAX, shutdown)
+        }
+
+        fn verify(&mut self, _: &String) -> Result<()> {
+            Ok(())
+        }
+
+        fn delete(&mut self, vol: &String) -> std::result::Result<(), String> {
+            self.volumes.borrow_mut().remove(vol);
+            Ok(())
+        }
+    }
+
+    /// An import whose stage copies an image into `volumes` and whose record lives in `pool`.
+    struct CopyingImport<'a> {
+        pool: &'a Pool,
+        stage: CopyingStage<'a>,
+    }
+
+    impl ImportSteps for CopyingImport<'_> {
+        fn stage(&mut self) -> Result<()> {
+            stage_volume(&mut self.stage, &config(), "tpl@t-img.raw").map(drop)
+        }
+
+        fn publish(&mut self) -> std::result::Result<(), RecordLeft> {
+            publish_record(self.pool, "t-img", "mine", &ready_record("mine"))
+        }
+
+        fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
+            remove_record(self.pool, "t-img", "mine")
+        }
+    }
+
+    #[test]
+    fn an_import_cancelled_while_it_copies_stops_at_its_next_write_and_deletes_its_volume_and_record()
+     {
+        let source = undercounted(Format::Raw, 4 * MIB);
+        for cancelled in [false, true] {
+            let pool = Pool::holding("mine", State::Building);
+            let volumes = std::cell::RefCell::new(BTreeSet::new());
+            let shutdown = Shutdown::default();
+            let mut steps = CopyingImport {
+                pool: &pool,
+                stage: CopyingStage {
+                    volumes: &volumes,
+                    source: &source,
+                    sink: Trips {
+                        shutdown: &shutdown,
+                        trips: cancelled,
+                        writes: 0,
+                    },
+                },
+            };
+            let result = run_steps(&mut steps, &config(), "t-img", "tpl@t-img.raw");
+            if cancelled {
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains("the server is shutting down"), "{err}");
+                assert_eq!(
+                    steps.stage.sink.writes, 1,
+                    "the copy stops at the next write"
+                );
+                assert!(volumes.borrow().is_empty(), "the volume is deleted");
+                assert!(pool.stored().is_none(), "the record is deleted");
+            } else {
+                result.unwrap();
+                assert!(steps.stage.sink.writes > 1);
+                assert_eq!(
+                    volumes.borrow().len(),
+                    1,
+                    "an import nobody cancelled keeps its volume"
+                );
+                let ready = record::decode(&pool.stored().unwrap()).unwrap();
+                assert_eq!(ready.state, State::Ready);
+            }
+        }
+    }
+
+    #[test]
+    fn an_import_prepared_after_the_shutdown_began_is_refused_and_an_earlier_one_is_waited_for() {
+        let shutdown = Shutdown::default();
+        let busy = begin_import(&shutdown, "t-img").unwrap();
+        assert_eq!(
+            shutdown.wait_idle(std::time::Duration::ZERO),
+            ["import of template 't-img'"]
+        );
+
+        shutdown.trigger();
+        let err = begin_import(&shutdown, "t-other").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the server is shutting down"),
+            "{err:#}"
+        );
+        // The refused import registered nothing, and the earlier one is still the only one the exit waits for.
+        assert_eq!(
+            shutdown.wait_idle(std::time::Duration::ZERO),
+            ["import of template 't-img'"]
+        );
+        drop(busy);
+        assert!(shutdown.wait_idle(std::time::Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn prepare_import_registers_with_the_shutdown_before_it_writes_the_record() {
+        let code = include_str!("import.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .map_or("", |(code, _)| code);
+        let body = code
+            .split_once("pub fn prepare_import(")
+            .expect("prepare_import is defined")
+            .1;
+        let registers = body.find("begin_import(").expect("it registers the import");
+        let writes = body.find("record::write(").expect("it writes the record");
+        assert!(
+            registers < writes,
+            "a refusal after the record exists would leave a building record"
+        );
     }
 
     #[test]

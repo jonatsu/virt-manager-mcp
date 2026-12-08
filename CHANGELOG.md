@@ -40,6 +40,16 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ### Fixed
 
+- A server that exits during an image import or a `disk_image` upload no longer freezes libvirtd. libvirt before 12.8.0
+  deadlocks its main loop when a connection closes with a volume upload stream open, and libvirtd then stops answering
+  every client until it restarts. When the MCP client closes stdin, when the HTTP server ends, and on SIGTERM, SIGINT or
+  SIGHUP (unless it started with SIGHUP ignored, as under `nohup`), the server now cancels every copy that holds a
+  libvirt stream. Each copy aborts its stream and deletes the volume it made, and an import deletes its record too. The
+  server also aborts open console streams, waits up to 10 seconds in all, logs any work it leaves, and exits; a second
+  signal skips the wait. A capture or a copy through the guest agent holds no libvirt stream, so the server does not
+  wait for it. A crash or `kill -9` during an import can still trigger the bug on an older libvirt. The HTTP transport
+  now stops at SIGINT, SIGTERM or SIGHUP without finishing the requests that still run.
+  [VM management](docs/reference/vm-management.md#a-server-that-exits-during-a-copy) has the details.
 - `template_create` of a VM made recently from a compressed image, such as a fresh VM from the test bed's
   `debian13-uefi` template, is no longer abandoned. The boot disk's copy is deleted only when it passes the disk's
   largest standalone size or the room left under `manage.max_template_gib`, and the error names which. The estimate that

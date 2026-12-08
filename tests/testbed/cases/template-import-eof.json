@@ -1,0 +1,17 @@
+[
+  {
+    "tool": "template_create",
+    "args": {
+      "name": "t-tishut",
+      "image": "${share}/random3g.img",
+      "os": "linux",
+      "firmware": "bios"
+    },
+    "expect": {
+      "contains": [
+        "\"state\":\"running\"",
+        "\"transfer\":\""
+      ]
+    }
+  }
+]

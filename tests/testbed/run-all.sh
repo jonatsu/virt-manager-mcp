@@ -57,7 +57,7 @@ declare -A MEMBERS=(
   ["display-password"]="display-password display-clipboard display-spicevmc display-saved display-vnc-managed display-vnc-unmanaged"
   ["agent-templates-gating"]="agent-templates-gating agent-templates-gating-config"
   ["image-disk"]="image-disk-refusals image-disk-cap image-disk image-disk-sparse image-disk-after"
-  ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms"
+  ["template-import"]="template-import-refusals template-import-caps template-import template-import-vms template-import-eof"
   ["template-capture"]="template-capture-prepare template-capture-refusals template-capture template-capture-count template-capture-after template-captured template-captured-delete template-capture-delete"
   ["template-capture-races"]="template-capture-magic template-capture-magic-header template-capture-races-prepare template-capture-race template-capture-kill template-capture-kill-held template-capture-kill-after template-capture-live template-capture-races-after"
   ["win-rdp"]="win-rdp win-rdp-after"
@@ -1919,7 +1919,9 @@ delete_test_templates() { # case config name...
 # max_template_gib at 1. The main case runs with max_wait_secs and max_transfers at 1, so that the import of random3g.img
 # replies with a transfer, which a lone transfer_done waits for and a second import finds no slot beside. The VM case
 # imports debian13.img within one call and makes a BIOS and a UEFI VM from it. The unit deletes the templates with
-# template_delete afterwards, and the pool lists what it listed before.
+# template_delete afterwards, and the pool lists what it listed before. The last case ends the client's input during an
+# import (check_import_eof). Waits for a copy to end repeat the call (the case files' "retry"), so no case depends on how
+# fast the host copies.
 unit_template_import() {
   local base=${WORK}/config-template-import.toml caps=${WORK}/config-template-import-caps.toml
   local slow=${WORK}/config-template-import-slow.toml avail before after
@@ -1954,7 +1956,30 @@ unit_template_import() {
   after=$(pool_volumes)
   [[ ${before} == "${after}" ]] \
     || record template-import-vms failed "the pool lists other volumes than before the cases: $(diff <(echo "${before}") <(echo "${after}") | tr '\n' ' ')"
+  check_import_eof "${slow}"
   rm -f -- "${WORK:?}/vars.json"
+}
+
+# template-import-eof starts the import of random3g.img as t-tishut and ends the client's input while it copies, as an MCP
+# client that exits does, so the server exits during the import. The server must abort the upload stream, delete the
+# volume and the record the import made, and exit. libvirt before 12.8.0 hangs on a connection that closes with an
+# upload stream open, and stays hung until libvirtd restarts, so the check asks libvirtd within 10 seconds whether it
+# answers, and runs no other libvirt call when it does not. Then no tpl@t-tishut volume may remain, and the server's log
+# must say that every copy ended. $1 is the config with max_wait_secs 1, so that the import replies with a transfer.
+check_import_eof() { # slow
+  local label=template-import-eof
+  run_case "${label}" "$1"
+  if ! timeout 10 virsh -q -c "${URI}" version > /dev/null 2>&1; then
+    record "${label}" failed "virsh version got no answer within 10 s after the server exited during an import; libvirtd may be hung on an open upload stream, and needs a restart"
+    return
+  fi
+  timeout 60 virsh -q -c "${URI}" pool-refresh "${POOL}" > /dev/null 2>&1 \
+    || record "${label}" failed "could not refresh the pool"
+  [[ -z $(vols_named '^tpl@t-tishut') ]] \
+    || record "${label}" failed "the import left volumes: $(vols_named '^tpl@t-tishut' | tr '\n' ' ')"
+  grep -q 'every copy has ended' "${WORK}/logs/${label}.err" \
+    || record "${label}" failed "the server's log does not say that every copy ended, see ${WORK}/logs/${label}.err"
+  delete_test_templates "${label}" "$1" t-tishut
 }
 
 # template-delete runs template_delete under config-agent-templates.toml with host_share_dirs set to ${SHARE}, a config

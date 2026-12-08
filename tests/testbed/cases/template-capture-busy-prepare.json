@@ -18,12 +18,6 @@
     }
   },
   {
-    "tool": "__sleep__",
-    "args": {
-      "secs": 45
-    }
-  },
-  {
     "tool": "wait_for",
     "args": {
       "conditions": [
@@ -33,6 +27,10 @@
         }
       ],
       "timeout_secs": 1
+    },
+    "retry": {
+      "times": 300,
+      "until": "\"result\":\"matched\""
     },
     "expect": {
       "contains": [

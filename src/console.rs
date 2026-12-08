@@ -533,6 +533,8 @@ pub struct Consoles {
     opening: Mutex<()>,
     /// The last generation handed out.
     generation: AtomicU64,
+    /// Set by `close_all`, under `opening`: no console opens after it.
+    closed_for_exit: AtomicBool,
 }
 
 impl Default for Consoles {
@@ -544,6 +546,7 @@ impl Default for Consoles {
             entries: Mutex::default(),
             opening: Mutex::default(),
             generation: AtomicU64::new(first_generation(now)),
+            closed_for_exit: AtomicBool::new(false),
         }
     }
 }
@@ -556,6 +559,11 @@ impl Consoles {
     /// the earlier run readable as the previous one.
     pub fn open(&self, opener: &dyn ConsoleOpener, req: OpenRequest) -> Result<OpenResult> {
         let _opening = self.opening.lock().unwrap();
+        if self.closed_for_exit.load(Ordering::SeqCst) {
+            return Ok(OpenResult::Failed(
+                "the server is shutting down".to_string(),
+            ));
+        }
         let (vm, uuid) = (req.vm, req.vm.uuid);
         if !req.replace
             && let Some(s) = self
@@ -798,6 +806,21 @@ impl Consoles {
         let previous = old.retire(why);
         self.set_previous(uuid, previous);
         true
+    }
+
+    /// Stops every reader and aborts every console stream, because the server is exiting: libvirt before 12.8.0 hangs
+    /// when a connection closes with a stream open (`crate::shutdown`). Later opens fail. Returns how many sessions it
+    /// ended. Slow, because each reader is joined.
+    pub fn close_all(&self) -> usize {
+        let _opening = self.opening.lock().unwrap();
+        self.closed_for_exit.store(true, Ordering::SeqCst);
+        let entries = std::mem::take(&mut *self.entries.lock().unwrap());
+        // Each session's drop joins its reader and aborts its stream, outside the entries lock.
+        entries
+            .into_values()
+            .filter_map(|entry| entry.current)
+            .map(drop)
+            .count()
     }
 
     /// Drops everything kept for a VM that no longer exists: its session, its previous run and their output.
@@ -1503,6 +1526,128 @@ mod tests {
         assert!(c.close(UUID, CLOSED_BY_CONSOLE_CLOSE));
         let reason = read_all(&c, Run::Previous).unwrap().closed.unwrap();
         assert!(reason.starts_with("console stream ended"), "{reason}");
+    }
+
+    #[test]
+    fn closing_every_console_at_exit_aborts_each_stream_and_refuses_later_opens() {
+        let (c, o) = (Consoles::default(), FakeOpener::default());
+        open(&c, &o, 10);
+        assert!(!o.stream(0).aborted());
+
+        assert_eq!(c.close_all(), 1);
+        assert!(o.stream(0).aborted(), "the stream is aborted before exit");
+        assert!(!c.is_open(UUID));
+
+        let OpenResult::Failed(why) = open(&c, &o, 10) else {
+            panic!("a console opened after the exit began");
+        };
+        assert!(why.contains("the server is shutting down"), "{why}");
+        assert_eq!(
+            o.calls.lock().unwrap().len(),
+            1,
+            "libvirt was not asked again"
+        );
+        assert_eq!(c.close_all(), 0);
+    }
+
+    /// Where a `HangingStream` blocks, until its sender drops.
+    #[derive(Clone, Copy)]
+    enum HangsIn {
+        /// The reader's `recv`, so that closing the session cannot join the reader.
+        Recv,
+        /// `abort`, which a libvirt call that does not return would block.
+        Abort,
+    }
+
+    struct HangingStream {
+        hangs_in: HangsIn,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+        /// Told when a call is about to block, so that a test closes the session only once the reader is stuck.
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl HangingStream {
+        fn wait(&self, place: HangsIn) {
+            if matches!(
+                (self.hangs_in, place),
+                (HangsIn::Recv, HangsIn::Recv) | (HangsIn::Abort, HangsIn::Abort)
+            ) {
+                let _ = self.entered.lock().unwrap().send(());
+                let _ = self.gate.lock().unwrap().recv();
+            }
+        }
+    }
+
+    impl ConsoleStream for HangingStream {
+        fn recv(&self, _: &mut [u8]) -> Recv {
+            self.wait(HangsIn::Recv);
+            std::thread::sleep(Duration::from_millis(5));
+            Recv::Again
+        }
+
+        fn send(&self, data: &[u8]) -> Sent {
+            Sent::Bytes(data.len())
+        }
+
+        fn abort(&self) {
+            self.wait(HangsIn::Abort);
+        }
+    }
+
+    struct HangingOpener(Mutex<Option<HangingStream>>);
+
+    impl ConsoleOpener for HangingOpener {
+        fn open(&self, _: Option<&str>, _: bool) -> Result<Box<dyn ConsoleStream>, OpenError> {
+            Ok(Box::new(self.0.lock().unwrap().take().expect("one open")))
+        }
+    }
+
+    #[test]
+    fn the_exit_returns_within_its_bound_and_names_a_console_whose_close_does_not_return() {
+        for hangs_in in [HangsIn::Recv, HangsIn::Abort] {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let (entered, blocked) = std::sync::mpsc::channel::<()>();
+            let opener = HangingOpener(Mutex::new(Some(HangingStream {
+                hangs_in,
+                gate: Mutex::new(gate),
+                entered: Mutex::new(entered),
+            })));
+            let consoles = Arc::new(Consoles::default());
+            consoles
+                .open(
+                    &opener,
+                    OpenRequest {
+                        vm: vm(),
+                        domain_id: Some(10),
+                        device: None,
+                        force: false,
+                        replace: false,
+                        buffer_bytes: 1024,
+                        log: None,
+                    },
+                )
+                .unwrap();
+            if matches!(hangs_in, HangsIn::Recv) {
+                // The reader must be inside `recv` before the close starts, or it would see its stop flag and leave.
+                blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+
+            let shutdown = crate::shutdown::Shutdown::default();
+            let closing = consoles.clone();
+            let bound = Duration::from_millis(300);
+            let started = Instant::now();
+            let left = shutdown.end(bound, "console streams", move || {
+                closing.close_all();
+            });
+            let waited = started.elapsed();
+            assert_eq!(left, ["console streams"], "hangs in {}", hangs_in as u8);
+            assert!(waited >= bound, "{waited:?}");
+            assert!(waited < Duration::from_secs(30), "{waited:?}");
+
+            // Once the call returns, the close finishes and nothing is left.
+            drop(release);
+            assert!(shutdown.wait_idle(Duration::from_secs(30)).is_empty());
+        }
     }
 
     #[test]

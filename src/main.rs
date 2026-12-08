@@ -24,6 +24,7 @@ mod push;
 mod record;
 mod seed;
 mod server;
+mod shutdown;
 mod start;
 mod stats;
 mod sweep;
@@ -47,6 +48,7 @@ use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::config::Config;
 use crate::console::Consoles;
@@ -104,12 +106,20 @@ enum Command {
 fn main() -> Result<()> {
     // SAFETY: the tokio runtime, and with it every other thread, starts below.
     unsafe { display::limit_ocr_threads() };
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("starting the tokio runtime")?
-        .block_on(run())
+        .context("starting the tokio runtime")?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime would wait for ever for a blocking task that a stuck libvirt call holds; `run` has already
+    // given the copies their time to end.
+    runtime.shutdown_timeout(RUNTIME_EXIT_WAIT);
+    result
 }
+
+/// How long the runtime waits at exit for the blocking tasks that are still running, after `run` has waited for the
+/// copies. Short, because a task that outlived `shutdown::COPY_WAIT` is stuck.
+const RUNTIME_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn run() -> Result<()> {
     // stdout carries the MCP protocol in stdio mode, so log to stderr.
@@ -205,16 +215,141 @@ async fn run() -> Result<()> {
     }
     sweep::spawn(state.clone())?;
 
-    match cli.transport {
-        Transport::Stdio => {
-            let service = VirtServer::new(state)
-                .serve(rmcp::transport::stdio())
-                .await?;
-            service.waiting().await?;
+    // Before the first client can start a copy, so that no signal takes its default action and ends the process with
+    // a stream open.
+    let mut signals =
+        Signals::register().context("registering the SIGINT, SIGTERM and SIGHUP handlers")?;
+    let served = match cli.transport {
+        Transport::Stdio => serve_stdio(state.clone(), &mut signals).await,
+        Transport::Http => serve_http(state.clone(), &config, &mut signals).await,
+    };
+    shut_down(&state, &mut signals).await;
+    served
+}
+
+/// SIGINT, SIGTERM and SIGHUP, which end a server whatever its transport. Registering them replaces their default
+/// action, so the server must stop on its own when one arrives. A process started with SIGHUP ignored, as `nohup` does,
+/// keeps ignoring it, so a detached server survives its terminal closing.
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+    /// `None` when SIGHUP was ignored at start.
+    hangup: Option<Signal>,
+}
+
+impl Signals {
+    /// Registers the handlers. Call it before anything else registers a signal handler, because it reads which signals
+    /// the process started with ignored.
+    fn register() -> std::io::Result<Self> {
+        let ignored = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| signal_ignored(&status, SIGHUP));
+        Self::register_with(ignored.unwrap_or(false))
+    }
+
+    fn register_with(hangup_ignored: bool) -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: if hangup_ignored {
+                None
+            } else {
+                Some(signal(SignalKind::hangup())?)
+            },
+        })
+    }
+
+    /// Returns once one of the signals has arrived since the last return. It can be called again, to wait for another.
+    async fn arrived(&mut self) {
+        let name = tokio::select! {
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => "SIGTERM",
+            () = recv_if_registered(&mut self.hangup) => "SIGHUP",
+        };
+        tracing::info!("{name} received");
+    }
+}
+
+/// Waits for `signal`, or for ever when there is none.
+async fn recv_if_registered(signal: &mut Option<Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
         }
-        Transport::Http => serve_http(state, &config).await?,
+        None => std::future::pending().await,
+    }
+}
+
+/// The number of SIGHUP on Linux.
+const SIGHUP: u32 = 1;
+
+/// Whether signal number `number` is in the `SigIgn` mask of a `/proc/<pid>/status` text, which holds one bit per
+/// signal, signal 1 being the lowest. `None` when the text has no readable `SigIgn` line.
+fn signal_ignored(status: &str, number: u32) -> Option<bool> {
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))?;
+    let mask = u64::from_str_radix(mask.trim(), 16).ok()?;
+    let bit = number.checked_sub(1)?;
+    Some(mask.checked_shr(bit)? & 1 == 1)
+}
+
+/// Serves one MCP client on stdin and stdout until it closes stdin or a signal arrives.
+async fn serve_stdio(state: Arc<State>, signals: &mut Signals) -> Result<()> {
+    let service = VirtServer::new(state)
+        .serve(rmcp::transport::stdio())
+        .await?;
+    tokio::select! {
+        quit = service.waiting() => {
+            quit?;
+        }
+        () = signals.arrived() => {}
     }
     Ok(())
+}
+
+/// Ends the server's work before the process exits: cancels every copy that holds a libvirt stream, aborts the console
+/// streams, and waits for both, all within `shutdown::COPY_WAIT`. Work still running then is left, and named in the
+/// log. A second signal during the wait skips it. See `crate::shutdown` for why a stream must not be open when the
+/// connection closes.
+async fn shut_down(state: &Arc<State>, signals: &mut Signals) {
+    // Set here, so that the copies are cancelled even when a second signal ends the wait at once.
+    state.hv.shutdown.trigger();
+    let state = state.clone();
+    let ending = tokio::task::spawn_blocking(move || {
+        let consoles = state.clone();
+        state
+            .hv
+            .shutdown
+            .end(shutdown::COPY_WAIT, "console streams", move || {
+                let ended = consoles.consoles.close_all();
+                tracing::info!("aborted {ended} console streams");
+            })
+    });
+    let left = tokio::select! {
+        ended = ending => match ended {
+            Ok(left) => left,
+            Err(e) => {
+                tracing::error!("shutting down failed: {e}");
+                return;
+            }
+        },
+        () = signals.arrived() => {
+            tracing::warn!("a signal arrived during the wait, so the server exits without waiting any longer");
+            return;
+        }
+    };
+    if left.is_empty() {
+        tracing::info!("every copy has ended");
+    } else {
+        tracing::warn!(
+            "left {} unfinished after {} s: {}; libvirt before 12.8.0 may hang when this process exits with a stream \
+             open",
+            left.len(),
+            shutdown::COPY_WAIT.as_secs(),
+            left.join(", ")
+        );
+    }
 }
 
 /// What an empty `allowed_vms` means for access.
@@ -259,7 +394,9 @@ fn ocr_download(config: &mut Config) -> Option<Arc<ocrfetch::Download>> {
     }
 }
 
-async fn serve_http(state: Arc<State>, config: &Config) -> Result<()> {
+/// Serves MCP clients over HTTP until a signal arrives. It does not wait for open connections to drain, because an
+/// event stream stays open as long as its client wants, and the copies must be cancelled before then.
+async fn serve_http(state: Arc<State>, config: &Config, signals: &mut Signals) -> Result<()> {
     let token = match config.http.token.as_deref() {
         Some(t) if !t.is_empty() => Arc::new(format!("Bearer {t}")),
         _ => bail!("HTTP mode requires http.token in the config file or VIRTMANAGER_MCP_TOKEN"),
@@ -278,11 +415,10 @@ async fn serve_http(state: Arc<State>, config: &Config) -> Result<()> {
         .await
         .with_context(|| format!("cannot bind {}", config.http.bind))?;
     tracing::info!("listening on http://{}/mcp", listener.local_addr()?);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    tokio::select! {
+        served = axum::serve(listener, app) => served?,
+        () = signals.arrived() => {}
+    }
     Ok(())
 }
 
@@ -314,6 +450,54 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn each_of_sigint_sigterm_and_sighup_ends_the_wait_and_the_next_wait_hears_the_next_signal()
+     {
+        use rustix::process::{Signal as Sent, getpid, kill_process};
+        use std::time::Duration;
+
+        // One test raises signals in this process, so that no other test's handler hears them.
+        let mut signals = Signals::register_with(false).unwrap();
+        for sent in [Sent::INT, Sent::TERM, Sent::HUP] {
+            kill_process(getpid(), sent).unwrap();
+            tokio::time::timeout(Duration::from_secs(30), signals.arrived())
+                .await
+                .unwrap_or_else(|_| panic!("signal {sent:?} did not end the wait"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sighup_ignored_at_start_gets_no_handler_and_any_other_start_gets_one() {
+        assert!(Signals::register_with(true).unwrap().hangup.is_none());
+        assert!(Signals::register_with(false).unwrap().hangup.is_some());
+    }
+
+    #[test]
+    fn the_ignored_mask_of_proc_status_tells_whether_a_signal_started_ignored() {
+        // The mask is in hexadecimal, and bit 0 is signal 1, SIGHUP.
+        let status = |mask: &str| {
+            format!(
+                "Name:\tvirtmanager-mcp\nSigBlk:\t0000000000000000\nSigIgn:\t{mask}\nSigCgt:\t1\n"
+            )
+        };
+        assert_eq!(
+            signal_ignored(&status("0000000000000001"), SIGHUP),
+            Some(true)
+        );
+        assert_eq!(
+            signal_ignored(&status("0000000000000000"), SIGHUP),
+            Some(false)
+        );
+        // SIGPIPE (13) ignored, as the Rust runtime does, is not SIGHUP.
+        assert_eq!(
+            signal_ignored(&status("0000000000001000"), SIGHUP),
+            Some(false)
+        );
+        assert_eq!(signal_ignored(&status("0000000000001000"), 13), Some(true));
+        assert_eq!(signal_ignored("Name:\tx\n", SIGHUP), None);
+        assert_eq!(signal_ignored(&status("not hex"), SIGHUP), None);
+    }
 
     #[test]
     fn an_empty_allowed_vms_names_the_server_s_own_vms_only_while_management_is_on() {

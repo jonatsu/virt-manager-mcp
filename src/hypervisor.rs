@@ -13,6 +13,7 @@ use virt::sys;
 
 use crate::config::Config;
 use crate::manage;
+use crate::shutdown::{self, Shutdown};
 
 /// Starts libvirt's default event loop on a background thread. Must run before
 /// the connection is opened: the remote driver only delivers stream data
@@ -44,6 +45,9 @@ pub struct Hypervisor {
     alive_at: AtomicU64,
     /// The image copies in flight, which share the disk pool's free space and `manage.max_vms`.
     pub image_reservations: crate::image::Reservations,
+    /// Tells every copy that holds a libvirt stream to abort it, because the server is exiting. It is the flag of the
+    /// whole process (`shutdown::process`), which the code with no `Hypervisor` at hand also uses.
+    pub shutdown: Shutdown,
 }
 
 impl Hypervisor {
@@ -55,6 +59,7 @@ impl Hypervisor {
             on_reconnect: OnceLock::new(),
             alive_at: AtomicU64::new(manage::now_epoch()),
             image_reservations: crate::image::Reservations::default(),
+            shutdown: shutdown::process().clone(),
         })
     }
 

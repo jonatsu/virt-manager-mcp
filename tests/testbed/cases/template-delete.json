@@ -183,12 +183,6 @@
     }
   },
   {
-    "tool": "__sleep__",
-    "args": {
-      "secs": 8
-    }
-  },
-  {
     "tool": "wait_for",
     "args": {
       "conditions": [
@@ -197,7 +191,11 @@
           "transfer": "${transfer}"
         }
       ],
-      "timeout_secs": 30
+      "timeout_secs": 1
+    },
+    "retry": {
+      "times": 180,
+      "until": "\"result\":\"matched\""
     },
     "expect": {
       "contains": [

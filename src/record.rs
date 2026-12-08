@@ -262,6 +262,8 @@ impl RecordStore for PoolStore<'_> {
             bail!("the record is {capacity} bytes, not {RECORD_LEN}");
         }
         // `Stream` panics on drop when freeing an unfinished stream fails, so every error path aborts it.
+        // The exit waits for the stream to end, and never refuses it: a cancelled import reads its record to delete it.
+        let _busy = crate::shutdown::process().hold("read of a record");
         let stream = Stream::new(self.conn, 0).map_err(|e| anyhow!("{}", e.message()))?;
         if let Err(e) = vol.download(&stream, 0, RECORD_LEN as u64, 0) {
             let _ = stream.abort();

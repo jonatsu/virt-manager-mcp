@@ -15,6 +15,10 @@ appear in the reply, and none in "absent"; and the Python regex "matches", with 
 With --check, every tool call is checked, with or without "expect", so a call that should be refused says
 "error": true. A failed check prints a line starting "CHECK FAILED", and the run exits 1 after the last call.
 On "__list__", "contains", "absent" and "matches" apply to the printed list.
+
+A call may carry "retry": {"times": N, "until": "text"}, which sends the call again, up to N times in all, while the
+reply does not hold the text. Only the last reply is printed and checked, so a wait_for on a slow copy can say "until
+the copy has finished, for as long as the host takes" and still check its result.
 """
 
 import base64
@@ -81,6 +85,18 @@ def show(result: dict) -> str:
     return "\n".join(parts) + flag
 
 
+def call_tool(proc: subprocess.Popen, request_id: int, call: dict) -> dict:
+    """Sends `call` as a tools/call request and returns the reply that answers it."""
+    send(proc, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": call["tool"], "arguments": call.get("args", {})}})
+    return receive(proc, request_id)
+
+
+def render(reply: dict) -> str:
+    """The text a reply prints as, which `expect` and `retry` read."""
+    return show(reply["result"]) if "result" in reply else f"RPC error: {reply.get('error')}"
+
+
 def texts(value) -> list:
     return [value] if isinstance(value, str) else list(value)
 
@@ -139,10 +155,14 @@ def main() -> int:
             print("\n".join(lines))
             verify(n, call, "\n".join(lines), None)
             continue
-        send(proc, {"jsonrpc": "2.0", "id": n, "method": "tools/call",
-                    "params": {"name": call["tool"], "arguments": call.get("args", {})}})
-        reply = receive(proc, n)
-        body = show(reply["result"]) if "result" in reply else f"RPC error: {reply.get('error')}"
+        reply = call_tool(proc, n, call)
+        retry = call.get("retry")
+        # A repeated request needs an ID of its own, which no call's number reaches.
+        for attempt in range(2, retry["times"] + 1 if retry else 0):
+            if retry["until"] in render(reply):
+                break
+            reply = call_tool(proc, n * 1000 + attempt, call)
+        body = render(reply)
         print(f"### {call['tool']} {json.dumps(call.get('args', {}))}\n{body}\n")
         if "result" in reply:
             verify(n, call, body, bool(reply["result"].get("isError")))

@@ -1836,7 +1836,7 @@ impl VirtServer {
                     p.vm.as_deref(),
                     transfer,
                     timeout,
-                    &|| ct.is_cancelled(),
+                    &|| ct.is_cancelled() || s.hv.shutdown.is_triggered(),
                     &notify,
                 )?;
                 return Ok(vec![ContentBlock::text(result.to_string())]);
@@ -1863,7 +1863,8 @@ impl VirtServer {
                 consoles: &s.consoles,
                 uuid: &uuid,
                 vm,
-                cancelled: Box::new(|| ct.is_cancelled()),
+                // The exit also ends a wait, so its screenshot polling does not use up the bounded wait.
+                cancelled: Box::new(|| ct.is_cancelled() || s.hv.shutdown.is_triggered()),
                 progress: Box::new(notify),
                 recogniser,
                 events: &s.events,

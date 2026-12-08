@@ -33,6 +33,7 @@ use crate::hypervisor::{self, Hypervisor};
 use crate::image::{self, ForcedFormat, Format, Source};
 use crate::record;
 use crate::seed;
+use crate::shutdown::Shutdown;
 use crate::templates::{self, DiskFormat};
 use crate::tpm::{self, SwtpmIds};
 use crate::volnames;
@@ -1207,6 +1208,8 @@ struct LibvirtStage<'a> {
     budget: u64,
     /// Counts the image bytes sent, for a transfer's progress.
     progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// Stops the upload and aborts its stream when the server exits.
+    shutdown: &'a Shutdown,
 }
 
 impl StageSteps for LibvirtStage<'_> {
@@ -1223,7 +1226,14 @@ impl StageSteps for LibvirtStage<'_> {
     }
 
     fn upload(&mut self, vol: &StorageVol) -> Result<()> {
-        image::upload_sparse(self.conn, vol, self.source, self.budget, self.progress)
+        image::upload_sparse(
+            self.conn,
+            vol,
+            self.source,
+            self.budget,
+            self.progress,
+            self.shutdown,
+        )
     }
 
     fn verify(&mut self, vol: &StorageVol) -> Result<()> {
@@ -1245,6 +1255,10 @@ fn stage_image(
     source: &Source,
     budget: u64,
 ) -> Result<StorageVol> {
+    // The exit waits for this upload to abort its stream and delete its volume.
+    let _busy = hv
+        .shutdown
+        .track(format!("disk_image upload for VM '{vm}'"))?;
     let m = &hv.config.manage;
     let pool = disk_pool(conn, m)?;
     check_no_leftover(&HvPool { hv, pool: &pool }, name, || {
@@ -1258,6 +1272,7 @@ fn stage_image(
             source,
             budget,
             progress: None,
+            shutdown: &hv.shutdown,
         },
         &hv.config,
         name,
@@ -3908,6 +3923,8 @@ pub(crate) fn create_raw_volume(
 /// Writes `data` to the start of `vol`. Every error path aborts the stream: the `virt` crate's `Stream` panics on
 /// drop when freeing an unfinished stream fails.
 pub(crate) fn upload(conn: &Connect, vol: &StorageVol, data: &[u8]) -> Result<()> {
+    // The exit waits for the stream to end, and never refuses it: a cancelled import writes and deletes records here.
+    let _busy = crate::shutdown::process().hold("write to a volume");
     let stream = Stream::new(conn, 0).map_err(|e| anyhow!("{}", e.message()))?;
     if let Err(e) = vol.upload(&stream, 0, data.len() as u64, 0) {
         let _ = stream.abort();

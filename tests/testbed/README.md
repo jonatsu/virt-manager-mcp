@@ -52,6 +52,10 @@ A call may also carry `"save": {"name": "field"}`, which keeps that field of the
 argument holding `${name}` gets the value. Saved values persist in `vars.json` in the current directory, so a later
 case file run from there can use them.
 
+A call may carry `"retry": {"times": N, "until": "text"}`, which sends it again, up to N times in all, until the reply
+holds the text. The case files use it to wait for a copy to end, a `wait_for` of one second at a time, so that a slow
+host does not fail a case. `mcp_call.py` prints and checks only the last reply.
+
 ## Check a run
 
 With `--check` before the case file, `mcp_call.py` checks each reply against the call's `expect` and exits 1 when a

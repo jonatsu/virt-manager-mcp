@@ -18,6 +18,7 @@ use virt::stream::Stream;
 
 use crate::config::Config;
 use crate::hypervisor::resolve_existing;
+use crate::shutdown::Shutdown;
 use crate::templates::DiskFormat;
 
 /// The bytes `read_head` returns at most; a qcow2 header and its extensions fit the first cluster, 64 KiB by default.
@@ -283,6 +284,8 @@ pub fn read_head(file: &File, file_len: u64) -> Result<Vec<u8>> {
 ///
 /// Fails when libvirt refuses the download or the stream fails.
 pub fn download_head(conn: &Connect, vol: &StorageVol, len: u64) -> Result<Vec<u8>> {
+    // The exit waits for the stream to end, and never refuses it: a cancelled copy checks and deletes through here.
+    let _busy = crate::shutdown::process().hold("download of a volume's start");
     let stream = Stream::new(conn, 0).map_err(|e| anyhow!("{}", e.message()))?;
     if let Err(e) = vol.download(&stream, 0, len, 0) {
         let _ = stream.abort();
@@ -531,19 +534,23 @@ impl<S: SparseSink> Feeder<'_, S> {
 /// first byte past that. With `progress`, the bytes the stream took, holes included, are added to it as they go.
 ///
 /// Every error path aborts the stream, because `virt`'s `Stream` panics on drop when freeing an unfinished stream
-/// fails.
+/// fails, and because libvirt before 12.8.0 hangs when a connection closes with a stream open (`crate::shutdown`).
+/// Once `shutdown` triggers, the next write fails and the upload takes that path.
 ///
 /// # Errors
 ///
-/// Fails when libvirt refuses the upload, when the file changed while it was read, when its data passes `budget` or
-/// when the stream breaks. The volume is then in an undefined state, and the caller deletes it.
+/// Fails when libvirt refuses the upload, when the file changed while it was read, when its data passes `budget`,
+/// when the shutdown has started or when the stream breaks. The volume is then in an undefined state, and the caller
+/// deletes it.
 pub fn upload_sparse(
     conn: &Connect,
     vol: &StorageVol,
     source: &Source,
     budget: u64,
     progress: Option<&std::sync::atomic::AtomicU64>,
+    shutdown: &Shutdown,
 ) -> Result<()> {
+    shutdown.check()?;
     let stream = Stream::new(conn, 0).map_err(|e| anyhow!("opening a stream: {}", e.message()))?;
     if let Err(e) = vol.upload(
         &stream,
@@ -554,27 +561,85 @@ pub fn upload_sparse(
         let _ = stream.abort();
         bail!("starting the upload: {}", e.message());
     }
-    let plan = source.plan(budget);
-    let sent = match progress {
-        Some(count) => send_sparse(
-            &mut CountingSink {
-                inner: StreamSink(&stream),
-                count,
-            },
-            &source.head,
-            &source.file,
-            plan,
-        ),
-        None => send_sparse(&mut StreamSink(&stream), &source.head, &source.file, plan),
+    let own = std::sync::atomic::AtomicU64::new(0);
+    let sent = send_unless_shut_down(
+        &mut CountingSink {
+            inner: StreamSink(&stream),
+            count: progress.unwrap_or(&own),
+        },
+        source,
+        budget,
+        shutdown,
+    );
+    settle_upload(sent, stream)
+}
+
+/// Sends `source` to `sink` as `send_sparse` does with `source.plan(budget)`, except that the first write after
+/// `shutdown` triggers fails with "the server is shutting down", so a copy in flight stops there and takes its error
+/// path.
+///
+/// # Errors
+///
+/// Fails as `send_sparse` does, and when the shutdown has started.
+pub fn send_unless_shut_down(
+    sink: &mut impl SparseSink,
+    source: &Source,
+    budget: u64,
+    shutdown: &Shutdown,
+) -> Result<()> {
+    let mut sink = CancelSink {
+        inner: sink,
+        shutdown,
     };
+    send_sparse(&mut sink, &source.head, &source.file, source.plan(budget))
+}
+
+/// The two ends of an upload stream, apart so that a test can see which one a run takes. Both consume the stream, as
+/// `virt`'s do.
+trait UploadEnd {
+    /// Ends the stream after all its data, which makes libvirt finish the volume.
+    fn finish(self) -> Result<()>;
+    /// Gives the stream up, which frees it on both sides.
+    fn abort(self);
+}
+
+impl UploadEnd for Stream {
+    fn finish(self) -> Result<()> {
+        Stream::finish(self).map_err(|e| anyhow!("finishing the upload: {}", e.message()))
+    }
+
+    fn abort(self) {
+        let _ = Stream::abort(self);
+    }
+}
+
+/// Finishes `end` when `sent` says all the data went, and aborts it when it did not, with `sent`'s error.
+fn settle_upload(sent: Result<()>, end: impl UploadEnd) -> Result<()> {
     match sent {
-        Ok(()) => stream
-            .finish()
-            .map_err(|e| anyhow!("finishing the upload: {}", e.message())),
+        Ok(()) => end.finish(),
         Err(e) => {
-            let _ = stream.abort();
+            end.abort();
             Err(e)
         }
+    }
+}
+
+/// A sink that fails once the shutdown has started, before it passes anything on, so that a copy in flight stops at its
+/// next write and takes its error path.
+struct CancelSink<'a, S> {
+    inner: &'a mut S,
+    shutdown: &'a Shutdown,
+}
+
+impl<S: SparseSink> SparseSink for CancelSink<'_, S> {
+    fn data(&mut self, bytes: &[u8]) -> Result<()> {
+        self.shutdown.check()?;
+        self.inner.data(bytes)
+    }
+
+    fn hole(&mut self, len: u64) -> Result<()> {
+        self.shutdown.check()?;
+        self.inner.hole(len)
     }
 }
 
@@ -1956,6 +2021,73 @@ mod tests {
             send_sparse(&mut sink, &source.head, &source.file, source.plan(u64::MAX)).unwrap_err();
         assert!(format!("{err:#}").contains("broke"), "{err:#}");
         assert_eq!(sink.calls, 2, "nothing is sent after the failure");
+    }
+
+    /// An upload stream that records how it ended.
+    struct FakeEnd<'a>(&'a std::cell::RefCell<Vec<&'static str>>);
+
+    impl UploadEnd for FakeEnd<'_> {
+        fn finish(self) -> Result<()> {
+            self.0.borrow_mut().push("finish");
+            Ok(())
+        }
+
+        fn abort(self) {
+            self.0.borrow_mut().push("abort");
+        }
+    }
+
+    /// A recording sink that starts the shutdown once it has taken its first call, as a signal arrives mid-copy.
+    struct ShutsDownAfterFirstCall<'a> {
+        inner: Recorder,
+        shutdown: &'a Shutdown,
+    }
+
+    impl SparseSink for ShutsDownAfterFirstCall<'_> {
+        fn data(&mut self, bytes: &[u8]) -> Result<()> {
+            let taken = self.inner.data(bytes);
+            self.shutdown.trigger();
+            taken
+        }
+
+        fn hole(&mut self, len: u64) -> Result<()> {
+            let taken = self.inner.hole(len);
+            self.shutdown.trigger();
+            taken
+        }
+    }
+
+    #[test]
+    fn an_upload_cancelled_mid_copy_fails_at_its_next_write_and_aborts_its_stream_without_finishing_it()
+     {
+        let tree = Tree::new("sparse-cancel");
+        let mut bytes = data_of(BLOCK, 11);
+        bytes.extend(vec![0u8; 1 << 20]);
+        bytes.extend(data_of(BLOCK, 12));
+        let source = source_of(&tree, "cancel.img", &bytes);
+        let ends = std::cell::RefCell::new(Vec::new());
+
+        // Without a shutdown the same upload runs to its end and finishes the stream.
+        let calm = Shutdown::default();
+        let sent = send_unless_shut_down(&mut Recorder::default(), &source, u64::MAX, &calm);
+        settle_upload(sent, FakeEnd(&ends)).unwrap();
+        assert_eq!(*ends.borrow(), ["finish"]);
+        ends.borrow_mut().clear();
+
+        // With one that starts after the first call, the second call fails, and the stream is aborted.
+        let shutdown = Shutdown::default();
+        let mut sink = ShutsDownAfterFirstCall {
+            inner: Recorder::default(),
+            shutdown: &shutdown,
+        };
+        let sent = send_unless_shut_down(&mut sink, &source, u64::MAX, &shutdown);
+        let err = settle_upload(sent, FakeEnd(&ends)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the server is shutting down"),
+            "{err:#}"
+        );
+        assert_eq!(*ends.borrow(), ["abort"]);
+        assert_eq!(sink.inner.calls, 1, "nothing is sent after the shutdown");
     }
 
     #[test]

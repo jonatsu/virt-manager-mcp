@@ -351,6 +351,34 @@ volume. A config template, which has no record, keeps the volume it names.
   reasons appear in `incomplete`;
 - its seed is `nocloud` and its user data is unreadable, does not start with a `#cloud-config` line, or exceeds 1 MiB.
 
+### A server that exits during a copy
+
+libvirt before 12.8.0 deadlocks when a client's connection closes while a volume upload stream of that client is still
+open. The bug is in libvirtd's main loop, and upstream fixed it in commit `9eb741a439` ("remote: fix daemon deadlock
+when a stream event closes its client"). The symptom is that libvirtd stops answering every client, `virsh` and
+virt-manager included, until you restart it. An open console stream can reach the same code.
+
+The server avoids the bug when it ends in an orderly way. That covers the MCP client closing stdin, the end of the HTTP
+server, and SIGTERM, SIGINT or SIGHUP on either transport. A server started with SIGHUP ignored, as `nohup` starts
+one, keeps ignoring it and ends on the other signals only. The server first cancels every running copy that holds a
+libvirt stream, which means template imports and `disk_image` uploads. Each copy fails at its next write with "the
+server is shutting down", aborts its stream, and deletes the volume it made, and an import deletes its record too. A
+copy that starts after the shutdown began is refused. The server also aborts every open console stream, and lets a
+short stream, such as a screenshot or the read of a record, end. A `wait_for` stops polling.
+
+The server waits up to 10 seconds in all for the copies and the console streams, and then exits. Work that has not
+finished by then is left, and the log names it. An import that was left shows under `incomplete` in `list_templates`. A
+second SIGINT, SIGTERM or SIGHUP during the wait skips it, and the server exits at once. On the HTTP transport, a signal
+also stops the server without finishing the requests that still run.
+
+A capture and a copy through the guest agent hold no libvirt stream, so the server does not wait for them. One that
+runs at exit is left as before. A capture leaves its mark on the VM, and the next call on the VM clears the mark as
+stale (see [capture a VM as a template](#capture-a-vm-as-a-template)).
+
+A crash, `kill -9` or a power loss during an import still closes the connection with the stream open, so it can freeze
+libvirtd on a libvirt before 12.8.0. Upgrade libvirt to 12.8.0 or later to remove the risk. On an older host, avoid
+ending the server while an import runs, and restart libvirtd when it stops answering.
+
 ### Capture a VM as a template
 
 `template_create` with `vm` instead of `image` captures a VM that this server created, as a template that

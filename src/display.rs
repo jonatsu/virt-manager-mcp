@@ -275,6 +275,8 @@ pub fn capture(dom: &Domain, screen: u32) -> Result<RgbImage> {
     let conn = dom
         .get_connect()
         .context("finding the domain's connection")?;
+    // The exit waits for the stream to end: libvirt before 12.8.0 hangs when a connection closes with a stream open.
+    let _busy = crate::shutdown::process().hold("screenshot");
     let stream = Stream::new(&conn, 0)?;
     let mime = dom.screenshot(&stream, screen, 0).map_err(|e| {
         anyhow!(
