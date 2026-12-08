@@ -37,8 +37,8 @@ needs. The [roadmap](ROADMAP.md) lists the features, and
     reader first meets them. Sentences and paragraphs keep the length limits, which about 130 of the 470 sentences in
     `vm-management.md` exceed.
   - Smaller items: a generated page of each tool's parameters, an operations page for `virtmanager-mcp sweep` with a
-    systemd timer unit, the MCP clients the project has exercised in `connect-an-mcp-client.md`, an end condition for
-    the Windows limit on non-English text, and an `AGENTS.md` pointer to `tests/testbed/guests.md`.
+    systemd timer unit, the MCP clients the project has exercised in `connect-an-mcp-client.md`, and an end condition
+    for the Windows limit on non-English text.
 
   Done when each item is done or recorded as declined, and a subagent holding only the docs follows the README quick
   start and finds where `snapshot_revert` refuses.
