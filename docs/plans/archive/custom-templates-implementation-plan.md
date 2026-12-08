@@ -1,12 +1,12 @@
 # Custom templates and images: implementation plan
 
 Status: done; approved with the five decisions below, and reviewed twice by plan-critic. Units 1 to 15 are released
-(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), units 16 to 21 as 0.6.1 (release C), and units
-22 to 26 with fixes 49 and 50 go into release D as 0.7.0. Built from
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), units 16 to 21 as 0.6.1 (release C), and units 22
+to 26 with fixes 49 and 50 go into release D as 0.7.0. Built from
 [`custom-templates.md`](../../design/custom-templates.md) at `078da8a`, which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
-[`fork-roadmap.md`](../fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
-record at the end.
+[`fork-roadmap.md`](https://github.com/jonatsu/virt-manager-mcp/blob/596ed2e/docs/plans/fork-roadmap.md) is the outcome.
+This plan owns order and checks. Progress goes in the execution record at the end.
 
 ## Decisions the design left open
 

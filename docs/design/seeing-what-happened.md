@@ -2,17 +2,17 @@
 
 Status: accepted, after an architecture review.
 Once built, the code wins and this design follows it.
-Basis: roadmap outcome 4 in [`fork-roadmap.md`](../plans/fork-roadmap.md).
+Basis: the feature “Seeing what happened” on the [roadmap](../../ROADMAP.md).
 
 ## Summary
 
-When something fails in a guest, an agent can find out why. The server records a VM's serial console from the first
-byte of every start it makes, and keeps the previous run's output after a stop, so a kernel panic survives the restart
-that usually follows it. It records libvirt's events for each VM (crashes, reboots, shutdowns, guest-agent changes),
-tells an agent in the next reply about any event that agent did not cause, and lets `wait_for` wait for one. A new
-`vm_stats` tool reports CPU, memory, disk, network and filesystem use. VMs the server creates get a panic device and
-balloon statistics, so a guest panic becomes an event and guest memory becomes visible. The outcome lands in one run,
-after the run of fixes 17 and 19 to 21.
+When something fails in a guest, an agent can find out why. The server records a VM's serial console from the first byte
+of every start it makes, and keeps the previous run's output after a stop, so a kernel panic survives the restart that
+usually follows it. It records libvirt's events for each VM (crashes, reboots, shutdowns, guest-agent changes), tells an
+agent in the next reply about any event that agent did not cause, and lets `wait_for` wait for one. A new `vm_stats`
+tool reports CPU, memory, disk, network and filesystem use. VMs the server creates get a panic device and balloon
+statistics, so a guest panic becomes an event and guest memory becomes visible. The feature lands in one implementation
+plan, after the Windows transfer fixes (17 and 19 to 21 in [`fixes-done.md`](../plans/archive/fixes-done.md)).
 
 ## Decisions
 
@@ -33,7 +33,7 @@ after the run of fixes 17 and 19 to 21.
 | Panic device model | `isa` (the pvpanic device) for Linux guests, `hyperv` for Windows guests | Debian kernels load the pvpanic driver themselves, and `isa` takes no PCI slot. Windows reports a stop error through the Hyper-V crash registers with no driver, and VMs the server creates for Windows already have Hyper-V enlightenments | provisional: the run's probe confirms both |
 | Crash action | `manage.on_crash`, `preserve` by default or `destroy`, written into a VM's XML when it is created | `preserve` keeps a crashed VM stopped in place, so an agent can read the frozen state: the console up to the panic, and the screen as it was at the crash. A Windows guest stops before it paints a stop screen ([probe](../research/2026-11-23-crash-and-events-probe.md)). The operator, not the agent, chooses | resolved; if the probe shows that `preserve` lets the guest run on, the choice returns for a decision |
 | Other crash actions | Refused by the config check | `restart` hides a crash loop behind a guest that looks alive; the core-dump actions write guest memory to a host path | resolved |
-| Windows serial output | Not in this outcome | Windows writes nothing to the serial port unless its emergency console is switched on inside the guest; on Windows the screen tools show a boot | resolved |
+| Windows serial output | Not in this feature | Windows writes nothing to the serial port unless its emergency console is switched on inside the guest; on Windows the screen tools show a boot | resolved |
 | Delivery | One run, tested on `trial-deb13`, the `t-*` Linux guests and `t-win11` | Planned as about eleven units; built as sixteen, with two follow-ups in the same run | resolved |
 
 ## Behaviour
@@ -357,7 +357,7 @@ New cases then cover:
 - `console_open` attaching to a live capture, and a VM deleted and recreated under the same name.
 
 Existing cases that expect `console_open` after a start to report a newly opened console, or `start_vm` to reply
-without its capture, change with this outcome; a `console_open` with `force: true` still reports a new session.
+without its capture, change with this feature; a `console_open` with `force: true` still reports a new session.
 
 Unit tests cover the event log's bound, the kind mapping and the merged crash record, attribution, the once-only
 notice per server process, filtered reads and two concurrent readers, the previous-run slot, the `on_crash` refusal,

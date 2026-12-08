@@ -8,7 +8,7 @@ This page tells you how to send a change to virtmanager-mcp and what I check bef
 I decide what goes into the project. A change has to fit [the project goals](docs/goals.md): its purpose, goals,
 constraints and scope. A change that breaks a goal or a constraint, or widens the scope, needs my approval first.
 
-Each outcome on the [roadmap](ROADMAP.md) needs an approved design before anyone builds it. Open an issue before a
+Each feature on the [roadmap](ROADMAP.md) needs an approved design before anyone builds it. Open an issue before a
 large change, so that we agree on the design before you write code. An idea outside the current scope also starts as an
 issue.
 

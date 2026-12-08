@@ -1,7 +1,8 @@
 # Follow-up 23: implementation plan
 
-Status: approved design; plan for the build. Built from roadmap follow-up 23 in [`fork-roadmap.md`](../fork-roadmap.md)
-and from [`windows-push-staging.md`](../../design/windows-push-staging.md), which owns the behaviour. Evidence is in
+Status: approved design; plan for the build. Built from roadmap follow-up 23 in
+[`fork-roadmap.md`](https://github.com/jonatsu/virt-manager-mcp/blob/596ed2e/docs/plans/fork-roadmap.md) and from
+[`windows-push-staging.md`](../../design/windows-push-staging.md), which owns the behaviour. Evidence is in
 [`2026-11-23-windows-handle-steps-probe.md`](../../research/2026-11-23-windows-handle-steps-probe.md). This plan owns
 order and checks. Progress goes in the execution record at the end. The work lands before the 0.3.0 release.
 

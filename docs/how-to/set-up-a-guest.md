@@ -122,8 +122,8 @@ Windows support is tested on English Windows 11 Pro guests, one offline and one 
 - The job tools read a job's state from the guest agent's English error texts. On a guest in another display language,
   `job_read`, `job_list` and the job conditions may fail.
 - Restarting the `QEMU-GA` service sometimes leaves the agent unreachable until the VM is powered off and on. The new
-  agent runs, but libvirt reports its channel disconnected. This was seen with `virtio-win` 0.1.302. The
-  [roadmap](../plans/fork-roadmap.md) lists it as an open fix to retest with a newer `virtio-win`.
+  agent runs, but libvirt reports its channel disconnected. This was seen with `virtio-win` 0.1.302. A retest
+  with a newer `virtio-win` is tracked in [`TODO.md`](../../TODO.md).
 - A graceful stop of a Windows guest relies on the guest agent. [`stop_vm`](../reference/tools.md#stop_vm) says why.
 
 ## Check that the agent works

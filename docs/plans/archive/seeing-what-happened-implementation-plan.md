@@ -2,8 +2,9 @@
 
 Status: approved, after two plan-critic reviews and a refresh after follow-ups 25, 29 and 30. Built from
 [`seeing-what-happened.md`](../../design/seeing-what-happened.md) at `d41fa1c`, which owns the behaviour, and from
-roadmap follow-ups 22, 24, 28 and 31 in [`fork-roadmap.md`](../fork-roadmap.md) at `deaf2b3`. This plan owns order and
-checks. Progress goes in the execution record at the end.
+roadmap follow-ups 22, 24, 28 and 31 in
+[`fork-roadmap.md`](https://github.com/jonatsu/virt-manager-mcp/blob/deaf2b3/docs/plans/fork-roadmap.md) at `deaf2b3`.
+This plan owns order and checks. Progress goes in the execution record at the end.
 
 ## Overview
 

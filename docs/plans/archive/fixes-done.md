@@ -1,8 +1,8 @@
 # Closed fixes
 
-The fixes and defects closed so far, by number, so that the commits and documents that cite one still find what it
-was. Open fixes are in [`TODO.md`](../../../TODO.md), and the direction is in the [roadmap](../fork-roadmap.md). Older
-commits and the changelog call fixes follow-ups.
+The fixes and defects closed so far, by number, so that the commits and documents that cite one still find what it was.
+Open work is in [`TODO.md`](../../../TODO.md), whose entries carry titles rather than numbers, and the direction is in
+the [roadmap](../../../ROADMAP.md). Older commits and the changelog call fixes follow-ups.
 
 ## Fixes
 

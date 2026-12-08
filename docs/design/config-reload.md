@@ -1,7 +1,8 @@
 # Config reload: design
 
-Status: accepted and built. Basis: fix 41, closed in `docs/plans/archive/fixes-done.md`. Facts below cite the code;
-a claim marked "inference" is not yet checked against a running server.
+Status: accepted and built. Basis: the request to reload the config without a restart (fix 41 in
+[`fixes-done.md`](../plans/archive/fixes-done.md)). Facts below cite the code; a claim marked "inference" is not yet
+checked against a running server.
 
 ## Summary
 
@@ -26,7 +27,7 @@ log which keys need a restart. A reload that fails validation changes nothing. S
 | Adding the first template | Restart-only: a reload that flips `templates::has_source` keeps the running templates and logs that a restart is needed | Showing the template tools needs a new tool list and a `tools/list_changed` notice to every session, which is its own change |
 | Grants | Restart-only, now and until an operator asks | A grant change by restart is easier to review, and the goals' safety constraint is about that boundary |
 | Version | A patch release, with an `Added` entry that lists the live keys | A new signal and a reload break nothing in `CONTRIBUTING.md`'s Versions list |
-| Later trigger | A watched modification time may come later on the same apply path, if signalling a stdio child proves awkward | Not needed for fix 41 |
+| Later trigger | A watched modification time may come later on the same apply path, if signalling a stdio child proves awkward | Not needed to reload the config |
 
 ## Behaviour
 
@@ -46,7 +47,7 @@ Options weighed:
   orphan with a libvirt connection, where today it ends cleanly. The gain is a conventional signal, which does not
   outweigh that.
 - A watched modification time. It needs no process ID, but editors write a file in steps, so the server can read half
-  of one and must debounce. It also applies a change nobody asked for. Fix 41 allows this trigger. It can be added
+  of one and must debounce. It also applies a change nobody asked for. The request allows this trigger. It can be added
   later on top of the same apply path.
 - A `virtmanager-mcp reload` command. A stdio server has no address to reach it, so the command needs a pid file or a
   control socket, which is new surface that no other feature needs.

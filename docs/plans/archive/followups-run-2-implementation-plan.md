@@ -1,8 +1,9 @@
 # Follow-ups run 2
 
-Status: approved; built. This run lands roadmap follow-ups 24 and 15, probes follow-up 25, and records an
-install from scratch for follow-up 26, all in [`fork-roadmap.md`](../fork-roadmap.md). Follow-ups 16 and 27 wait on
-outside releases, and 23 and the fix for 25 need a design decision, so they stay out.
+Status: approved; built. This run lands roadmap follow-ups 24 and 15, probes follow-up 25, and records an install from
+scratch for follow-up 26, all in
+[`fork-roadmap.md`](https://github.com/jonatsu/virt-manager-mcp/blob/596ed2e/docs/plans/fork-roadmap.md). Follow-ups 16
+and 27 wait on outside releases, and 23 and the fix for 25 need a design decision, so they stay out.
 
 ## Run rules
 

@@ -4,7 +4,7 @@ Status: built. Its decisions came from an interview, and the test-bed probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md) and
 [`2026-11-24-custom-templates-build-probes.md`](../research/2026-11-24-custom-templates-build-probes.md) settled the
 ones that were provisional. The code wins on detail, and this design follows it.
-Basis: roadmap outcome 5 in [`fork-roadmap.md`](../plans/fork-roadmap.md). It extends
+Basis: the feature “Custom templates and images” on the [roadmap](../../ROADMAP.md). It extends
 [`disposable-vms.md`](disposable-vms.md), whose overlays, seeds, reset, expiry and invariants still hold
 unless this design changes them. The terms image, volume and template are used as the
 [Terms section of the concepts page](../concepts.md#terms) defines them.
@@ -25,7 +25,8 @@ builds, under BIOS, UEFI and UEFI with its own Secure Boot keys and a TPM, and t
 
 ## Decisions
 
-Device passthrough was settled in the same interview but is its own roadmap item, fix 36, outside this design.
+Device passthrough was settled in the same interview but is its own entry in [`TODO.md`](../../TODO.md), host devices
+for VMs, outside this design.
 
 | Decision | Recommended | Chosen | Why | Status |
 | -- | -- | -- | -- | -- |

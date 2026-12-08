@@ -40,6 +40,7 @@ with the [README](../README.md) to install the server and connect a first VM.
 - [Contributing](../CONTRIBUTING.md): how to send a change.
 - [Test bed](../tests/testbed/README.md): run the libvirt-backed test cases.
 - [TODO](../TODO.md): open work, in the order it is taken up.
-- [Roadmap](plans/fork-roadmap.md): the direction and its evidence.
-- [Closed fixes](plans/archive/fixes-done.md): what each closed fix changed, by number.
+- [Roadmap](../ROADMAP.md): the features, in the order they are taken up.
+- [Designs](design/README.md): how each feature works, with its implementation plans.
+- [Closed fixes](plans/archive/fixes-done.md): the numbered fixes that older commits cite.
 - [Make a release](how-to/release.md): tag a version and publish its GitHub release.

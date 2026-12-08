@@ -31,7 +31,7 @@ Goal 1, agents can fully use any VM the operator grants them:
 Goal 2, the tool is easy for agents to use:
 
 - In real sessions, agents do common VM operations through the tools, not through `virsh`, `ssh` or scripts of their
-  own. Each workaround an agent needed is recorded in the roadmap as a defect, and fixing it closes the gap.
+  own. Each workaround an agent needed is recorded in [`TODO.md`](../TODO.md) as a defect, and fixing it closes the gap.
 
 Goal 3, the tool is easy for operators to set up:
 
@@ -66,21 +66,21 @@ In scope:
 - templates, installer ISOs and built disk images as starting points;
 - small networks of VMs;
 - a human watching or taking over a VM through VNC or RDP;
-- the outcomes in the [roadmap](plans/fork-roadmap.md).
+- the features on the [roadmap](../ROADMAP.md).
 
 Out of scope:
 
 - other hypervisors and libvirt drivers, such as Xen or LXC, and cloud providers;
 - a graphical interface like virt-manager's;
 - building images: the server boots built images but does not build them;
-- remote libvirt hosts, such as `qemu+ssh://`, until a roadmap outcome takes them up;
+- remote libvirt hosts, such as `qemu+ssh://`, until a feature on the roadmap takes them up;
 - a host shared by people who do not trust each other;
 - following upstream. By default no upstream change is taken; a good feature may be taken case by case.
 
 ## Method
 
 Agents choose the approach and the tools within the rules in [`AGENTS.md`](../AGENTS.md), as long as these goals hold.
-Each roadmap outcome needs an approved design before it is built.
+Each feature on the roadmap needs an approved design before it is built.
 
 ## Changing these goals
 

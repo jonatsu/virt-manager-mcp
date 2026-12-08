@@ -2,26 +2,26 @@
 
 Status: accepted, after an architecture review and a plan-critic review.
 Once built, the code wins and this design follows it.
-Basis: roadmap outcome 3 in [`fork-roadmap.md`](../plans/fork-roadmap.md), with evidence in
+Basis: the feature “Moving code and results in and out” on the [roadmap](../../ROADMAP.md), with evidence in
 [`2026-11-11-transfer-probe.md`](../research/2026-11-11-transfer-probe.md) and, for Windows,
 [`2026-11-12-windows-tar-probe.md`](../research/2026-11-12-windows-tar-probe.md).
 
 ## Summary
 
-An agent pushes a checkout into a guest, pulls files and directories of results back to the host, and finds the
-guest's addresses, without passing file contents through its context. Everything travels through the QEMU guest
-agent: directories as `tar` archives that the server builds and unpacks itself, so it can enforce its rules on every
-entry. Pulled files land only in operator-configured directories, never executable and never outside them. A copy that
-outlasts one tool call continues in the server, and `wait_for` waits for it. Four new tools cover it: `copy_from_vm`,
-`copy_dir_to_vm`, `copy_dir_from_vm` and `vm_addresses`. The outcome lands in two runs: Linux guests first, then
-directory transfers on Windows guests.
+An agent pushes a checkout into a guest, pulls files and directories of results back to the host, and finds the guest's
+addresses, without passing file contents through its context. Everything travels through the QEMU guest agent:
+directories as `tar` archives that the server builds and unpacks itself, so it can enforce its rules on every entry.
+Pulled files land only in operator-configured directories, never executable and never outside them. A copy that outlasts
+one tool call continues in the server, and `wait_for` waits for it. Four new tools cover it: `copy_from_vm`,
+`copy_dir_to_vm`, `copy_dir_from_vm` and `vm_addresses`. The feature lands in two implementation plans: Linux guests
+first, then directory transfers on Windows guests.
 
 ## Decisions
 
 | Decision | Chosen | Why | Status |
 | -- | -- | -- | -- |
 | Scope | Pull one file, push a directory, pull a directory, list a VM's addresses | The host already routes to guests on libvirt's NAT network, so a guest's services are reachable at its address | resolved |
-| Port forwarding | Not in this outcome | Needed only where the host cannot route to the guest: `qemu:///session` VMs on user-mode networking (outcome 7), isolated networks (outcome 6), or a remote HTTP client | resolved |
+| Port forwarding | Not in this feature | Needed only where the host cannot route to the guest: `qemu:///session` VMs on user-mode networking (operator trust and control), isolated networks (several VMs together), or a remote HTTP client | resolved |
 | Where pulls land | Only in a new `host_pull_dirs`, separate from the read-only `host_share_dirs`; no option to pull into the project directory | A guest that writes into a working tree can plant files the host later runs: `.git/hooks/*`, `.envrc`, a `Makefile`, CI configuration | resolved |
 | Pulled modes | Files 644 and directories 755, always | A planted executable is the step before code running on the host; a deliberate `chmod` costs little | resolved |
 | Directory transport | `tar` over the guest agent, built and unpacked by the server | Needs no network, SSH keys or host packages; 20 MiB/s in the probe. A virtiofs share needs `virtiofsd` on the host and, when writable, lets the guest write host files past every rule here; `rsync` needs `sshd` and keys; one file at a time costs several agent calls per file | resolved |
@@ -34,9 +34,9 @@ directory transfers on Windows guests.
 | Long transfers | Every copy tool, including `copy_to_vm`, returns within `limits.max_wait_secs`; a longer copy continues in the server, and `wait_for` gains `transfer_done`, answered whatever the VM's state | Codex and some Claude Code paths cut calls off at 60 s, and 1 GiB takes about 50 s | resolved |
 | Excludes on a pull | Applied by the server while unpacking, in gitignore syntax as for pushes; never passed to the guest's `tar` | Guest `tar` builds disagree: GNU tar matches unanchored, and busybox may have no `--exclude`. One host-side dialect gives the same result on every guest, at the cost of excluded files crossing the channel | resolved |
 | Cancelling a transfer | No tool | A transfer ends by finishing, failing, or the server exiting | deferred: an agent cannot stop a large mistaken transfer and waits for it |
-| Windows | In this outcome; directory transfers through Windows' own `tar.exe` form the second run | Windows is a named target; `copy_from_vm` and `vm_addresses` need nothing OS-specific | resolved |
+| Windows | In this feature; directory transfers through Windows' own `tar.exe` form the second plan | Windows is a named target; `copy_from_vm` and `vm_addresses` need nothing OS-specific | resolved |
 | Names Windows cannot hold | A push to a Windows guest skips them and names them in the reply, as it does links that leave the tree | `tar.exe` unpacks such an entry without an error but loses it: a file named `CON` vanished in the probe. Refusing the whole push would block a checkout over one odd file | resolved |
-| Delivery | Two runs, each landed and pushed before the next | As in outcome 2 | resolved |
+| Delivery | Two implementation plans, each landed and pushed before the next | As for live interaction | resolved |
 
 ## Behaviour
 
@@ -225,14 +225,13 @@ and ARP sources report that they were skipped, and only the guest agent can answ
 
 ### Windows guests
 
-Run 1 makes `copy_from_vm`, `copy_to_vm` and `vm_addresses` work on Windows guests, and tests them on `t-win11`. Run 2
-adds the directory tools, through `%SystemRoot%\System32\tar.exe`, which Windows 10 1803 and later ship. On `t-win11` it
-is bsdtar 3.8.8, which accepts `-o` and writes forward slashes
-([probe note](../research/2026-11-12-windows-tar-probe.md)). The server runs `tar.exe` directly through the guest agent,
-with each path a separate argument, and runs PowerShell only for the steps around it, with every path quoted as a
-literal. The one exception is a pull from a path that is not ASCII. The guest agent fails a `guest-exec` whose
-arguments are not ASCII, so that pull runs `tar.exe` from PowerShell, in the directory being pulled, and relays its
-stderr as plain text.
+The first plan makes `copy_from_vm`, `copy_to_vm` and `vm_addresses` work on Windows guests, and tests them on
+`t-win11`. The second plan adds the directory tools, through `%SystemRoot%\System32\tar.exe`, which Windows 10 1803 and
+later ship. On `t-win11` it is bsdtar 3.8.8, which accepts `-o` and writes forward slashes ([probe
+note](../research/2026-11-12-windows-tar-probe.md)). The server runs `tar.exe` directly through the guest agent, with
+each path a separate argument, and runs PowerShell only for the steps around it, with every path quoted as a literal.
+The one exception is a pull from a path that is not ASCII. The guest agent fails a `guest-exec` whose arguments are not
+ASCII, so that pull runs `tar.exe` from PowerShell, in the directory being pulled, and relays its stderr as plain text.
 
 A Windows guest path is a drive path such as `C:\work\app`, with `\` or `/` between components. The server refuses a
 relative path, a drive-relative path such as `C:work`, a UNC or device path such as `\\server\share` or `\\?\C:\`,
@@ -327,11 +326,11 @@ The run adds three crates: `tar`, `ignore`, and `rustix` for `openat`, `fchmod` 
 
 ## Test bed
 
-`config.toml` gains a pull directory under the run's scratch directory. New cases cover a file pull and its
-refusals, a push with `.gitignore`, `exclude`, `replace` and a skipped outside symlink, a push of a repository's
-subdirectory, a pull with a skipped symlink and FIFO, the caps, a pull of a tree larger than the cap, a transfer that
-outlasts `max_wait_secs` (set low in the case's config), a VM stopped during a transfer, and `vm_addresses` with and
-without a guest agent. Run 1 adds a file pull and `vm_addresses` on `t-win11`, and run 2 the directory cases.
+`config.toml` gains a pull directory under the run's scratch directory. New cases cover a file pull and its refusals, a
+push with `.gitignore`, `exclude`, `replace` and a skipped outside symlink, a push of a repository's subdirectory, a
+pull with a skipped symlink and FIFO, the caps, a pull of a tree larger than the cap, a transfer that outlasts
+`max_wait_secs` (set low in the case's config), a VM stopped during a transfer, and `vm_addresses` with and without a
+guest agent. The first plan adds a file pull and `vm_addresses` on `t-win11`, and the second the directory cases.
 
 Unit tests feed the unpacker crafted archives, because a real guest `tar` does not produce them: absolute paths, `..`,
 repeated paths, a file and directory at one path, GNU and PAX sparse entries, oversized headers, links and devices.
@@ -379,7 +378,7 @@ that meets a symlinked directory.
    directory the same way. The [Windows push staging design](windows-push-staging.md) closes this.
 9. The Windows guest agent from `virtio-win` 0.1.302 fails any `guest-exec` whose arguments are not ASCII, and libvirt
    reports only `failed to parse JSON: invalid utf-8 string`. The pull works around it; `exec` with `program` meets it
-   too, which fix 22 in `docs/plans/archive/fixes-done.md` records.
+   too, which [`fixes-done.md`](../plans/archive/fixes-done.md) records as fix 22.
 
 ## Open questions
 

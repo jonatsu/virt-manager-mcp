@@ -1,7 +1,7 @@
 # Reliable interaction with a live guest: design
 
 Status: accepted, after a plan-critic review. Once built, the code wins and this design follows it.
-Basis: roadmap outcome 2 in [`fork-roadmap.md`](../plans/fork-roadmap.md), with evidence in
+Basis: the feature “Reliable interaction with a live guest” on the [roadmap](../../ROADMAP.md), with evidence in
 [`2026-11-09-vm-management-mcp-evaluation.md`](../research/2026-11-09-vm-management-mcp-evaluation.md).
 
 ## Summary
@@ -10,7 +10,7 @@ An agent can drive any guest, with or without a guest agent, without losing inpu
 is ready. One new tool, `wait_for`, blocks until the first of several conditions holds: console output, screen text, a
 settled screen, the guest agent, a command, or a background job. A mouse tool and region screenshots complete the
 screen as a channel. Job tools run long commands in agent-equipped guests and read their output as it grows. The
-outcome lands in three runs: waits, console and Linux jobs; then OCR, screen and mouse; then Windows.
+feature lands in three implementation plans: waits, console and Linux jobs; then OCR, screen and mouse; then Windows.
 
 ## Decisions
 
@@ -24,7 +24,7 @@ outcome lands in three runs: waits, console and Linux jobs; then OCR, screen and
 | Expect-style sessions | The agent composes `console_write`, `type_text` or `send_keys` with `wait_for`; no script tool | Each step's result lets the agent react; `jonatsu/serial-mcp-server`'s script runner is the model if one is wanted later | resolved |
 | Input pacing and layout | `console_write` gains per-character or per-chunk pacing with a cap, as in `serial-mcp-server`; `type_text` stays US layout | Waiting removes the main input loss; `send_keys` reaches any key | resolved |
 | Long jobs | `job_start`, `job_read`, `job_stop`, `job_list`, with output in a log file per job in the guest | `guest-exec-status` returns output only after the process exits (QEMU guest agent protocol reference) | resolved |
-| Job platforms | Linux and Windows, both within this outcome | Windows is a named target | resolved |
+| Job platforms | Linux and Windows, both within this feature | Windows is a named target | resolved |
 | Test guests | Debian netinst, OpenWrt x86, a kernel-panic boot on a template VM, Windows 11 Pro | Covers every channel and both job platforms | resolved: the Windows guest agent runs with the `virtio-win` serial driver and `qemu-ga`, installed at first logon |
 | Delivery | Three runs, each landed and pushed before the next | Each run is a safe stopping point; `wait_for` is proven before later runs extend it | resolved |
 | Test-guest memory | Watched and kept reasonable, with no strict cap; Windows may use more | No builds run on the host now | resolved |
@@ -105,7 +105,7 @@ A wait never changes what `console_read` returns or waits for: it reads the buff
 `console_write` gains `inter_char_delay_ms`, or `chunk_size` with `chunk_delay_ms`, each up to 1000 ms. It refuses a
 write whose paced duration would exceed `limits.max_wait_secs`. `type_text` keeps `delay_ms` and its US layout.
 
-### Screen and mouse (run 2)
+### Screen and mouse (second plan)
 
 Screen coordinates are pixels of a full-screen image the agent got from `screenshot` without a region, or from a
 wait's attachment. `mouse`, a `region` on `screenshot`, and the region of `screen_text` and `screen_settled` take `x`
@@ -250,7 +250,7 @@ The Windows mechanisms are recorded in
 Each run adds cases to `tests/testbed/`, with guests from official sources, checksum-verified where a checksum is
 published.
 
-- Run 1:
+- First plan:
   - `wait_for` on a template VM for the agent, a command and console `login:`.
   - A kernel panic forced with `echo c > /proc/sysrq-trigger` stops a `[login:, Kernel panic]` wait at its second
     condition, with `__time__` showing the call bound while the hung agent probe runs.
@@ -262,7 +262,7 @@ published.
     the case shows that loss and the paced write fixing it; otherwise pacing is shown harmless.
   - A Linux job streams output and is stopped. A second case file, run as a new server process, reads the same job
     after the restart and lists it.
-- Run 2:
+- Second plan:
   - The OCR probe on screenshots of GRUB, the Debian installer and Windows 11 setup, in
     [`2026-11-10-ocr-probe.md`](../research/2026-11-10-ocr-probe.md), picked the engine and the settle threshold.
     `trial-deb13` keeps GRUB on its serial console, so GRUB screens come from the Debian netinst ISO booted under UEFI.
@@ -271,7 +271,7 @@ published.
     Windows ISO to the setup screen.
   - The Debian netinst installer is driven by screen waits, keys and the mouse to its partitioning screen.
   - A VM without a tablet refuses `mouse`.
-- Run 3:
+- Third plan:
   - `t-win11`, a persistent Windows 11 Pro VM installed unattended by `tests/testbed/win11/build.sh` from the 26H2
     business editions ISO, `tpl-win11-26h2.iso`. It uses UEFI with Secure Boot and Microsoft's enrolled keys, an
     emulated TPM 2.0, 4 GiB of memory, a 64 GiB SATA disk, and Microsoft's public KMS client key for Pro, so it stays
@@ -317,10 +317,10 @@ published.
 7. The Debian installer drops input sent within about 2 s of a new screen. An agent waits for the screen's text, then
    for `screen_settled`, before it types.
 
-The run-2 evidence for risks 1, 6 and 7 is in the execution record of
+The second plan's evidence for risks 1, 6 and 7 is in the execution record of
 [`live-interaction-run-2-implementation-plan.md`](../plans/archive/live-interaction-run-2-implementation-plan.md),
 and the OCR probe is [`2026-11-10-ocr-probe.md`](../research/2026-11-10-ocr-probe.md).
-The run-3 evidence for risks 3 and 6 is in
+The third plan's evidence for risks 3 and 6 is in
 the execution record of
 [`live-interaction-run-3-implementation-plan.md`](../plans/archive/live-interaction-run-3-implementation-plan.md) and in
 [`2026-11-11-windows-jobs-probe.md`](../research/2026-11-11-windows-jobs-probe.md).
@@ -328,4 +328,4 @@ the execution record of
 ## Open questions
 
 None. The Windows guest agent gets its serial driver and `qemu-ga` from the `virtio-win` ISO at first logon, as the
-run 3 test bed describes.
+third plan's test bed describes.

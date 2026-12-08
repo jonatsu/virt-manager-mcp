@@ -117,11 +117,12 @@ can still boot without the hostname or the guest agent.
   `exec` and the file tools need it. [Set up a guest](set-up-a-guest.md) shows how to install it.
 
 `os = "windows"` changes only how the server defines the VM. It turns on the Hyper-V enlightenments, uses the `hyperv`
-panic device instead of `isa`, and sets the guest clock to local time instead of UTC.
-[VM management](../reference/vm-management.md) lists the three. A Windows template has `seed = "none"` by default,
-because Windows shows the seed as a stray drive. `seed = "nocloud"` on a Windows template opts into the seed, which
-only cloudbase-init reads, and whether it works is not verified. What else a Windows volume needs, and whether it needs
-a sysprep step, isn't covered yet. It belongs to the [roadmap](../plans/fork-roadmap.md), outcome 5.
+panic device instead of `isa`, and sets the guest clock to local time instead of UTC. [VM
+management](../reference/vm-management.md) lists the three. A Windows template has `seed = "none"` by default, because
+Windows shows the seed as a stray drive. `seed = "nocloud"` on a Windows template opts into the seed, which only
+cloudbase-init reads. The [Windows capture record](../research/2026-12-08-windows-captured-template.md) shows a template
+captured with `template_create` from a VM the server created, whose cloudbase-init set the new VM's hostname from the
+seed. A Windows volume prepared by hand, and whether it needs a sysprep step, is untested.
 
 ## Register the template
 

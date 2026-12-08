@@ -1,9 +1,8 @@
 # Windows pushes staged outside the target's parent: design
 
-Status: accepted, after an architecture review.
-Once built, the code wins and this design follows it.
-Basis: fix 23 in [`docs/plans/archive/fixes-done.md`](../plans/archive/fixes-done.md), with evidence in
-[`2026-11-23-windows-handle-steps-probe.md`](../research/2026-11-23-windows-handle-steps-probe.md) and
+Status: accepted, after an architecture review. Once built, the code wins and this design follows it. Basis: the gap
+that let a guest user redirect a Windows push (fix 23 in [`fixes-done.md`](../plans/archive/fixes-done.md)), with
+evidence in [`2026-11-23-windows-handle-steps-probe.md`](../research/2026-11-23-windows-handle-steps-probe.md) and
 [`2026-11-23-windows-push-staging-probe.md`](../research/2026-11-23-windows-push-staging-probe.md).
 
 ## Summary
