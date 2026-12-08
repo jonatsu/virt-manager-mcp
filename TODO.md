@@ -89,12 +89,3 @@ entry says what it waits on, it waits on a decision to schedule it.
   first start of a UEFI VM already does through `symlink_metadata` in `vars_listed` (`src/manage.rs`). Done when those
   leftover checks fall back to the file system while the pool is busy, a leftover file still refuses the create, and on
   the test bed a UEFI VM is created while a capture copies.
-- **50: A server that exits during an import can freeze libvirtd.** When the client closes the server, or the server
-  gets SIGTERM or SIGINT, the process exits with any image import still uploading, and nothing aborts its stream.
-  libvirt before 12.8.0 then deadlocks its main loop on the closed connection (upstream commit `9eb741a439`, "remote:
-  fix daemon deadlock when a stream event closes its client"), and the whole host stops answering libvirt calls until
-  libvirtd is restarted. The test bed hit it on 8.12.2026: `template-import.json` ends while its 3 GiB import is still
-  copying, and libvirt 12.0.0-1ubuntu5.7 stayed frozen for 9 hours. Release D waits on it. Done when, at stdin EOF or
-  on SIGTERM or SIGINT, the server cancels running transfers, aborts their streams, deletes what they made and waits a
-  bounded time; the cases no longer end with an import in flight; the docs name the libvirt bug and the fixed
-  version; and a test-bed check that closes the server mid-import leaves libvirtd answering and no partial template.

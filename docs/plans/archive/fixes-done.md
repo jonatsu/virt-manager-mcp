@@ -176,6 +176,16 @@ commits and the changelog call fixes follow-ups.
   `docs/limitations.md` is dissolved into the pages that own each subject, RDP has its own guide, and the test-bed
   README is split into running, cases and guests. The release tarball ships `docs/`. A subagent given only the docs
   reached both goal 3 tasks by guessing; the gaps it found are fixed, and what the rewrite left is fix 46.
+- **49: A capture abandons its copy only at real limits.** The capture's estimate of the boot disk undercounted a
+  fresh VM on a compressed template, and the copy was abandoned although it fit. The estimate still sets the start
+  checks and the reservation, but the copy is abandoned only when it passes `disk_copy_limit` or the room left under
+  `manage.max_template_gib`, checked once the copy has finished (`453b44b`, `018b3ec`).
+- **50: The server aborts its libvirt streams before it exits.** libvirt before 12.8.0 deadlocks its main loop when a
+  client closes with a stream still delivering events (upstream commit `9eb741a439`), and a test-bed run that ended
+  mid-import froze libvirtd for the whole host. At stdin EOF, at the end of the HTTP transport and on SIGINT, SIGTERM
+  or SIGHUP, the server now cancels imports and `disk_image` uploads, aborts their streams and the console streams,
+  deletes what the cancelled copies made and waits up to 10 s (`f1f6b73`). `template-import-eof.json` closes the
+  server mid-import on libvirt 12.0.0, and libvirtd keeps answering with no partial template left.
 
 ## Done before the outcomes
 
