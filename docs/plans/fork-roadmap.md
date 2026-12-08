@@ -34,7 +34,7 @@ flowchart LR
    operator-prepared template: a qcow2 overlay with a NoCloud seed. Its guest agent answered 11.9 s after the call on
    the test bed. `reset_vm` returns a VM to its template's state, and VMs with a lifetime expire through a sweep.
    `scripts/make-template.sh` builds a Debian 13 template. Design:
-   [`disposable-vms-design.md`](disposable-vms-design.md). Evidence:
+   [`disposable-vms.md`](../design/disposable-vms.md). Evidence:
    [`disposable-vms-implementation-plan.md`](archive/disposable-vms-implementation-plan.md), whose execution record
    holds each unit's commits, test-bed results and reviews, and
    [`2026-11-10-fatfs-seed-boot.md`](../research/2026-11-10-fatfs-seed-boot.md).
@@ -42,7 +42,7 @@ flowchart LR
    or without a guest agent: installers, bootloaders, kernels, Windows and appliances. `wait_for` waits on console
    text, screen text, a settled screen, the guest agent, a command or a job. The server also has the mouse, region
    screenshots, paced console input, and background jobs on Linux and Windows. Design:
-   [`live-interaction-design.md`](live-interaction-design.md). It was built in three runs, and each plan's execution
+   [`live-interaction.md`](../design/live-interaction.md). It was built in three runs, and each plan's execution
    record holds the commits, test-bed results and reviews:
    - [run 1](archive/live-interaction-run-1-implementation-plan.md): console, guest-agent, command and job waits, paced
      `console_write`, and Linux jobs, with the OpenWrt guest `t-owrt`;
@@ -53,7 +53,7 @@ flowchart LR
      ([probe note](../research/2026-11-11-windows-jobs-probe.md)).
 3. **Done: moving code and results in and out.** An agent pushes a checkout in and pulls artifacts or logs back
    without passing them through its context, and reaches services in the guest at its address. Design:
-   [`guest-transfer-design.md`](guest-transfer-design.md), accepted. It covers pulling files and directories into
+   [`guest-transfer.md`](../design/guest-transfer.md), accepted. It covers pulling files and directories into
    operator-set pull directories, pushing directories, background copies, and `vm_addresses`, in two runs. Port
    forwarding is left to outcomes 6 and 7, where the host cannot route to a guest.
    - Done: [run 1](archive/guest-transfer-run-1-implementation-plan.md) built `copy_from_vm`, `copy_dir_to_vm`,
@@ -69,7 +69,7 @@ flowchart LR
    starts, stops, crashes, reboots and similar events with what caused each, a reply that names the VM announces one
    that happened outside any tool call, and `wait_for` can wait on them. `vm_stats` reports CPU, memory, disk, network
    and filesystem use. Created VMs get a panic device, balloon statistics and the crash action `manage.on_crash`.
-   Design: [`seeing-what-happened-design.md`](seeing-what-happened-design.md). Its
+   Design: [`seeing-what-happened.md`](../design/seeing-what-happened.md). Its
    [plan](archive/seeing-what-happened-implementation-plan.md)'s execution record holds each unit's commits, test-bed
    results and reviews, with the [crash and events probe](../research/2026-11-23-crash-and-events-probe.md).
 5. **Done: custom templates and images.** An agent tests images built anywhere, such as installer ISOs and disk images
@@ -80,7 +80,7 @@ flowchart LR
    templates agents made. `create_vm` boots a built image with `disk_image` and takes `extra_isos`; `secure_boot` gains
    a setup mode with no keys enrolled, for enrolling one's own keys; snapshots of a shut-off UEFI VM keep its variables;
    and a VM may hibernate. It takes in the parked idea of agents promoting a VM to a template. Design:
-   [`custom-templates-design.md`](custom-templates-design.md). Its
+   [`custom-templates.md`](../design/custom-templates.md). Its
    [plan](archive/custom-templates-implementation-plan.md)'s execution record holds each unit's commits, test-bed
    results and reviews, with the [Windows record](../research/2026-12-08-windows-captured-template.md). The plan's
    exceptions list the checks the test bed cannot run and what stands in for each: among them libvirt 10.10 as the

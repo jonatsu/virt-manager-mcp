@@ -1,7 +1,7 @@
 # Seeing what happened: implementation plan
 
 Status: approved, after two plan-critic reviews and a refresh after follow-ups 25, 29 and 30. Built from
-[`seeing-what-happened-design.md`](../seeing-what-happened-design.md) at `d41fa1c`, which owns the behaviour, and from
+[`seeing-what-happened.md`](../../design/seeing-what-happened.md) at `d41fa1c`, which owns the behaviour, and from
 roadmap follow-ups 22, 24, 28 and 31 in [`fork-roadmap.md`](../fork-roadmap.md) at `deaf2b3`. This plan owns order and
 checks. Progress goes in the execution record at the end.
 
@@ -65,7 +65,7 @@ flowchart TD
 
 ## Design amendments this plan needs
 
-Each lands in `seeing-what-happened-design.md` in the commit of the unit named.
+Each lands in `seeing-what-happened.md` in the commit of the unit named.
 
 1. **One server-wide notice cursor (units 5, 11 and 12).** MCP protocol `2026-07-28` removes sessions, and tells
    servers not to treat a stdio process or a connection as one either

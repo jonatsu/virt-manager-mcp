@@ -2,7 +2,7 @@
 
 Status: approved; built. Built from roadmap follow-ups 17 and 19 to 21 in
 [`fork-roadmap.md`](../fork-roadmap.md) at `d41fa1c`, and from
-[`guest-transfer-design.md`](../guest-transfer-design.md), which owns the behaviour of the transfer tools. Evidence is
+[`guest-transfer.md`](../../design/guest-transfer.md), which owns the behaviour of the transfer tools. Evidence is
 in [`2026-11-13-windows-followups-probe.md`](../../research/2026-11-13-windows-followups-probe.md). This plan owns order
 and checks. Progress goes in the execution record at the end.
 
@@ -43,7 +43,7 @@ flowchart LR
 
 ### Design amendments this plan needs
 
-Each lands in `guest-transfer-design.md` in the commit of the unit named.
+Each lands in `guest-transfer.md` in the commit of the unit named.
 
 1. **The push's staging directory on Windows (unit 2).** The "Windows guests" section gains: a push creates its
    staging directory with an access list protected from inheritance, granting full control only to `SYSTEM` and
@@ -225,7 +225,7 @@ once.
 - The gate and `cargo +1.94 test --locked` pass at the last commit.
 - `run-all.sh` exits 0 with `t-win11` present.
 - An Opus `code-reviewer` review of the whole run, and a separate `conformance-review` against the roadmap's
-  follow-up entries, `guest-transfer-design.md` and this plan, find no material mismatch, with their findings fixed
+  follow-up entries, `guest-transfer.md` and this plan, find no material mismatch, with their findings fixed
   and rechecked.
 - CI passes once the maintainer pushes.
 

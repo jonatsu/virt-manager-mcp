@@ -1,7 +1,7 @@
 # Live interaction, run 3: implementation plan
 
 Status: approved with its six design amendments, built from
-[`live-interaction-design.md`](../live-interaction-design.md) at `4e0a3af` and revised for a plan-critic review. The
+[`live-interaction.md`](../../design/live-interaction.md) at `4e0a3af` and revised for a plan-critic review. The
 design owns behaviour; this plan owns order and checks. Progress goes in the execution record at the end. This is the
 last of outcome 2's three runs; runs 1 and 2 are in
 [`live-interaction-run-1-implementation-plan.md`](live-interaction-run-1-implementation-plan.md) and

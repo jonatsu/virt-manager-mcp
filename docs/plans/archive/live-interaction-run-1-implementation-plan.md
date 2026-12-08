@@ -1,7 +1,7 @@
 # Live interaction, run 1: implementation plan
 
 Status: plan for the first of outcome 2's three runs, built from
-[`live-interaction-design.md`](../live-interaction-design.md) at `d7124a0` and revised for a plan-critic review. The
+[`live-interaction.md`](../../design/live-interaction.md) at `d7124a0` and revised for a plan-critic review. The
 design owns behaviour; this plan owns order and checks. Progress goes in the execution record at the end. Runs 2
 (OCR, screen and mouse) and 3 (Windows) get their own plans.
 

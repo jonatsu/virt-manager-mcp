@@ -18,7 +18,7 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
 - Use Conventional Commits, one logical change per commit.
 - Record each change that operators or agents notice under `## [Unreleased]` in `CHANGELOG.md`, in the commit that makes
   it. `CONTRIBUTING.md` defines the version rules, and `docs/how-to/release.md` the release steps.
-- Keep designs in `docs/plans/<name>-design.md` short and plain: summary, decisions, behaviour, invariants, risks,
+- Keep designs in `docs/design/<name>.md` short and plain: summary, decisions, behaviour, invariants, risks,
   open questions. Do not use arc42 or other heavy document formats.
 - Write plans and designs in the project's own voice. State what holds and what was decided, not who decided it or
   when, and never refer to the maintainer in the third person.

@@ -4,8 +4,8 @@ Status: built. Its decisions came from an interview, and the test-bed probes in
 [`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md) and
 [`2026-11-24-custom-templates-build-probes.md`](../research/2026-11-24-custom-templates-build-probes.md) settled the
 ones that were provisional. The code wins on detail, and this design follows it.
-Basis: roadmap outcome 5 in [`fork-roadmap.md`](fork-roadmap.md). It extends
-[`disposable-vms-design.md`](disposable-vms-design.md), whose overlays, seeds, reset, expiry and invariants still hold
+Basis: roadmap outcome 5 in [`fork-roadmap.md`](../plans/fork-roadmap.md). It extends
+[`disposable-vms.md`](disposable-vms.md), whose overlays, seeds, reset, expiry and invariants still hold
 unless this design changes them. The terms image, volume and template are used as the
 [Terms section of the concepts page](../concepts.md#terms) defines them.
 

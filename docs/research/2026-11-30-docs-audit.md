@@ -213,7 +213,7 @@ later". Then add the `license` field and fix the wording.
   holds a past-version note and session-sharing rationale. Fix: one paragraph and a link, a timer unit or an operations
   page, the note to the changelog, and a "Sharing between sessions" section.
 - (truth T1) Expiry and `sweep` delete a server-created VM and its `disk_pool` volumes when `manage.delete` is false,
-  and no document says so. This is intended: `docs/plans/disposable-vms-design.md` says of the sweep, "It does not need
+  and no document says so. This is intended: `docs/design/disposable-vms.md` says of the sweep, "It does not need
   `manage.delete`, because the lifetime is the operator's policy, but it touches only owned VMs that have `expires`."
   The gap is documentation only, with no code change. Fix: in the templates paragraph say expiry deletes without
   `manage.delete`, `sweep` refuses in read-only mode, and `sweep` exits 1 when any deletion failed (a public interface

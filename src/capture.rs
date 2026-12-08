@@ -7,7 +7,7 @@
 //! it is free. Any other process cannot see the lock and honours the mark for 24 hours. Nothing writes a mark yet;
 //! `manage::set_mark` is the writer the capture will use.
 //!
-//! `check` is the first step of a capture (`docs/plans/custom-templates-design.md`, "Capturing a VM"): a pure function
+//! `check` is the first step of a capture (`docs/design/custom-templates.md`, "Capturing a VM"): a pure function
 //! from the facts about the VM and the pool to a plan or a refusal. It shares the name and cap checks with the import
 //! in `manage::import`, so a capture and an import cannot claim one name or pass the caps together.
 

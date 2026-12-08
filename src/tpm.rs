@@ -1,5 +1,5 @@
 //! TPM state in the pool: `<vm>.tpm`, a file volume in `disk_pool` that the server makes with `swtpm_setup`, owns by the
-//! host's swtpm user and deletes with the VM (`docs/plans/custom-templates-design.md`, "TPM state").
+//! host's swtpm user and deletes with the VM (`docs/design/custom-templates.md`, "TPM state").
 //!
 //! libvirt starts swtpm as the swtpm user, which cannot create a file in the root-owned pool directory, and libvirt
 //! does not change the owner of a pool file. The volume therefore exists, owned by that user and holding valid state,

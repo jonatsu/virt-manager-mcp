@@ -3,7 +3,7 @@
 Status: done; approved with the five decisions below, and reviewed twice by plan-critic. Units 1 to 15 are released
 (release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), units 16 to 21 as 0.6.1 (release C), and units
 22 to 26 with fixes 49 and 50 go into release D as 0.7.0. Built from
-[`custom-templates-design.md`](../custom-templates-design.md) at `078da8a`, which owns behaviour, and from its probes in
+[`custom-templates.md`](../../design/custom-templates.md) at `078da8a`, which owns behaviour, and from its probes in
 [`2026-11-24-custom-templates-probes.md`](../../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
 [`fork-roadmap.md`](../fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
 record at the end.
@@ -1060,7 +1060,7 @@ and the cloudbase-init probe, and the roadmap edit.
 5. **Gate.** The build gate and `cargo +1.94 test --locked` pass at the last commit, and CI passes once the branch is
    pushed.
 6. **Reviews.** A `code-reviewer` pass over the whole run, and a separate `conformance-review` against
-   `custom-templates-design.md` at `078da8a` and this plan, with the base revision before unit 2 and the head after
+   `custom-templates.md` at `078da8a` and this plan, with the base revision before unit 2 and the head after
    unit 25. Their material findings are fixed and rechecked.
 7. **Roadmap.** Outcome 5 in `fork-roadmap.md` is marked done, with the exceptions below beside it, and the "Next"
    section follows.

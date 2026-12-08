@@ -2,7 +2,7 @@
 
 Status: accepted, after an architecture review and a plan-critic review.
 Once built, the code wins and this design follows it.
-Basis: roadmap outcome 3 in [`fork-roadmap.md`](fork-roadmap.md), with evidence in
+Basis: roadmap outcome 3 in [`fork-roadmap.md`](../plans/fork-roadmap.md), with evidence in
 [`2026-11-11-transfer-probe.md`](../research/2026-11-11-transfer-probe.md) and, for Windows,
 [`2026-11-12-windows-tar-probe.md`](../research/2026-11-12-windows-tar-probe.md).
 
@@ -274,7 +274,7 @@ the push and deletes the staging tree.
 
 That was the design until the staging moved: those directories now live in `%SystemRoot%\Temp`, there is no
 separate inheritance step, and one `Place` step does everything in the target's parent on open handles, as
-[`windows-push-staging-design.md`](windows-push-staging-design.md) describes; that design owns the Windows push from
+[`windows-push-staging.md`](windows-push-staging.md) describes; that design owns the Windows push from
 the unpack on.
 
 A pull from a Windows guest packs into `%SystemRoot%\Temp` (`C:\Windows\Temp` on most guests), where only `SYSTEM`
@@ -376,10 +376,10 @@ that meets a symlinked directory.
    with a junction between its creation and the unpack, and so make the push write elsewhere as `SYSTEM`. That user
    might own the parent, as in `C:\Users\alice\app`. The parent might also be a directory that a push's probe created
    below `C:\Users\Public`, which passes delete rights on to interactive users. Such a user could swap the archive
-   directory the same way. Fix 23 in `archive/fixes-done.md` closes this, as `windows-push-staging-design.md` describes.
+   directory the same way. The [Windows push staging design](windows-push-staging.md) closes this.
 9. The Windows guest agent from `virtio-win` 0.1.302 fails any `guest-exec` whose arguments are not ASCII, and libvirt
    reports only `failed to parse JSON: invalid utf-8 string`. The pull works around it; `exec` with `program` meets it
-   too, which fix 22 in `archive/fixes-done.md` records.
+   too, which fix 22 in `docs/plans/archive/fixes-done.md` records.
 
 ## Open questions
 

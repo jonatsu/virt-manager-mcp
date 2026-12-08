@@ -2,7 +2,7 @@
 //!
 //! A reload repeats the start-up steps (load, command-line overlay, validate) on the path the server started with, then
 //! takes only the keys that are safe to change from the result and keeps every other key at its running value.
-//! `docs/plans/config-reload-design.md` holds the table of live and restart-only keys. A reload that fails changes
+//! `docs/design/config-reload.md` holds the table of live and restart-only keys. A reload that fails changes
 //! nothing.
 
 use std::fmt::Debug;

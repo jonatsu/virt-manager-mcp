@@ -1,7 +1,7 @@
 # Live interaction, run 2: implementation plan
 
 Status: plan for the second of outcome 2's three runs, built from
-[`live-interaction-design.md`](../live-interaction-design.md) at `306b59b`, which records the OCR probe's result
+[`live-interaction.md`](../../design/live-interaction.md) at `306b59b`, which records the OCR probe's result
 ([`2026-11-10-ocr-probe.md`](../../research/2026-11-10-ocr-probe.md)), and revised for a plan-critic review. The design
 owns behaviour; this plan owns order and checks. Progress goes in the execution record at the end. Run 3 (Windows
 jobs and guest agent) gets its own plan.

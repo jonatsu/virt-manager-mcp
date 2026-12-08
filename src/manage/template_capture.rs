@@ -1,6 +1,6 @@
 //! `template_create` with a VM: a shut-off VM the server created becomes a template, in the background.
 //!
-//! Capturing runs in two parts, as an import does (`docs/plans/custom-templates-design.md`, "Capturing a VM").
+//! Capturing runs in two parts, as an import does (`docs/design/custom-templates.md`, "Capturing a VM").
 //! `prepare_capture` runs in the tool call, under the management lock: it takes the capture lock, reads the facts,
 //! checks them, reserves the space, marks the VM and writes the template's record in state `building`, which claims
 //! the name. The returned `PreparedCapture` then runs as a background transfer on its own libvirt connection: it copies

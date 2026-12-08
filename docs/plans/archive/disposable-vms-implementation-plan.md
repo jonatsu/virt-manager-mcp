@@ -1,6 +1,6 @@
 # Disposable VMs from templates: implementation plan
 
-Status: plan for roadmap outcome 1, built from [`disposable-vms-design.md`](../disposable-vms-design.md) and revised for
+Status: plan for roadmap outcome 1, built from [`disposable-vms.md`](../../design/disposable-vms.md) and revised for
 the plan-critic review of 2026-11-09. The design owns behaviour; this plan owns order and checks. Progress goes in
 the execution record at the end.
 

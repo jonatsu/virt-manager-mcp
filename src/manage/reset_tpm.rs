@@ -1,5 +1,5 @@
 //! The TPM state a reset replaces: the pool volume `<vm>.tpm`, made again from freshly generated state
-//! (`docs/plans/custom-templates-design.md`, "TPM state").
+//! (`docs/design/custom-templates.md`, "TPM state").
 //!
 //! The new state is generated in `plan`, among the checks that run before the power-off, so a failed `swtpm_setup`
 //! refuses the reset with the VM running and its file untouched. `replace` runs after the VM's disks are replaced. No

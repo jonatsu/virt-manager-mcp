@@ -1,5 +1,5 @@
 //! The variables and TPM state that a snapshot of a shut-off VM saves, as the pool volumes `<vm>@<snapshot>.vars` and
-//! `<vm>@<snapshot>.tpm` (`docs/plans/custom-templates-design.md`, "Snapshots").
+//! `<vm>@<snapshot>.tpm` (`docs/design/custom-templates.md`, "Snapshots").
 //!
 //! The sequence is apart from libvirt, behind `StateVolumes` and `SnapshotCalls`, so that a test can fail each step.
 //! Every volume name comes from the VM and snapshot names through `volnames`, and a name is acted on only when

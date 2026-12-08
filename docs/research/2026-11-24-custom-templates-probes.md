@@ -1,6 +1,6 @@
 # UEFI variables in the pool and how a reset clears TPM state (2026-11-24)
 
-Two probes for the provisional decisions in [`custom-templates-design.md`](../plans/custom-templates-design.md): "Where VM
+Two probes for the provisional decisions in [`custom-templates.md`](../design/custom-templates.md): "Where VM
 variables live, and snapshots", and "Secure Boot setup mode, and TPM state on reset". Host: libvirt 12.0.0
 (`libvirt-daemon-system 12.0.0-1ubuntu5.6`), QEMU 10.2.1, OVMF `2025.11-3ubuntu7.3`, swtpm 0.10.1, AppArmor enforcing,
 all on `qemu:///system`. Guests were qcow2 overlays of `tpl-debian13.qcow2` (Debian 13, kernel

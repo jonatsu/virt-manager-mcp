@@ -83,7 +83,7 @@ commits and the changelog call fixes follow-ups.
   One `Place` step then runs a C# helper that PowerShell compiles with `Add-Type`: it opens each directory of the
   target's path without following reparse points, moves the tree into place, or copies it when the target is on
   another drive, gives it the parent's access list, and deletes a replaced tree, all on open handles
-  ([design](../windows-push-staging-design.md),
+  ([design](../../design/windows-push-staging.md),
   [plan and run record](windows-push-staging-implementation-plan.md)). Refusing such parents would have
   blocked pushes into a user's own folders. `win-push-place.json` and `win-push-volume.json` cover user-owned parents,
   junctions and a second volume.
@@ -199,7 +199,7 @@ commits and the changelog call fixes follow-ups.
 - **41: The server reloads its config on SIGUSR1.** A template added to `[manage.templates]` needed a restart, and
   behind an mcpproxy that refuses upstream restarts that meant restarting the whole proxy. `src/reload.rs` reloads the
   file on SIGUSR1 and applies only the templates, the `manage` caps, `on_crash` and the limits, as
-  [`config-reload-design.md`](../config-reload-design.md) decides; every grant needs a restart, and a file that fails
+  [`config-reload.md`](../../design/config-reload.md) decides; every grant needs a restart, and a file that fails
   its checks changes nothing. A live server given a new template, a lower `max_vms` and a longer `allowed_vms` listed
   the template in the same session, applied the cap and logged that `allowed_vms` needs a restart.
 

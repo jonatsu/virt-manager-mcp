@@ -1,7 +1,7 @@
 # Config reload: design
 
-Status: accepted and built. Basis: fix 41, closed in `archive/fixes-done.md`. Facts below cite the code; a claim
-marked "inference" is not yet checked against a running server.
+Status: accepted and built. Basis: fix 41, closed in `docs/plans/archive/fixes-done.md`. Facts below cite the code;
+a claim marked "inference" is not yet checked against a running server.
 
 ## Summary
 

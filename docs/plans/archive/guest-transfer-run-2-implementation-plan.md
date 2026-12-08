@@ -1,7 +1,7 @@
 # Moving code and results, run 2: implementation plan
 
 Status: approved, after a plan-critic review and its recheck, and two probes. Built from
-[`guest-transfer-design.md`](../guest-transfer-design.md) at `3079c0e`, with evidence in
+[`guest-transfer.md`](../../design/guest-transfer.md) at `3079c0e`, with evidence in
 [`2026-11-12-windows-tar-probe.md`](../../research/2026-11-12-windows-tar-probe.md). The design owns behaviour; this
 plan owns order and checks. Progress goes in the execution record at the end.
 

@@ -1,5 +1,5 @@
 //! The revert of a shut-off VM to a snapshot that saved variables or TPM state, with a journal
-//! (`docs/plans/custom-templates-design.md`, "Snapshots").
+//! (`docs/design/custom-templates.md`, "Snapshots").
 //!
 //! A revert writes the VM's own variables and TPM state over with the snapshot's copies, and the disk revert that
 //! follows can fail, so each state file first gets a journal, `<vm>@@revert@<snapshot>.vars` or `.tpm`, that holds the
