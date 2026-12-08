@@ -19,7 +19,7 @@ flowchart LR
   O1 --> O2[2. Reliable interaction: done]
   O2 --> O3[3. Code and results in and out: done]
   O3 --> O4[4. Seeing what happened: done]
-  O4 --> O5[5. Custom templates and images]
+  O4 --> O5[5. Custom templates and images: done]
   O5 --> O6[6. Several VMs together]
   O6 --> O7[7. Operator trust and control]
   O1 -. builds on .-> O5
@@ -72,17 +72,20 @@ flowchart LR
    Design: [`seeing-what-happened-design.md`](seeing-what-happened-design.md). Its
    [plan](archive/seeing-what-happened-implementation-plan.md)'s execution record holds each unit's commits, test-bed
    results and reviews, with the [crash and events probe](../research/2026-11-23-crash-and-events-probe.md).
-5. **Custom templates and images.** An agent tests images built anywhere, such as installer ISOs and disk images from
-   a Nix build, and keeps a prepared VM as a template: a fully updated Windows 11 with WSL, or a desktop to compare
+5. **Done: custom templates and images.** An agent tests images built anywhere, such as installer ISOs and disk images
+   from a Nix build, and keeps a prepared VM as a template: a fully updated Windows 11 with WSL, or a desktop to compare
    settings against. A template is a VM's disk together with its UEFI variables, so a Secure Boot certificate update
    carries into every VM made from it and survives `reset_vm`. Behind `manage.agent_templates`, agents capture a
    shut-off VM the server created as a template or import a disk image from `host_share_dirs`, and delete the
    templates agents made. `create_vm` boots a built image with `disk_image` and takes `extra_isos`; `secure_boot` gains
    a setup mode with no keys enrolled, for enrolling one's own keys; snapshots of a shut-off UEFI VM keep its variables;
    and a VM may hibernate. It takes in the parked idea of agents promoting a VM to a template. Design:
-   [`custom-templates-design.md`](custom-templates-design.md), accepted. Plan:
-   [`custom-templates-implementation-plan.md`](custom-templates-implementation-plan.md), approved; its execution
-   record holds each unit's commits, evidence and review.
+   [`custom-templates-design.md`](custom-templates-design.md). Its
+   [plan](archive/custom-templates-implementation-plan.md)'s execution record holds each unit's commits, test-bed
+   results and reviews, with the [Windows record](../research/2026-12-08-windows-captured-template.md). The plan's
+   exceptions list the checks the test bed cannot run and what stands in for each: among them libvirt 10.10 as the
+   floor, cloudbase-init beyond the hostname, a fresh Windows install, and a full test-bed run after the closing
+   review's fixes.
 6. **Several VMs together.** An agent can test small networks, such as a client and a server, including mDNS between
    guests. It builds on outcomes 1 and 5. The server creates and deletes networks of its own, owned and capped like
    VMs, limited to a configured name prefix and address range, as NAT or isolated networks with multicast between

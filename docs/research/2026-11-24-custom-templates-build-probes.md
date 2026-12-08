@@ -1,6 +1,6 @@
 # Build probes for custom templates (2026-11-24)
 
-Unit 1 of [the implementation plan](../plans/custom-templates-implementation-plan.md) ran these probes before any code.
+Unit 1 of [the implementation plan](../plans/archive/custom-templates-implementation-plan.md) ran these probes before any code.
 Probes 1, 2, 4, 5 and 6 ran together, and probes 3 and 7 ran in parallel with them on their own VM and volume.
 
 I ran these on the host's `qemu:///system`: libvirt 12.0.0, QEMU 10.2.1, OVMF from `/usr/share/OVMF`, pool `agent-vms`

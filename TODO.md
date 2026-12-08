@@ -7,13 +7,6 @@ CHANGELOG or the document the work changed keeps what a later reader needs. The 
 
 ## Now
 
-- **Finish custom templates and images (outcome 5).** The
-  [implementation plan](docs/plans/custom-templates-implementation-plan.md) builds it unit by unit, and its execution
-  record holds each unit's commits, evidence and review. Done when its last unit has landed and its closing checks
-  pass.
-
-## Next
-
 - **Design several VMs together (outcome 6).** The design settles the open question the roadmap names under the
   outcome. Done when the design is approved.
 

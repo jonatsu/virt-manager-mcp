@@ -1,11 +1,11 @@
 # Custom templates and images: implementation plan
 
-Status: approved, with the five decisions below; reviewed twice by plan-critic. In progress: units 1 to 15 are released
-(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), and units 16 to 21 are released as 0.6.1
-(release C), units 22 to 25 and fix 49 are built and reviewed, and unit 26's checks run. Built from
-[`custom-templates-design.md`](custom-templates-design.md) at `078da8a`, which owns behaviour, and from its probes in
-[`2026-11-24-custom-templates-probes.md`](../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
-[`fork-roadmap.md`](fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
+Status: done; approved with the five decisions below, and reviewed twice by plan-critic. Units 1 to 15 are released
+(release A as 0.5.0, unit 9 in the interim 0.5.1, release B as 0.6.0), units 16 to 21 as 0.6.1 (release C), and units
+22 to 26 with fixes 49 and 50 go into release D as 0.7.0. Built from
+[`custom-templates-design.md`](../custom-templates-design.md) at `078da8a`, which owns behaviour, and from its probes in
+[`2026-11-24-custom-templates-probes.md`](../../research/2026-11-24-custom-templates-probes.md). Roadmap outcome 5 in
+[`fork-roadmap.md`](../fork-roadmap.md) is the outcome. This plan owns order and checks. Progress goes in the execution
 record at the end.
 
 ## Decisions the design left open
@@ -341,8 +341,8 @@ extras shows targets `sda` to `sde` in `describe_vm`, and a VM from a template g
 memory off, on BIOS and on UEFI. Design: Hibernation; Firmware in a VM's definition.
 
 **Changes.** Probes 3 and 8 in the
-[build probes](../research/2026-11-24-custom-templates-build-probes.md) settled the behaviour: a hibernated VM is shut
-off, so `start::decide` needs no new arm, and autoselection refuses `<pm>`, so a UEFI VM pins its firmware path.
+[build probes](../../research/2026-11-24-custom-templates-build-probes.md) settled the behaviour: a hibernated VM is
+shut off, so `start::decide` needs no new arm, and autoselection refuses `<pm>`, so a UEFI VM pins its firmware path.
 
 - `NewVm.hibernate` and `DomainSpec.hibernate` set the `<pm>` element; `describe_vm` shows `hibernate`.
 - A BIOS VM is defined once, with `<pm>`. A UEFI VM is defined by autoselection without `<pm>`; a pure function reads
@@ -1095,9 +1095,18 @@ Each exception names the check, why it cannot run here, and the evidence that st
 - **A fresh Windows install for the Windows check.** Step 2 starts from an existing, fully updated Windows 11
   template volume instead of a fresh install through `create_vm`, as its judgement call records. The capture and the
   VMs made from it go through the server as the check asks.
+- **A second full run at the last code commit.** Two full runs of `run-all.sh` passed at `f1f6b73`, 159 cases each,
+  with `tpm-refused` skipped because the TPM gate passes. The closing review's fixes in `2192d66` came after them. A
+  full run at `2192d66` passed 115 of the first 118 cases: `diag-attribution` and `display-saved` failed for reasons
+  outside the server, which fix 47 records, and `image-disk-sparse` failed because the VMs `diag-attribution` left
+  filled `manage.max_vms`. The units that run would have reached next and that cover code `2192d66` changed passed on
+  their own at that commit: `template-import`, 8 cases, `template-delete` and `template-capture-races`, 10 cases, and
+  `template-capture`, 13 cases, once the unit defined the VM `t-listed` itself (`9e98535`). The units left out, the
+  screen and Windows units, run no code `2192d66` changed beyond the server's start and instructions, which every
+  earlier case ran, so no further full run was made.
 - **cloudbase-init beyond the hostname.** Step 3 of unit 26 showed cloudbase-init reading the NoCloud seed and setting
   the hostname, before and after `reset_vm`, on an image that was not sysprepped
-  ([the Windows record](../research/2026-12-08-windows-captured-template.md)). User data, other plugins and a
+  ([the Windows record](../../research/2026-12-08-windows-captured-template.md)). User data, other plugins and a
   sysprepped image stay unchecked, so that part of design risk 09 stays open for its first user.
 
 ## Traceability
@@ -1284,7 +1293,7 @@ Judgement calls and parked questions:
 
 | Unit | Commits | Evidence | Review |
 | -- | -- | -- | -- |
-| 1 Probes | `7820b5d` | [Build probes](../research/2026-11-24-custom-templates-build-probes.md): autoselection refuses a user `<nvram template>` (unit 21 uses the explicit form); autoselection also refuses `<suspend-to-disk>` (unit 5 waits for a decision); `vol-clone` gives a flat qcow2 but `vol-dumpxml` shows a stale `<backingStore>` until `pool-refresh` (unit 19); `<mtime>` moves and must be read after shut-off (unit 19); no volume can be cloned or created over an existing name, so revert and reset delete and recreate (units 23, 24); the FFI calls and the sparse upload work (units 7, 15, 19) | Read by the main session |
+| 1 Probes | `7820b5d` | [Build probes](../../research/2026-11-24-custom-templates-build-probes.md): autoselection refuses a user `<nvram template>` (unit 21 uses the explicit form); autoselection also refuses `<suspend-to-disk>` (unit 5 waits for a decision); `vol-clone` gives a flat qcow2 but `vol-dumpxml` shows a stale `<backingStore>` until `pool-refresh` (unit 19); `<mtime>` moves and must be read after shut-off (unit 19); no volume can be cloned or created over an existing name, so revert and reset delete and recreate (units 23, 24); the FFI calls and the sparse upload work (units 7, 15, 19) | Read by the main session |
 | 2 Volume names | `805602b` | Gate green, 446 tests; `check_vm_name` refuses `tpl`, tested at the function, not through `create`, which needs libvirt | Self-review by the main session |
 | 3 `secure_boot` modes | `5fc9a20` | Gate green, 450 tests; `firmware-secure-boot` passes and the setup guest reads `SetupMode` 1, `SecureBoot` 0; `templates-create` fails only because the kept VM `t-win11net` counts toward `max_vms = 3` (its `list_templates` pattern passed with the cap raised) | Self-review by the main session |
 | 4 More CD-ROMs | `b1519e1` | Gate green, 460 tests; `extra-isos` passes: targets `sda` to `sde`, `set_cdrom` adds at `sdf` and refuses a seventh SATA device, the guest shows `/dev/sr0` and `/dev/sr1`; the case's ISOs live in `/var/tmp`, because `libvirt-qemu` cannot enter the repository | Self-review by the main session |
@@ -1309,4 +1318,4 @@ Judgement calls and parked questions:
 | 23 Snapshot revert with a journal | `2a52b9d`, `5032fa1`; fixes `789513d`, `e7a68d1`, `e99ec37` | Gate green, 957 tests after the first fixes and 958 after the second; tests shown failing first, including a process stopped before every journal, state and rollback change, after which nothing is lost and a repeated revert or `abandon` completes; `snapshot-revert-vars` (11 cases) passes: a revert restores variables and TPM state, a journal left by a stopped revert blocks changing calls until the revert completes or `abandon` restores the original, `reset_vm` clears a journal and the copies and the VM starts, `create_vm` and `create_vm_from_template` refuse a name with leftover copies or journals; `snapshot-vars` (8 cases) passes, and a journal blocks `snapshot_create` until `delete_vm` | Sonnet `code-reviewer`: seven findings fixed in `789513d` and `e7a68d1` (`stop_vm` allowed, reset clears journals and copies, journals checked before reuse, creates refuse leftovers, rollback leaves a prefix, `abandon` names what it did not restore, a stateless revert needs no pool); scoped re-review: ready, with one finding (every create needed a pool rescan, refused during a template copy) and four smaller ones fixed in `e99ec37`; one narrow case left open, in the judgement call |
 | 24 `reset_vm` returns variables and TPM state | `734a4d3`, `62bb062`; fixes `c2cdf80`, `cbfe77d` | Gate green, 969 tests, then 973 after the fixes; tests shown failing against broken code, including the step order with the replace moved before the old disks' deletes; with the TPM gate passing, `reset-vars-tpm` (9 cases) passes: a VM from a captured template loses its own variable `ResetOwn` and keeps the template's `ResetMark` and boots with Secure Boot on, a VM from the `debian13-uefi` descriptor template gets its variables back the same way, a TPM object made in the guest is gone after `reset_vm` with a different EK hash, an unchanged `virsh domuuid`, the VM listed in every sample during the reset, and `t-rvt.tpm` owned by the swtpm user with mode 0600, and with `keep_tpm: true` the object and EK hash stay; mutants ignoring `keep_tpm` or never replacing the file fail the cases; `templates-reset-uefi` passes | Sonnet `code-reviewer`: no production defect; fixed in `c2cdf80` and `cbfe77d`: the order test matched the wrong line, the test bed could leave its TPM VM after an early failure, the variables note on a failed reset, and `keep_tpm` with the TPM file missing; its formatting finding was wrong, as `cargo fmt --check` passed |
 | 25 Docs | `c40bef8`, `b3d92a9`, `98215e1`, `63a915a`, `58d76b4` | `rg` for statements that a template is only a config entry: two stale ones fixed; the tools in `docs/reference/tools.md` and the `#[tool]` functions in `src/server.rs` are the same set; `example_config_parses` passes; `pre-commit run --all-files` and `lychee --offline --include-fragments` pass; a read as the Nix configuration project's agent found the image import and, after this unit added the firmware mode table and the TPM host setup, the arguments for BIOS, UEFI with Secure Boot and UEFI in setup mode, a read by the writer, not a separate reader | Main session checked the TPM, firmware mode and rollback claims against the design and the code, and the `AGENTS.md` text was approved before it landed |
-| 26 Closing checks and final gate |  | So far: step 1, with the TPM gate passing, the TPM cases pass (32 cases, and `tpm-refused` skips because the gate passes), but the third boot of the imported image, UEFI in setup mode with a TPM, has no case yet; steps 2 and 3, [the Windows record](../research/2026-12-08-windows-captured-template.md): a Windows 11 VM with a TPM captured in about 33 s as a standalone 24.82 GiB qcow2, and a VM from it boots with Secure Boot on, the Windows UEFI CA 2023 certificate in `db` and a ready TPM, before and after `reset_vm`, with cloudbase-init setting the hostname from the seed; the stock variables already hold that certificate, so a variable Windows writes still has to be shown surviving the capture and the reset. `run-all.sh` passes in full once, 159 cases, with `template-import-eof` showing a server that exits mid-import leaves libvirtd answering (fix 50). Waiting: the closing reviews' fixes, the third boot and the expiry case under `config-agent-templates.toml`, the Windows variable check, the second full run, the gate and the roadmap |  |
+| 26 Closing checks and final gate | `2e36b2b`, `f1f6b73`, `beadafa`, `d186dd2`, `14393e1`, `2192d66`, `aa9ce01`, `0eba9aa`, `47f9c5e`, `9e98535` | Step 1: with the TPM gate passing, the TPM cases pass, 32 cases, and `tpm-refused` skips because the gate passes; `template-import-uefi-tpm` boots the imported image in the third mode, UEFI in setup mode with a TPM, and reads `SetupMode` 1 from the guest's EFI variables and a TPM device. Steps 2 and 3: [the Windows record](../../research/2026-12-08-windows-captured-template.md) shows a Windows 11 VM with a TPM captured as a standalone qcow2, a VM from it booting with Secure Boot on and a ready TPM before and after `reset_vm`, a UEFI variable Windows wrote surviving the capture and the reset, and cloudbase-init setting the hostname from the seed. Step 4: two full runs of `run-all.sh` pass at `f1f6b73`, 159 cases each, with `template-import-eof` showing that a server exiting mid-import leaves libvirtd answering (fix 50); `template-import-expiry` shows a VM from an imported template deleted by the sweep under `config-agent-templates.toml`; the checks at `2192d66` are in the exceptions above. Step 5: the build gate and `cargo +1.94 test --locked` pass at `47f9c5e`, 1013 unit tests. Step 6: a whole-run code review and a conformance review against the design and this plan; `2192d66` fixes the code findings and `d186dd2` the design's check list | Code review and conformance review as step 6 names, on Sonnet under the safeguard rule; the fixes were checked by the gate and the test-bed cases named in step 4 |

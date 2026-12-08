@@ -1,7 +1,7 @@
 # Windows 11 captured as a template, with cloudbase-init
 
 This record holds the Windows part of the custom-templates closing checks (unit 26, steps 2 and 3, of
-[the implementation plan](../plans/custom-templates-implementation-plan.md)). A Windows 11 VM was captured with
+[the implementation plan](../plans/archive/custom-templates-implementation-plan.md)). A Windows 11 VM was captured with
 `template_create`, and a VM made from the capture booted with Secure Boot on and a TPM, before and after `reset_vm`.
 cloudbase-init read the capture's NoCloud seed and set the new VM's hostname. The run used the release build of commit
 `52c015e` on `qemu:///system` on 8.12.2026.
