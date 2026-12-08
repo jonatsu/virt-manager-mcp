@@ -8,8 +8,9 @@ GPL-2.0 fork of `KubeRl/MCP-Server-For-VirtManager-AI` and takes no upstream cha
 - Work within the project's goals in `docs/goals.md`: its purpose, goals, constraints, success signals and scope. A
   change to them needs the user's approval, so stop and ask before work that would break a goal or a constraint, or
   widen the scope.
-- Keep open work in `TODO.md`, in the order it is taken up, and remove each entry in the commit that closes it.
-  `ROADMAP.md` lists the features and their order. Mark a feature done there in the commit that lands it.
+- Keep open work in `TODO.md`: under Ready in the order it is taken up, or under Waiting, opening with what it waits
+  on. Name each entry, and each feature in `ROADMAP.md`, by its title, never by a number. Remove an entry in the commit
+  that closes it, and mark a feature done in `ROADMAP.md` in the commit that lands it.
 - Keep dated evidence in `docs/research/`. Cite it from the document that relies on it rather than copying it.
 - Treat `examples/global-CLAUDE.md` and `examples/global-AGENTS.md` as example instruction files for the server's users.
   They are not instructions for working on this repository.
