@@ -78,3 +78,30 @@ seed, not from the old disk, whose name is `WINVM`. Windows shows the name in ca
 
 This shows that cloudbase-init reads the server's NoCloud seed for the hostname. It does not show user data, other
 plugins, or a sysprepped image.
+
+## A variable Windows writes survives the capture and the reset
+
+A second run, with the release build of commit `2192d66`, checked what the certificate check above cannot. In a new
+`t-wsrc` made from the same config entry, PowerShell running as SYSTEM through `exec` enabled
+`SeSystemEnvironmentPrivilege` and wrote the UEFI variable `VmmTest` under the vendor GUID
+`{3e62c1fc-f561-4972-9e84-fd6511907006}` with `SetFirmwareEnvironmentVariableExW`. The attributes were non-volatile,
+boot-service and runtime (`7`), and the value was `vmm-test 2026-12-08`. Windows writes Secure Boot database updates
+into the same variable store.
+
+| Where | `VmmTest` read with `GetFirmwareEnvironmentVariableExW` | Secure Boot |
+| -- | -- | -- |
+| `t-wsrc` before the write | absent (Win32 error 203, `ERROR_ENVVAR_NOT_FOUND`) | True |
+| `t-wsrc` after the write | 19 bytes, attributes 7, `vmm-test 2026-12-08` | True |
+| `t-wvar`, made from the capture | the same | True |
+| `t-wvar` after `stop_vm` and `reset_vm` | the same | True |
+
+`t-wsrc` was shut down with a plain `stop_vm` and captured as `win11-var` in about 40 s: an 80 GiB qcow2 holding
+28.13 GiB, a 528 KiB `tpl@win11-var.vars` and the record. The stock `/usr/share/OVMF/OVMF_VARS_4M.ms.fd` (SHA-256
+`d2e3a79d28c1c93286048a3e876570882dab4538d6a842ab2e0e53265cbcc983`) holds no `VmmTest`, in ASCII or UTF-16, so the
+variable in `t-wvar` came through the template's variables. The pool's files are readable only by root and
+`libvirt-qemu`, so the variable was read in the guest and not in `tpl@win11-var.vars` itself.
+
+A first capture in this run was lost to the test client, which exited while the capture still copied. The server left
+the template incomplete, with its record in state `building` and the VM's `capturing` mark, as the capture section of
+`docs/reference/vm-management.md` describes; `template_delete` removed it, and the next call on `t-wsrc` cleared the
+stale mark.
