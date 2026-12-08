@@ -7,7 +7,8 @@ parameters, defaults and results are in its schema, which your MCP client lists.
 
 A tool that is off is not advertised at all, so an agent never sees it. These settings hide tools:
 
-- The `read_only` setting hides every tool that changes a VM or the host. The "Available in read-only mode" column of
+- The `read_only` setting hides every tool that changes a VM or the host, and `guest_info` and `screenshot`, which
+  read what runs inside a guest. The "Available in read-only mode" column of
   the tables below marks which tools stay.
 - A feature that is not set up hides the tools that depend on it. The "Enabled by" column names the setting.
 - `start_vm` and `stop_vm` are hidden while `power_vms` is empty, unless VM management is on.

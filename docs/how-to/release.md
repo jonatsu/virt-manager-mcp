@@ -17,10 +17,10 @@ Before I start, I need:
 - the libvirt development files and a Rust toolchain, because step 2 builds the server;
 - `jq` and the GitHub CLI `gh`, which the checks use, signed in to the repository.
 
-I set the new version in my shell, replacing 0.6.0 with the number I chose, and run the commands below in that shell:
+I set the new version in my shell, replacing `X.Y.Z` with the number I chose, and run the commands below in that shell:
 
 ```sh
-version=0.6.0
+version=X.Y.Z
 ```
 
 ## Steps

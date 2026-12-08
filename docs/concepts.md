@@ -15,7 +15,7 @@ that the list leaves out is hidden: `list_vms` doesn't show it, and every other 
 
 **Managing VMs.** The `[manage]` table switches each kind of operation on separately: `create`, `delete`,
 `reconfigure` and `snapshots`. All of them are off by default. The management tools act only on VMs the server
-created and on existing VMs listed in `manage_vms`.
+created and on existing VMs listed in both `allowed_vms` and `manage_vms`.
 
 Host directories have a grant of their own. Copies into a VM read only from `host_share_dirs`, or from the project
 directory when `share_project_dir` is on. Copies out of a VM write only into `host_pull_dirs`. With `read_only` on,
@@ -47,8 +47,9 @@ The documentation uses these words in one sense each:
   image, or a disk image a build produced.
 - **Volume:** a file in a libvirt storage pool. The VMs the server creates keep their disks as volumes in
   `manage.disk_pool`.
-- **Template:** a qcow2 or raw volume in `manage.disk_pool`, registered under a name, that the server makes VMs from.
-  Each VM gets a thin overlay on it, so the template itself never changes. A template comes from one of three routes.
+- **Template:** a name that points at a qcow2 or raw volume in `manage.disk_pool`, the template volume, and says how
+  the server makes VMs from it. Two templates can share one volume, for example one for each boot mode. Each VM gets a
+  thin overlay on the volume, so the template volume never changes. A template comes from one of three routes.
   The operator copies an image into the pool and registers it with a `[manage.templates.<name>]` entry in the config.
   Or, with `manage.agent_templates` on, an agent imports an image with `template_create` and `image`, or captures a
   shut-off VM that the server created with `template_create` and `vm`, which copies the VM's boot disk and, for a UEFI

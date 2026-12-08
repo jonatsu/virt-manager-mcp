@@ -19,7 +19,7 @@ host.
 It is not for you if:
 
 - your VMs run on another hypervisor, such as VirtualBox, VMware, Hyper-V or Proxmox's own API, or in a cloud;
-- the libvirt host is a different machine from the one that runs the server: remote hosts are not supported yet;
+- the libvirt host is a different machine from the one that runs the server: remote hosts are not supported;
 - you want a graphical VM manager: use [virt-manager](https://virt-manager.org);
 - people who don't trust each other share the host.
 
@@ -63,11 +63,11 @@ deleted VM 't-demo'; deleted disk /var/lib/libvirt/images/agent-vms/t-demo-g1.qc
 ```
 
 The disk `t-demo-g1.qcow2` is the VM's overlay: a thin qcow2 disk on the template that holds only this VM's changes. The
-`g1` is the disk generation, a number that `reset_vm` raises when it gives the VM new disks. `t-demo-g1-seed.img` is
-the seed disk, a small read-only disk that carries the VM's hostname to cloud-init, the tool that Linux cloud images
-run at first boot. A template is a disk volume that the server makes VMs from. You register one in the config, or an
-agent registers one by capturing a VM or importing an image. [Terms](docs/concepts.md#terms) defines template, image
-and volume.
+`g1` is the disk generation, a number that `reset_vm` raises when it gives the VM new disks. `t-demo-g1-seed.img` is the
+seed disk, a small read-only disk that carries the VM's hostname to cloud-init, the tool that Linux cloud images run at
+first boot. A template is a name that points at a disk volume the server makes VMs from. You register one in the config,
+or an agent registers one by capturing a VM or importing an image. [Terms](docs/concepts.md#terms) defines template,
+image and volume.
 
 ## Before you start
 

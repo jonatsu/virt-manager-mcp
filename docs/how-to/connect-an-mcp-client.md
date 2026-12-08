@@ -50,6 +50,12 @@ Use absolute paths for the command and the config file. Leave out `args` and `en
 
 ## Streamable HTTP
 
+> [!CAUTION]
+> The server sends the token over plain `http://`, so keep the default `127.0.0.1` bind or put the server behind a TLS
+> proxy. The token on the `claude mcp add` command line can show in the process list to other users on the machine
+> while the command runs. Claude Code keeps the header in its configuration: in `~/.claude.json` by default, and in
+> `.mcp.json`, which version control shares, with `--scope project`.
+
 The HTTP transport needs a bearer token. Make one, and use the same value in both commands below, in place of
 `YOUR_TOKEN`:
 
@@ -70,12 +76,16 @@ openssl rand -hex 32
      --header "Authorization: Bearer YOUR_TOKEN"
    ```
 
-HTTP mode refuses to start without a token. Requests without a matching `Authorization: Bearer` header get `401`.
+3. Check the connection:
 
-The token on the `claude mcp add` command line can show in the process list to other users on the machine while the
-command runs. Claude Code keeps the header in its configuration: in `~/.claude.json` by default, and in `.mcp.json`,
-which version control shares, with `--scope project`. The server sends the token over plain `http://`, so keep the
-default `127.0.0.1` bind or put the server behind a TLS proxy.
+   ```sh
+   claude mcp list
+   ```
+
+   The `virtmanager` line shows it connected. If it fails to connect, check that the server still runs. A `401` in the
+   server's terminal means the two tokens differ.
+
+HTTP mode refuses to start without a token. Requests without a matching `Authorization: Bearer` header get `401`.
 
 ## Give your agents instructions
 

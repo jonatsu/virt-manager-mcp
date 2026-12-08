@@ -1,10 +1,9 @@
 # Test bed
 
 This directory holds the manual test bed for `virtmanager-mcp`. A small Python client drives the server over stdio
-with scripted tool calls. The scripts target one Debian 13 guest, `trial-deb13`, on `qemu:///system`. The 2026-11-09
-trial in
-[`docs/research/2026-11-09-vm-management-mcp-evaluation.md`](../../docs/research/2026-11-09-vm-management-mcp-evaluation.md)
-used the same setup.
+with scripted tool calls, on `qemu:///system`. Most cases run on `t-*` VMs that the server makes from templates, and
+some on the kept Debian 13 guest `trial-deb13`, which
+[the first evaluation](../../docs/research/2026-11-09-vm-management-mcp-evaluation.md) used too.
 
 The scripts change libvirt on the host. They start and stop VMs, and create and delete VMs and volumes, on
 `qemu:///system`. `run-all.sh` touches only `trial-deb13`, `t-owrt`, the `t-*` VMs, and the `t-*` and `tpl@t-*` volumes
@@ -12,7 +11,8 @@ and `tpl-scratch.qcow2` in the pool `agent-vms`. At the end it removes only the 
 volumes it created. A case
 that you run by hand reaches only the VMs its server config lists in `allowed_vms`, and the VMs the server creates.
 
-The cases need the pool `agent-vms` and the guest `trial-deb13`. [guests.md](guests.md) says how to create both and the
+The cases need the pool `agent-vms`, the guest `trial-deb13` and the template volume `tpl-debian13.qcow2`, which
+`scripts/make-template.sh` builds. [guests.md](guests.md) says how to create both and the
 other guests. [cases.md](cases.md) lists the cases, and the sections below say how to run one and how to check a run.
 
 | File | Purpose |
@@ -63,7 +63,12 @@ check fails. Its docstring describes the format. Every case carries expectations
 [case tables](cases.md). Values that change between runs, such as job IDs, offsets and generations, are matched by
 pattern. The timings that `__time__` lines measure are not checked, so read them from the output.
 
-`run-all.sh` runs every case with `--check`. Run it from the repository root:
+`run-all.sh` runs every case with `--check`. Give it case files or group names from its `MEMBERS` list to run a
+subset. Run it from the repository root:
+
+> [!CAUTION]
+> A full run includes `template-import-eof.json`. On libvirt older than 12.8.0 that case can hang `libvirtd` until you
+> restart it. Run it only on a fixed libvirt, or on one you can restart.
 
 ```sh
 tests/testbed/run-all.sh                            # every case

@@ -17,8 +17,8 @@ Take a screenshot of the whole screen:
 }
 ```
 
-The reply gives the image's size as `WxH`, for example `1280x720`. To click the middle of that image, call `mouse` with
-a point in the image and pass the size back:
+The reply gives the screenshot's size as `WxH`, for example `1280x720`. To click the middle of that screenshot, call
+`mouse` with a point in it and pass the size back:
 
 ```json
 {
@@ -35,18 +35,18 @@ The next section explains the coordinates.
 
 ## Coordinates
 
-Coordinates are pixels of a full-screen image: one from `screenshot` without a region, or one that a wait attached.
-Each call that takes coordinates also takes that image's `image_width` and `image_height`, and refuses a point or region
-outside the image. The server maps the point onto the screen proportionally, so a change of resolution keeps it at the
-same relative place.
+Coordinates are pixels of a full-screen screenshot: one from `screenshot` without a region, or one that a wait attached.
+Each call that takes coordinates also takes that screenshot's size as `image_width` and `image_height`, and refuses a
+point or region outside it. The server maps the point onto the screen proportionally, so a change of resolution keeps it
+at the same relative place.
 
 A `region` (`x`, `y`, `width`, `height`) on `screenshot` returns only that part of the screen. The server crops it at
-full resolution before it downscales. The reply gives the region's place in the full-screen image. A region image's
-pixels are not click coordinates.
+full resolution before it downscales. The reply gives the region's place in the full-screen screenshot. A region
+screenshot's pixels are not click coordinates.
 
 ## Screen conditions
 
-`wait_for` has two screen conditions, `screen_settled` and `screen_text`. They read frames, which are images of the
+`wait_for` has two screen conditions, `screen_settled` and `screen_text`. They read frames, which are screenshots of the
 screen that the server captures every 500 ms. All screen conditions of one wait use the same display head.
 
 `screen_settled` holds once no two consecutive frames differ in more than `max_changed_pixels` pixels for `settle_secs`.
