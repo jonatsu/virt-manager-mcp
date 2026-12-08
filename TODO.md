@@ -87,9 +87,3 @@ entry says what it waits on, it waits on a decision to schedule it.
   first start of a UEFI VM already does through `symlink_metadata` in `vars_listed` (`src/manage.rs`). Done when those
   leftover checks fall back to the file system while the pool is busy, a leftover file still refuses the create, and on
   the test bed a UEFI VM is created while a capture copies.
-- **51: A panic during an import leaves its record and volume.** `catch_unwind` in `src/transfer.rs` turns a panic in
-  a transfer into a failed outcome, and dropping `PreparedImport` then frees its reservation, but nothing deletes the
-  `building` record or the volume. `virt`'s `Stream` panics on drop when freeing an unfinished stream fails, so such a
-  panic can happen. The name stays claimed and counts toward `manage.max_templates` until `template_delete` removes
-  it, which it can. Done when a panic in an import's work deletes its record and volume, shown by a unit test with a
-  panicking step.

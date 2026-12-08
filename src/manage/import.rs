@@ -15,8 +15,8 @@ use virt::error::ErrorNumber;
 use virt::storage_vol::StorageVol;
 
 use super::{
-    LibvirtStage, check_memory, check_secure_boot, check_vcpus, disk_pool, lock_for_create,
-    now_epoch, open_checked, orphan_note, pool_dir, stage_volume,
+    LibvirtStage, check_memory, check_secure_boot, check_vcpus, delete_by_handle, disk_pool,
+    lock_for_create, now_epoch, open_checked, orphan_note, pool_dir, stage_volume,
 };
 use crate::config::{Config, Firmware, GuestOs, Manage, SecureBoot, Seed, is_hostname};
 use crate::hypervisor::Hypervisor;
@@ -534,18 +534,39 @@ trait ImportSteps {
     fn publish(&mut self) -> std::result::Result<(), RecordLeft>;
     /// Deletes the record, once it is this import's own.
     fn delete_record(&mut self) -> std::result::Result<(), RecordLeft>;
+    /// Deletes the disk volume by its name, when the pool holds it. Only a panic in `stage` calls it, because `stage`
+    /// then cannot delete the volume itself. The name is the import's own: it was free when the import claimed it,
+    /// and the import's record has held it since. The error is libvirt's message.
+    fn delete_volume(&mut self) -> std::result::Result<(), String>;
 }
 
-/// Runs the steps in order. A failed upload deletes the record, which frees the name. A record that cannot be written
-/// as `ready` stays, with the volume, as an incomplete template, which the error names with the commands that remove
-/// it.
+/// The error a panic in an import's upload gives, after the volume the upload may have made is deleted.
+fn after_panic(steps: &mut impl ImportSteps, config: &Config, disk_volume: &str) -> anyhow::Error {
+    const PANICKED: &str = "the import failed with an internal error (a panic)";
+    match steps.delete_volume() {
+        Ok(()) => anyhow!(PANICKED),
+        Err(note) => {
+            tracing::warn!(
+                "cannot delete volume '{disk_volume}' after a panic in its import: {note}"
+            );
+            anyhow!("{PANICKED}; {}", orphan_note(config, disk_volume, &note))
+        }
+    }
+}
+
+/// Runs the steps in order. A failed upload deletes the record, which frees the name; a panic in it deletes the disk
+/// volume first, which the upload had no chance to. A record that cannot be written as `ready` stays, with the volume,
+/// as an incomplete template, which the error names with the commands that remove it.
 fn run_steps(
     steps: &mut impl ImportSteps,
     config: &Config,
     name: &str,
     disk_volume: &str,
 ) -> Result<()> {
-    if let Err(cause) = steps.stage() {
+    // The transfer catches a panic too, but it cannot clean up after the import.
+    let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| steps.stage()))
+        .unwrap_or_else(|_| Err(after_panic(steps, config, disk_volume)));
+    if let Err(cause) = staged {
         return Err(match steps.delete_record() {
             Ok(()) => cause,
             Err(left) => {
@@ -711,6 +732,19 @@ impl ImportSteps for LibvirtImport<'_> {
 
     fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
         delete_record(self.hv, &self.prepared.name, &self.prepared.id)
+    }
+
+    fn delete_volume(&mut self) -> std::result::Result<(), String> {
+        self.hv
+            .with_conn(|conn| {
+                let pool = disk_pool(conn, &self.hv.config.manage)?;
+                Ok(match StorageVol::lookup_by_name(&pool, self.disk) {
+                    Ok(vol) => delete_by_handle(&vol),
+                    Err(e) if e.code() == ErrorNumber::NoStorageVolume => Ok(()),
+                    Err(e) => Err(e.message().to_string()),
+                })
+            })
+            .unwrap_or_else(|e| Err(format!("{e:#}")))
     }
 }
 
@@ -1559,6 +1593,8 @@ mod tests {
         calls: Vec<&'static str>,
         fail: Vec<&'static str>,
         not_mine: Vec<&'static str>,
+        /// Whether `stage` panics.
+        panics: bool,
     }
 
     impl Fake {
@@ -1588,6 +1624,7 @@ mod tests {
     impl ImportSteps for Fake {
         fn stage(&mut self) -> Result<()> {
             self.calls.push("stage");
+            assert!(!self.panics, "the stage panicked");
             if self.fail.contains(&"stage") {
                 bail!("the upload broke");
             }
@@ -1600,6 +1637,11 @@ mod tests {
 
         fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
             self.step("delete_record", "the pool is busy")
+        }
+
+        fn delete_volume(&mut self) -> std::result::Result<(), String> {
+            self.step("delete_volume", "the pool is busy")
+                .map_err(|_| "the pool is busy".to_string())
         }
     }
 
@@ -1913,6 +1955,10 @@ mod tests {
         fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
             remove_record(self.pool, "t-img", "mine")
         }
+
+        fn delete_volume(&mut self) -> std::result::Result<(), String> {
+            Ok(())
+        }
     }
 
     /// A sink that takes writes, and starts the shutdown at its first one when `trips` is set, as a signal that arrives
@@ -1984,6 +2030,89 @@ mod tests {
 
         fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
             remove_record(self.pool, "t-img", "mine")
+        }
+
+        fn delete_volume(&mut self) -> std::result::Result<(), String> {
+            self.stage.volumes.borrow_mut().remove("tpl@t-img.raw");
+            Ok(())
+        }
+    }
+
+    /// A sink that panics at its first write, as `virt`'s `Stream` does when it cannot free an unfinished stream.
+    struct Panics;
+
+    impl image::SparseSink for Panics {
+        fn data(&mut self, _: &[u8]) -> Result<()> {
+            panic!("the stream could not be freed");
+        }
+
+        fn hole(&mut self, _: u64) -> Result<()> {
+            self.data(&[])
+        }
+    }
+
+    #[test]
+    fn a_panic_while_the_image_copies_deletes_the_volume_and_the_record() {
+        let source = undercounted(Format::Raw, 4 * MIB);
+        let pool = Pool::holding("mine", State::Building);
+        let volumes = std::cell::RefCell::new(BTreeSet::new());
+        let shutdown = Shutdown::default();
+        let mut steps = PanickingImport {
+            pool: &pool,
+            volumes: &volumes,
+            source: &source,
+            shutdown: &shutdown,
+        };
+        let err = format!(
+            "{:#}",
+            run_steps(&mut steps, &config(), "t-img", "tpl@t-img.raw").unwrap_err()
+        );
+        assert_eq!(err, "the import failed with an internal error (a panic)");
+        assert!(volumes.borrow().is_empty(), "the volume is deleted");
+        assert!(pool.stored().is_none(), "the record is deleted");
+    }
+
+    #[test]
+    fn a_panic_whose_volume_stays_names_it_and_still_deletes_the_record() {
+        let mut fake = Fake::failing(&["delete_volume"]);
+        fake.panics = true;
+        let msg = format!("{:#}", run(&mut fake).unwrap_err());
+        assert_eq!(fake.calls, ["stage", "delete_volume", "delete_record"]);
+        assert!(
+            msg.starts_with("the import failed with an internal error (a panic); "),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("vol-delete --pool agent-vms tpl@t-img.qcow2"),
+            "{msg}"
+        );
+    }
+
+    /// An import whose stage makes its volume in `volumes` and then panics while it copies.
+    struct PanickingImport<'a> {
+        pool: &'a Pool,
+        volumes: &'a std::cell::RefCell<BTreeSet<String>>,
+        source: &'a Source,
+        shutdown: &'a Shutdown,
+    }
+
+    impl ImportSteps for PanickingImport<'_> {
+        fn stage(&mut self) -> Result<()> {
+            self.volumes.borrow_mut().insert("tpl@t-img.raw".into());
+            image::send_unless_shut_down(&mut Panics, self.source, u64::MAX, self.shutdown)
+        }
+
+        fn publish(&mut self) -> std::result::Result<(), RecordLeft> {
+            publish_record(self.pool, "t-img", "mine", &ready_record("mine"))
+        }
+
+        fn delete_record(&mut self) -> std::result::Result<(), RecordLeft> {
+            remove_record(self.pool, "t-img", "mine")
+        }
+
+        fn delete_volume(&mut self) -> std::result::Result<(), String> {
+            self.volumes.borrow_mut().remove("tpl@t-img.raw");
+            Ok(())
         }
     }
 

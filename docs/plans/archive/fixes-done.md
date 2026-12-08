@@ -186,6 +186,11 @@ commits and the changelog call fixes follow-ups.
   or SIGHUP, the server now cancels imports and `disk_image` uploads, aborts their streams and the console streams,
   deletes what the cancelled copies made and waits up to 10 s (`f1f6b73`). `template-import-eof.json` closes the
   server mid-import on libvirt 12.0.0, and libvirtd keeps answering with no partial template left.
+- **51: A panic during an import deletes its record and volume.** `virt`'s `Stream` panics on drop when freeing an
+  unfinished stream fails, and the transfer caught such a panic without cleaning up, so the `building` record and the
+  volume stayed and held the name. `run_steps` in `src/manage/import.rs` now catches a panic in the upload, deletes the
+  disk volume by its name, which the import claimed while it was free, and then the record. A unit test with a panicking
+  copy shows both deleted.
 
 ## Done before the outcomes
 

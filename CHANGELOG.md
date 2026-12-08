@@ -6,6 +6,12 @@ Notable changes for people who run the server and for the agents that use it, ne
 
 ## [Unreleased]
 
+### Fixed
+
+- A panic while a `template_create` import copies its image no longer leaves the template's record and disk volume.
+  The import deletes the volume and then the record, which frees the name and its share of `manage.max_templates`, and
+  fails with an internal error. When the volume cannot be deleted, the error names it and the command that removes it.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
